@@ -20,6 +20,10 @@
 # (systemd.scope(5), systemd 244 and later), so the manager stops every
 # process of the scope at the deadline, not only the one the caller started.
 # The variable is the launcher's alone: the workload does not inherit it.
+#
+# The workload receives its arguments exactly as given: systemd-run (254 and
+# later) otherwise expands `$$` and `${NAME}` in them itself
+# (`--expand-environment`, on by default).
 set -euo pipefail
 : "${DCBOR_GATE_MEMORY:?run a workload from a gate (tests/gate-common.sh, gate_confinement)}"
 deadline=()
@@ -31,6 +35,6 @@ if [[ -n "${DCBOR_WORKLOAD_DEADLINE:-}" ]]; then
     deadline=(--property=RuntimeMaxSec="$DCBOR_WORKLOAD_DEADLINE")
 fi
 unset DCBOR_WORKLOAD_DEADLINE
-exec systemd-run --user --scope --quiet --collect \
+exec systemd-run --user --scope --quiet --collect --expand-environment=no \
     --property=MemoryMax="$DCBOR_GATE_MEMORY" --property=MemorySwapMax=0 --property=OOMPolicy=continue \
     "${deadline[@]}" -- "$@"
