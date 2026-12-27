@@ -432,6 +432,11 @@ impl<'input> Source<'input, 'input> for Borrowed<'input> {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one stage is held at a time, in the caller's handle; boxing the decoder would \
+              allocate storage no policy admits"
+)]
 enum DecodeStage<'input, 's, I: Source<'input, 's>, T: Decodable> {
     Initialize(&'input [u8]),
     Acquire(I::Acquisition),

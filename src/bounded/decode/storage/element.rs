@@ -86,8 +86,10 @@ const ERASE: Capped<Caller> = Capped::new(Caller, 1, TURN.bytes);
 
 /// The elements one erasure window holds: a quantum of them.
 pub(super) const fn window<T>() -> usize {
-    let size = core::mem::size_of::<T>();
-    if size == 0 { QUANTUM } else { QUANTUM / size }
+    match core::mem::size_of::<T>() {
+        0 => QUANTUM,
+        size => QUANTUM / size,
+    }
 }
 
 /// One admitted erasure window of the newest of `items` past the first

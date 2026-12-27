@@ -1392,13 +1392,15 @@ fn an_entry_relation_forgetting_the_value_is_rejected() {
     support::simulation::<Texts, _>("planted entry relation", &wire, |observation| {
         let mut inner = observation.inner;
         if let SequenceObservation::Held(SequenceCustody {
-            newest: Some(ElementObservation { element, .. }),
+            newest:
+                Some(ElementObservation {
+                    element: MapEntryObservation::Value(value),
+                    ..
+                }),
             ..
         }) = &mut inner
         {
-            if let MapEntryObservation::Value(value) = element {
-                *value = BufferObservation::Unallocated;
-            }
+            *value = BufferObservation::Unallocated;
         }
         (stage_class(observation.stage), inner)
     });

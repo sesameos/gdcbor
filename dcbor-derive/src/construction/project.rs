@@ -199,7 +199,7 @@ pub(super) fn expand(schema: &Schema<'_>) -> TokenStream2 {
             quote!(),
             quote!(()),
             quote!(<() as #p::Project>::rule()),
-            quote!(()),
+            quote!(<() as #p::Project>::view(#p::Checked::__part(__dcbor_node))),
         ),
         (Shape::Enum(variants), Data::Enum(data)) => {
             let mut declarations = Vec::new();

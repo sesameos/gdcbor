@@ -237,6 +237,10 @@ impl<T, A: Allocator> StableOption<T, A> {
 /// holds.
 type Payload<T, A> = <T as Reclaim<A>>::State;
 
+/// The construction state of the option of payload `T` under `A`: the
+/// option's own, and what a box wraps ([`BoxState`]).
+type StateOf<T, A> = OptionState<Payload<T, A>, T, <A as crate::bounded::Releasing>::Permit>;
+
 // SAFETY: admission: the decision, the payload block's allocation and every
 // payload step (`build_part`) are admitted before they run. state: the state
 // records the payload block before construction starts, and each step's
@@ -459,7 +463,7 @@ unsafe impl<T: InPlace<A>, A: Allocator> InPlace<A> for StableOption<T, A> {
 unsafe impl<T: InPlace<A>, A: Allocator> Reclaim<A> for StableOption<T, A> {
     const DISPATCH_DEPTH: usize = T::DISPATCH_DEPTH.saturating_add(1);
     const LEVEL_DEPTH: usize = T::LEVEL_DEPTH.saturating_add(1);
-    type State = OptionState<Payload<T, A>, T, A::Permit>;
+    type State = StateOf<T, A>;
     const INITIAL: Self::State = OptionState {
         decision: Decision::Undecided,
         ticket: None,
@@ -593,7 +597,7 @@ const BOX_LEVELS: usize = 2;
 /// includes the payload at every such edge through `CustodySink::boxed`.
 /// A remaining count alone cannot distinguish child initialization states.
 /// No cleanup reduction is defined over the inline position.
-pub struct BoxState<T: InPlace<A>, A: Allocator>(OptionState<Payload<T, A>, T, A::Permit>);
+pub struct BoxState<T: InPlace<A>, A: Allocator>(StateOf<T, A>);
 
 impl<T: InPlace<A>, A: Allocator> BoxState<T, A> {
     /// Observe one level with its typed payload. Recursion stops at the
@@ -639,7 +643,7 @@ fn option_slot<
     M: super::super::reclamation::Mode,
 >(
     slot: Slot<'s, StableBox<T, LEVELS>, BoxState<T, A>, M>,
-) -> Slot<'s, StableOption<T, A>, OptionState<Payload<T, A>, T, A::Permit>, M> {
+) -> Slot<'s, StableOption<T, A>, StateOf<T, A>, M> {
     // SAFETY: the box and the option of every allocator are both transparent
     // over the payload's view, so the option lies at the box's own place,
     // reached by a cast alone; the box's state is the option's.
