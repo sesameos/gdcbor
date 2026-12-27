@@ -58,8 +58,8 @@ use crate::sync::{AtomicBool, AtomicU64, Ordering};
 
 mod codec;
 pub use codec::{
-    BorrowedDecoded, BorrowedDecoding, Decodable, Decoded, Decoding, Encoded, Encoding, Inspected,
-    Progress, Serialization, Usage,
+    BorrowedDecoded, BorrowedDecoding, Decodable, Decoded, Decoder, Decoding, Encoded, Encoding,
+    Inspected, Inspecting, Plan, Preparing, Progress, Retained, Serialization, Usage, Writing,
 };
 
 /// The state every operation of a group shares: its ceilings, its committed

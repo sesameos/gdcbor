@@ -69,6 +69,18 @@ impl<S: ProtectedStorage, T: Content + ?Sized> Protected<S, T> {
         Some(value)
     }
 
+    /// `storage` as the content it already holds, moved and never copied:
+    /// the inverse of [`Self::into_storage`]. Storage of no bytes is released.
+    /// `None`, `storage` dropped, when its bytes are not a `T`.
+    pub fn from_storage(storage: S) -> Option<Self> {
+        T::held(storage.as_ref())?;
+        let held = !storage.as_ref().is_empty();
+        Some(Self {
+            storage: held.then_some(storage),
+            content: PhantomData,
+        })
+    }
+
     /// The content.
     ///
     /// # Panics

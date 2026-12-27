@@ -137,6 +137,38 @@ fn a_preparation_or_write_stopped_at_any_step_releases_the_plan() {
     }
 }
 
+/// A consumer's scheduler holds an operation between turns, so every resumable
+/// form has a public name.
+#[test]
+fn a_consumer_can_hold_every_resumable_operation() {
+    use dcbor::bounded::governance::{
+        BorrowedDecoding, Decoding, Encoding, Inspecting, Plan, Preparing, Writing,
+    };
+    let group = Governor::new(Ceilings::UNLIMITED);
+    let mut scope = group.serialization(Ceilings::UNLIMITED);
+    let mut decoding: Decoding<'_, '_, u64> = scope.start_decode(&[7]);
+    assert!(decoding.resume().is_ok());
+    drop(decoding);
+    let mut decoding: BorrowedDecoding<'_, '_, u64> = scope.start_decode_borrowed(&[7]);
+    assert!(decoding.resume().is_ok());
+    drop(decoding);
+    let mut inspecting: Inspecting<'_, '_, u64> = scope.start_inspect(&[7]);
+    assert!(inspecting.resume().is_ok());
+    drop(inspecting);
+    let mut encoding: Encoding<'_, '_> = scope.start_encode(&7u64);
+    assert!(encoding.resume().is_ok());
+    drop(encoding);
+    let mut preparing: Preparing<'_, '_> = scope.start_prepare(&7u64);
+    assert!(preparing.resume().is_ok());
+    drop(preparing);
+    let plan: Plan<'_> = scope.prepare(&24u64).unwrap();
+    let mut output = [0; 2];
+    let mut writing: Writing<'_, '_> = plan.start_write(&mut output);
+    assert!(writing.resume().is_ok());
+    drop(writing);
+    assert_eq!(group.live_bytes(), 0);
+}
+
 #[test]
 fn debugging_a_retained_value_never_formats_the_payload() {
     let group = Governor::new(Ceilings::UNLIMITED);

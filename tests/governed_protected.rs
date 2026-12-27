@@ -274,6 +274,13 @@ fn a_secret_encodes_as_its_content_and_yields_its_storage() {
     let address = key.content().as_ptr();
     let pages = key.into_storage().unwrap();
     assert_eq!(pages.as_ref().as_ptr(), address);
+    let key = Protected::<Pages>::from_storage(pages).unwrap();
+    assert_eq!(key.content().as_ptr(), address, "the storage was copied");
+    let mut invalid = Pages::reserve(1).unwrap();
+    invalid.as_mut()[0] = 0xff;
+    assert!(released().is_empty());
+    assert!(Protected::<Pages, str>::from_storage(invalid).is_none());
+    assert_eq!(released().len(), 1, "refused storage stayed held");
     ROOM.set(Room::After(0));
     assert!(Protected::<Pages>::new(&KEY).is_none());
     assert!(
