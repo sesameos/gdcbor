@@ -42,8 +42,11 @@ usage: ./run_tests.sh CATEGORY
 
   --short   one feature selection, in both shells: every unit test of the
             library, the governed, admission, reclamation and unsafe-census
-            targets, the CDDL correspondence and the governed codec's doctests
-            time: 8m14s (2026-12-27): stable 4m13s, custom-std 4m01s
+            targets, the CDDL correspondence and the governed codec's doctests;
+            a no_std build of the library and its unit tests; and the lints
+            of the narrowest and the widest feature sets
+            time: 7m53s (2026-12-27): stable 4m02s, custom-std 3m51s, their
+            dependencies already built
   --long    the whole feature matrix, sweeps, latency, workspace and lints
             time: UNMEASURED at either layer (DCBOR_RIGOR=fast, the default,
             or exhaustive), in both shells
@@ -117,10 +120,17 @@ if [[ "$category" == --short ]]; then
         --test unsafe_census
         --test uuid_bytes
     )
+    # The library and its unit tests without std, whose prelude supplies names
+    # a std build never sees missing; --long runs those tests.
+    cargo test --no-run --no-default-features --features no_std --lib
     cargo test --no-run --features "$short_features" --lib "${short_tests[@]}"
     cargo test --features "$short_features" --lib "${short_tests[@]}"
     cargo test -p dcbor-cddl-check --test correspondence
     cargo test --doc --features "$short_features" bounded::governance::codec
+    # The lints --long refuses, over the narrowest and the widest build.
+    cargo clippy --all-targets --no-default-features --features no_std -- -D warnings
+    cargo clippy --workspace --all-targets \
+        --features "derive,hashbrown,multithreaded,num-bigint$COLLECTIONS" -- -D warnings
     exit
 fi
 
