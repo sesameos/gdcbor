@@ -441,11 +441,13 @@ fn cleanup_never_refuses_for_its_own_total<P: Conforming>() {
 
 macro_rules! conformance {
     (@tests $name:ident: $policy:ty; $($test:ident),+ $(,)?) => {
-        paste::paste! {
+        mod $name {
+            use super::*;
+
             $(
                 #[test]
-                fn [<$name _ $test>]() {
-                    $test::<$policy>();
+                fn $test() {
+                    super::$test::<$policy>();
                 }
             )+
         }

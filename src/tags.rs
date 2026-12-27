@@ -1,36 +1,17 @@
 import_stdlib!();
 
-#[doc(hidden)]
-pub use paste::paste;
-
 use crate::{CBORTaggedDecodable, Date, Result, Tag, TagValue, TagsStore, TagsStoreTrait};
 
-#[macro_export]
-macro_rules! const_cbor_tag {
-    ($value:expr, $const_name:ident, $name:expr) => {
-        $crate::paste! {
-            pub const [<TAG_ $const_name>]: u64 = $value;
-            pub const [<TAG_NAME_ $const_name>]: &str = $name;
-        }
-    };
-}
-
-#[macro_export]
-macro_rules! cbor_tag {
-    ($const_name:ident) => {
-        $crate::paste! {
-            $crate::Tag::new([<TAG_ $const_name>], [<TAG_NAME_ $const_name>])
-        }
-    };
-}
-
-const_cbor_tag!(1, DATE, "date");
+pub const TAG_DATE: TagValue = 1;
+pub const TAG_NAME_DATE: &str = "date";
 // Tag values for positive and negative bignums (RFC 8949 §3.4.3), in every
 // build: `MinimalBigInt` encodes them without num-bigint. Their registration
 // and summarizers, which decode through num-bigint, are under its feature
 // (`register_tags_in`).
-const_cbor_tag!(2, POSITIVE_BIGNUM, "positive-bignum");
-const_cbor_tag!(3, NEGATIVE_BIGNUM, "negative-bignum");
+pub const TAG_POSITIVE_BIGNUM: TagValue = 2;
+pub const TAG_NAME_POSITIVE_BIGNUM: &str = "positive-bignum";
+pub const TAG_NEGATIVE_BIGNUM: TagValue = 3;
+pub const TAG_NAME_NEGATIVE_BIGNUM: &str = "negative-bignum";
 
 /// Registers this crate's tags in `tags_store`, with their summarizers: the
 /// date tag, and the bignum tags where bignums are supported.
@@ -66,7 +47,7 @@ const_cbor_tag!(3, NEGATIVE_BIGNUM, "negative-bignum");
 /// # }
 /// ```
 pub fn register_tags_in(tags_store: &mut TagsStore) -> Result<()> {
-    tags_store.insert_all([cbor_tag!(DATE)])?;
+    tags_store.insert_all([Tag::new(TAG_DATE, TAG_NAME_DATE)])?;
     tags_store.set_summarizer(
         TAG_DATE,
         Arc::new(|untagged_cbor, _| Ok(format!("{}", Date::from_untagged_cbor(untagged_cbor)?))),
@@ -75,7 +56,10 @@ pub fn register_tags_in(tags_store: &mut TagsStore) -> Result<()> {
     {
         use crate::{bigint_from_negative_untagged_cbor, biguint_from_untagged_cbor};
 
-        tags_store.insert_all([cbor_tag!(POSITIVE_BIGNUM), cbor_tag!(NEGATIVE_BIGNUM)])?;
+        tags_store.insert_all([
+            Tag::new(TAG_POSITIVE_BIGNUM, TAG_NAME_POSITIVE_BIGNUM),
+            Tag::new(TAG_NEGATIVE_BIGNUM, TAG_NAME_NEGATIVE_BIGNUM),
+        ])?;
 
         tags_store.set_summarizer(
             TAG_POSITIVE_BIGNUM,
