@@ -1,6 +1,7 @@
 --- src/bounded/decode/cursor.rs
 +++ src/bounded/decode/cursor.rs
-@@ -883,7 +883,8 @@
+@@ -881,7 +881,8 @@
+                 let remaining = common - self.text_compared;
                  let count = Bound::new(Predicate::Quantum, super::construction::stable::QUANTUM)
                      .clamp(allocator, remaining);
 -                TEXT_CHECK.admit(allocator, count as u64)?;
@@ -9,4 +10,3 @@
                  let end = self.text_compared + count;
                  if canonical[self.text_compared..end] != original[self.text_compared..end] {
                      return Err(Error::NonCanonicalString.into());
-                 }
