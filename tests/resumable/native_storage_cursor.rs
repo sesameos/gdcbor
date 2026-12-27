@@ -1,6 +1,16 @@
 use super::harness::*;
-use super::support::{Fault, Finding, pipeline::Refusal, refusal_matrix, refuse, rigor::rigor};
-use dcbor::bounded::{BoundedError, Call, Failure, Family, WriteWork, decode::storage::Storage};
+use super::support::{
+    Fault, Finding, Retirement,
+    pipeline::{Refusal, Unwitnessed},
+    refusal_matrix, refuse,
+    rigor::rigor,
+};
+use dcbor::bounded::decode::storage::{Element, Storage, StoragePosition, StorageStage};
+use dcbor::bounded::{BoundedError, Call, Failure, Family, WriteWork};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 /// An arena of the suite's policy: its reservations, its held credit
 /// settling into a [`Family`] of the recorded run.
@@ -32,7 +42,7 @@ fn cleanup_units(len: usize) -> usize {
 /// elements as the storage held, empty exactly when it held none, and at
 /// least one free slot. A failed unit, or the units spent without a grant,
 /// is the run's finding.
-fn push<T>(storage: &mut Arena<T>, value: T, meter: &mut Limits) -> Result<(), Finding> {
+fn push<T: Element>(storage: &mut Arena<T>, value: T, meter: &mut Limits) -> Result<(), Finding> {
     let held = storage.len();
     assert_eq!(
         storage.is_empty(),
@@ -74,7 +84,7 @@ fn fill(storage: &mut Arena<u32>, meter: &mut Limits) -> Result<(), Finding> {
 }
 
 /// One growth unit that grants no slot, its error the run's finding.
-fn ungranted<T>(storage: &mut Arena<T>, meter: &mut Limits) -> Result<bool, Finding> {
+fn ungranted<T: Element>(storage: &mut Arena<T>, meter: &mut Limits) -> Result<bool, Finding> {
     Ok(storage
         .reserve_step(usize::MAX, meter)
         .map_err(failed("a growth unit"))?
@@ -83,7 +93,7 @@ fn ungranted<T>(storage: &mut Arena<T>, meter: &mut Limits) -> Result<bool, Find
 
 /// One cleanup unit, whether it finished the cleanup; its error the run's
 /// finding.
-fn reclaimed<T>(storage: &mut Arena<T>, meter: &mut Limits) -> Result<bool, Finding> {
+fn reclaimed<T: Element>(storage: &mut Arena<T>, meter: &mut Limits) -> Result<bool, Finding> {
     storage
         .reclaim_step(meter)
         .map_err(failed("a cleanup unit"))
@@ -93,7 +103,6 @@ fn reclaimed<T>(storage: &mut Arena<T>, meter: &mut Limits) -> Result<bool, Find
 /// grown allocation requested, the relocation published. Each is one unit
 /// that grants no slot; a failed unit is the run's finding.
 fn begin_relocation(storage: &mut Arena<u32>, meter: &mut Limits) -> Result<(), Finding> {
-    use dcbor::bounded::decode::storage::StorageStage;
     for stage in [
         StorageStage::Staged,
         StorageStage::Ready,
@@ -159,11 +168,8 @@ fn growth_admission_refusal_keeps_old_values_and_owner() {
 #[test]
 fn relocation_retains_actual_values_until_cancellation_not_just_their_permits()
 -> Result<(), Vec<Finding>> {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
     struct Tracked(Arc<AtomicUsize>);
+    impl Element for Tracked {}
     impl Drop for Tracked {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -205,7 +211,6 @@ fn relocation_retains_actual_values_until_cancellation_not_just_their_permits()
 #[test]
 fn production_storage_retains_values_offsets_and_both_permits_during_growth()
 -> Result<(), Vec<Finding>> {
-    use super::support::{Retirement, pipeline::Unwitnessed};
     // Each of the four relocation positions, enumerated whole.
     every_fixture(4, |stop| {
         suite(|run, policy| {
@@ -285,24 +290,25 @@ fn production_storage_retains_values_offsets_and_both_permits_during_growth()
                         assert_eq!(m.live_bytes(), 32);
                         push(storage, 50, m)?;
                         assert_eq!(storage.last(), Some(&50), "the newest element, settled");
-                        // The settled vector taken out of the arena: it holds the
-                        // allocation and its permit beyond the arena and its policy.
+                        // The settled arena published out of the storage: it
+                        // holds the allocation and its permit beyond the
+                        // storage and its policy, under the owner the
+                        // storage's acquisitions were bound under, and the
+                        // storage keeps nothing of it.
                         let owner = storage.owner_id();
-                        let settled = storage
-                            .settle_step(m)
-                            .map_err(failed("the settlement"))?
-                            .ok_or_else(|| {
-                                Finding::Driver("the settled arena was not granted".to_owned())
-                            })?;
-                        Ok::<_, Finding>(PublishedArena {
-                            storage: core::mem::take(settled),
-                            owner,
-                        })
+                        assert!(owner.is_some(), "a grown storage names no owner");
+                        let owned = storage.take_settled().ok_or_else(|| {
+                            Finding::Driver("the settled arena was not published".to_owned())
+                        })?;
+                        assert_eq!(owned.owner(), owner);
+                        assert_eq!(storage.len(), 0, "the storage kept the published elements");
+                        assert_eq!(m.live_bytes(), 32, "publication moved no allocation");
+                        Ok::<_, Finding>(owned)
                     })?;
                     arena.hand_over(Retirement::Released, owned, Retirement::Released, |owned| {
                         owned.with_policy(policy, |owned, m| {
                             assert_eq!(m.live_bytes(), 32);
-                            assert_eq!(owned.storage.as_slice(), [10, 20, 30, 40, 50]);
+                            assert_eq!(owned.as_slice(), [10, 20, 30, 40, 50]);
                         });
                     });
                     Ok::<_, Finding>(())
@@ -587,8 +593,8 @@ fn a_refused_acquisition_keeps_and_forfeits_one_write_and_one_release() {
                 );
                 assert_eq!(
                     storage.position(),
-                    dcbor::bounded::decode::storage::StoragePosition {
-                        stage: dcbor::bounded::decode::storage::StorageStage::Settled,
+                    StoragePosition {
+                        stage: StorageStage::Settled,
                         ..position
                     },
                     "cleanup entry changed installed storage"

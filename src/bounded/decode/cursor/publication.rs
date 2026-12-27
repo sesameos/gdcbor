@@ -10,10 +10,35 @@ use core::ptr::addr_of_mut;
 /// storage's parts, [`Storage::TRANSFER_PARTS`], then the owner its
 /// acquisitions were bound under), and the parts released, each counted. A
 /// slot pairs the arena's place with it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// The counts are what this module's unsafe code relies on: which of the
+/// arena's fields are written and not yet dropped, so a release drops each
+/// exactly once and an observation reads only initialized ones. They are
+/// private to it, so only its transfer and release steps change them, each
+/// as it writes or drops the part counted; a holder makes the empty custody
+/// ([`Self::NONE`]) and reads the counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ArenaParts {
-    pub(crate) transferred: usize,
-    pub(crate) released: usize,
+    transferred: usize,
+    released: usize,
+}
+
+impl ArenaParts {
+    /// The custody of an arena nothing has been transferred into.
+    pub(crate) const NONE: Self = Self {
+        transferred: 0,
+        released: 0,
+    };
+
+    /// The ownership parts transferred into the arena.
+    pub(crate) const fn transferred(self) -> usize {
+        self.transferred
+    }
+
+    /// The parts of the arena released.
+    pub(crate) const fn released(self) -> usize {
+        self.released
+    }
 }
 
 /// The node storage's parts a transfer writes into the arena, before its
@@ -30,7 +55,7 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
     /// and past the last part. True once every part is transferred.
     pub(crate) fn publish_arena_step<A: Allocator<Permit = P, Origin = O>>(
         &mut self,
-        mut arena: Slot<'_, DocumentArena<P>, ArenaParts>,
+        mut arena: Slot<'_, PublishedArena<Entry, P>, ArenaParts>,
         a: &mut A,
     ) -> BoundedResult<bool, A> {
         if !self.ready_to_publish()
@@ -60,7 +85,7 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
         // written.
         let entries = unsafe {
             arena.child(
-                |arena| addr_of_mut!((*arena).entries),
+                |arena| addr_of_mut!((*arena).storage),
                 |parts| &mut parts.transferred,
             )
         };
@@ -76,13 +101,15 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
     /// storage's acquisitions were bound, read from that retained custody
     /// ([`Storage::owner_id`]); `None` before its first acquisition. What a
     /// transferred arena's permit is grouped under until the arena's own
-    /// owner field is written ([`DocumentArena::observe_prefix`]).
+    /// owner field is written (the arena's `observe_prefix`).
     pub(crate) fn arena_owner(&self) -> Option<Identity> {
         self.entries.owner_id()
     }
 }
 
-impl<P> DocumentArena<P> {
+/// A document's node arena as an owned decoding record holds it, part by
+/// part: transferred from its parser, released, and observed by its prefix.
+impl<P> PublishedArena<Entry, P> {
     /// Releasing the arena's items: one value and the vector's bytes.
     const ITEMS: Unit<Caller> = Unit::of::<Vec<Entry>>(Caller);
 
@@ -138,7 +165,7 @@ impl<P> DocumentArena<P> {
                     // first part transferred is the node vector written,
                     // reached by field syntax and dropped once: the parts
                     // released advance past it below.
-                    unsafe { core::ptr::drop_in_place(addr_of_mut!((*raw).entries.items)) };
+                    unsafe { core::ptr::drop_in_place(addr_of_mut!((*raw).storage.items)) };
                 }
             }
             1 => {
@@ -146,7 +173,7 @@ impl<P> DocumentArena<P> {
                 if boundary!(cleanup, Predicate::Prefix, transferred, STORAGE_PARTS).is_ge() {
                     // SAFETY: as above, the storage's last part transferred
                     // is the permit written.
-                    unsafe { core::ptr::drop_in_place(addr_of_mut!((*raw).entries.permit)) };
+                    unsafe { core::ptr::drop_in_place(addr_of_mut!((*raw).storage.permit)) };
                 }
             }
             2 => return Ok(true),
@@ -197,7 +224,7 @@ impl<P> DocumentArena<P> {
         // forming no reference to the arena or its vector.
         let permit = unsafe {
             place
-                .project(|arena| addr_of_mut!((*arena).entries.permit))
+                .project(|arena| addr_of_mut!((*arena).storage.permit))
                 .get(&*parts)
         };
         if let Some(permit) = permit {

@@ -13,6 +13,7 @@ use super::support::{Finding, Retirement, Worked};
 use super::support::{prepare_turns, shape};
 #[cfg(any(feature = "derive", feature = "hashbrown"))]
 use dcbor::bounded::boundary::{Boundary, Predicate, Reached, Valuation};
+use dcbor::bounded::decode::storage::Element;
 use dcbor::bounded::encoding::Prepared;
 #[cfg(any(feature = "derive", feature = "hashbrown"))]
 use dcbor::bounded::encoding::{Instruction, Preparation, Schema};
@@ -31,54 +32,13 @@ pub use super::support::{
 /// one run through [`super::support::recorded_run`]).
 pub const POOL: u64 = 32 * 1024 * 1024;
 
-#[cfg(feature = "hashbrown")]
-pub type Enumeration = (
-    dcbor::bounded::encoding::buckets::BucketPosition,
-    Option<dcbor::bounded::Retained<dcbor::bounded::Family>>,
-    Option<dcbor::bounded::Acquisition<dcbor::bounded::Family>>,
-);
-
-/// The cursor's window and acquisition stay with their immutable owner
-/// through refusal, completion and observed retirement.
-#[cfg(feature = "hashbrown")]
-pub struct EnumerationCustody {
-    pub enumeration: Enumeration,
-    pub owner: dcbor::bounded::Owner,
-}
-
-#[cfg(feature = "hashbrown")]
-impl dcbor::bounded::Custodial<Reservation> for EnumerationCustody {
-    fn observe_custody(
-        &mut self,
-        sink: &mut dyn dcbor::bounded::CustodySink<Reservation>,
-    ) -> dcbor::bounded::PermitsObserved {
-        sink.begin(Some(self.owner.id()));
-        let (position, window, acquisition) = &mut self.enumeration;
-        dcbor::bounded::encoding::buckets::BucketCursor::new(position, window, acquisition)
-            .observe_window(sink);
-        sink.end();
-        dcbor::bounded::PermitsObserved::Complete
-    }
-}
-
-#[cfg(feature = "hashbrown")]
-impl Drop for EnumerationCustody {
-    fn drop(&mut self) {
-        let (position, window, acquisition) = &mut self.enumeration;
-        dcbor::bounded::encoding::buckets::BucketCursor::new(position, window, acquisition).end(
-            dcbor::bounded::Performer::None,
-            dcbor::bounded::Forfeit::Cancelled,
-        );
-    }
-}
-
 /// An arena component held independently of a production continuation.
 /// Its production traversal remains the only enumeration of its custody.
-pub struct ArenaCustody<T>(
+pub struct ArenaCustody<T: Element>(
     pub dcbor::bounded::decode::storage::Storage<T, Reservation, dcbor::bounded::Family>,
 );
 
-impl<T> dcbor::bounded::Custodial<Reservation> for ArenaCustody<T> {
+impl<T: Element> dcbor::bounded::Custodial<Reservation> for ArenaCustody<T> {
     fn observe_custody(
         &mut self,
         sink: &mut dyn dcbor::bounded::CustodySink<Reservation>,
@@ -87,29 +47,9 @@ impl<T> dcbor::bounded::Custodial<Reservation> for ArenaCustody<T> {
     }
 }
 
-/// A settled allocation detached from its arena, retaining its acquisition owner.
-pub struct PublishedArena<T> {
-    pub storage: dcbor::bounded::Owned<T, Reservation>,
-    pub owner: Option<dcbor::bounded::Identity>,
-}
-
-impl<T> dcbor::bounded::Custodial<Reservation> for PublishedArena<T> {
-    fn observe_custody(
-        &mut self,
-        sink: &mut dyn dcbor::bounded::CustodySink<Reservation>,
-    ) -> dcbor::bounded::PermitsObserved {
-        sink.begin(self.owner);
-        if let Some(permit) = self.storage.permit() {
-            sink.permit(permit, None);
-        }
-        sink.end();
-        dcbor::bounded::PermitsObserved::Complete
-    }
-}
-
 /// Hold an empty arena before setup or assertions can unwind. The consumer
 /// borrows its storage; the run observes and retires it on every exit.
-pub fn arena_case<T, R>(
+pub fn arena_case<T: Element, R>(
     body: impl FnOnce(
         &mut dcbor::bounded::decode::storage::Storage<T, Reservation, dcbor::bounded::Family>,
         &mut Limits,
@@ -325,42 +265,22 @@ pub fn budgets(family: &str, keys: &[&str]) -> super::support::budgets::Budgets 
     )
 }
 
-/// Another tenant of a pool: four elements of `K` bytes, which the growth
-/// rule reserves in one acquisition from empty (`grown_capacity`, four from
-/// empty), so its one permit holds exactly `4 * K` bytes and no replaced
-/// allocation is held beside it.
-pub struct Tenant<const K: usize> {
-    storage: dcbor::bounded::Owned<[u8; K], Reservation>,
-    owner: dcbor::bounded::Identity,
-}
-
-impl<const K: usize> dcbor::bounded::Custodial<Reservation> for Tenant<K> {
-    fn observe_custody(
-        &mut self,
-        sink: &mut dyn dcbor::bounded::CustodySink<Reservation>,
-    ) -> dcbor::bounded::PermitsObserved {
-        sink.begin(Some(self.owner));
-        if let Some(permit) = self.storage.permit() {
-            sink.permit(permit, None);
-        }
-        sink.end();
-        dcbor::bounded::PermitsObserved::Complete
-    }
-}
-
-/// `4 * K` bytes of `m`'s pool taken by one acquisition of `owner` through
+/// Another tenant of a pool: four elements of `K` bytes of `m`'s pool, which
+/// the growth rule reserves in one acquisition of `owner` from empty
+/// (`grown_capacity`, four from empty), so its one permit holds exactly
+/// `4 * K` bytes and no replaced allocation is held beside it. Taken through
 /// the production protocol (`Owned::reserve`: the acquisition bound, its
 /// release admitted held and spent at the grant, its effect published), never
-/// by a direct grant, which a recorded run refuses.
-pub fn occupy<const K: usize>(m: &mut Limits, owner: &dcbor::bounded::Owner) -> Tenant<K> {
-    let mut tenant = dcbor::bounded::Owned::<[u8; K], Reservation>::new();
+/// by a direct grant, which a recorded run refuses; held under `owner`.
+pub fn occupy<const K: usize>(
+    m: &mut Limits,
+    owner: &dcbor::bounded::Owner,
+) -> dcbor::bounded::PublishedArena<[u8; K], Reservation> {
+    let mut tenant = dcbor::bounded::PublishedArena::default();
     tenant
         .reserve(4, m, owner)
         .expect("the pool grants the tenant's capacity");
-    Tenant {
-        storage: tenant,
-        owner: owner.id(),
-    }
+    tenant
 }
 
 /// `m`'s pool is full: one byte more is refused for storage, through the
@@ -781,7 +701,7 @@ pub fn prepare_matrix(source: &dyn Schema, expected: Expected<'_>) {
 }
 
 /// A fixture-supplied structural upper bound for sources rejected by the
-/// shape walk itself. The actual preparation must still reach the exact
+/// measurement itself. The actual preparation must still reach the exact
 /// declared error under every shared refusal and cancellation schedule.
 #[cfg(any(feature = "derive", feature = "hashbrown"))]
 pub fn prepare_matrix_bounded(

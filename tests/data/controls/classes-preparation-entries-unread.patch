@@ -1,11 +1,11 @@
---- src/bounded/encoding.rs
-+++ src/bounded/encoding.rs
-@@ -567,7 +567,7 @@
-             holes: position.holes.class(Discarded),
-             cursors: position.cursor_storage.class(Discarded),
-             windows: position.window_storage.class(Dropped),
--            entries: position.dynamic.entry_storage.class(Discarded),
-+            entries: position.dynamic.entry_storage.class(Discarded).filter(|_| false),
-             merge: position.dynamic.merge_storage.class(Discarded),
-             bitmap: position.dynamic.bitmap_storage.class(Discarded),
+--- src/bounded/encoding/position.rs
++++ src/bounded/encoding/position.rs
+@@ -128,7 +128,7 @@
+             gaps: self.gaps.class(Discarded),
+             cursors: self.cursor_storage.class(Discarded),
+             windows: self.window_storage.class(Dropped),
+-            entries: self.dynamic.entry_storage.class(Discarded),
++            entries: self.dynamic.entry_storage.class(Discarded).filter(|_| false),
+             merge: self.dynamic.merge_storage.class(Discarded),
+             bitmap: self.dynamic.bitmap_storage.class(Discarded),
          }

@@ -86,10 +86,10 @@ pub struct Borrowed<'s>(&'s [u8]);
 // nothing, never unwinding, running no destructor. done: the slice owns
 // nothing, so `Done` whether or not its prefix unit was initialized, the
 // prefix then released. order: a step after `Done` finds the prefix
-// released and reports `Done`, admitting nothing. depth: a leaf, the default
-// 1. count: one call, the retiring one or, once released, the one reporting
-// `Done`.
+// released and reports `Done`, admitting nothing. depth: a leaf. count: one
+// call, the retiring one or, once released, the one reporting `Done`.
 unsafe impl<A: Allocator> Reclaim<A> for Borrowed<'_> {
+    const DISPATCH_DEPTH: usize = 1;
     type State = Prefix;
     const INITIAL: Prefix = Prefix::EMPTY;
 
@@ -260,12 +260,13 @@ where
 }
 
 /// What an input copy's cleanup admits from its detail: its record's byte
-/// buffer by the buffer's own reduction. The bytes copied so far are not
-/// read: the copy's cleanup drops the buffer whole whatever it holds, which
-/// the buffer's reduction states. Nor is whether the task still holds its
-/// scope reference: its cleanup admits the one unit that ends it whether or
-/// not it is held, and the task gives it up only in the
-/// step that finishes the operation, which the operation's class reads.
+/// buffer by the buffer's own reduction, which carries the bytes copied and
+/// not yet erased, since the copy's cleanup erases them window by window
+/// before it frees the buffer ([`BufferClass::Written`]). The source's
+/// length is not read, nor whether the task still holds its scope
+/// reference: its cleanup admits the one unit that ends it whether or not
+/// it is held, and the task gives it up only in the step that finishes the
+/// operation, which the operation's class reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub struct InputClass<C> {

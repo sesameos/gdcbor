@@ -20,6 +20,12 @@ macro_rules! representation_matrix {
                 },
             }
             fixture::<Message>(&[0], |v| assert!(matches!(v, Message::Empty)), false);
+            let mut scope = dcbor::bounded::governance::Governor::new(
+                dcbor::bounded::Ceilings::UNLIMITED,
+            ).serialization(dcbor::bounded::Ceilings::UNLIMITED);
+            let wire = [0x82, 20, 0xa2, 1, 7, 2, 0x61, b'x'];
+            let inspected = scope.inspect::<Message>(&wire).unwrap();
+            assert!(matches!(inspected.view(), MessageView::Named { number: 7, text: Some("x") }));
             fixture::<Message>(&[0x83, 10, 7, 0x61, b'x'], |v| match v {
                 Message::Pair(n, text) => { assert_eq!(*n, 7); assert_eq!(text, "x"); }
                 _ => panic!("wrong tuple variant"),
@@ -51,6 +57,101 @@ macro_rules! representation_matrix {
 representation_matrix!(primitive_layout, u8);
 representation_matrix!(c_layout, C);
 representation_matrix!(c_primitive_layout, C, u8);
+
+#[test]
+fn recursive_custody_distinguishes_equal_cleanup_counts() {
+    use dcbor::bounded::decode::construction::in_place::{Built, StableBox};
+    use dcbor::bounded::{
+        Custodial, CustodySink, Hold, Identity, PermitsObserved, RecordStage, Reservation,
+    };
+
+    #[derive(dcbor::CBORBoundedDecodable)]
+    #[repr(u8)]
+    enum Chain {
+        #[cbor(n = 0)]
+        Leaf(u64),
+        #[cbor(n = 1)]
+        Link(#[cbor(omit_bounds)] StableBox<Chain, 2>),
+    }
+
+    #[derive(Default, Debug, PartialEq)]
+    struct Levels {
+        observations: Vec<String>,
+        permits: usize,
+    }
+
+    impl CustodySink<Reservation> for Levels {
+        fn begin(&mut self, _: Option<Identity>) {}
+        fn bound(&mut self, _: Identity) {}
+        fn held(&mut self, _: Hold) {}
+        fn permit(&mut self, _: &Reservation, _: Option<RecordStage>) {
+            self.permits += 1;
+        }
+        fn boxed(&mut self, _: &Reservation, observation: &dyn core::fmt::Debug) {
+            self.observations.push(format!("{observation:?}"));
+        }
+        fn end(&mut self) {}
+        fn shared(&mut self, _: Identity) -> bool {
+            false
+        }
+    }
+
+    let wire = [0x82, 1, 0x82, 1, 0x82, 0, 7];
+    let mut parser = Limits::unlimited();
+    let document = dcbor::bounded::decode::decode(&wire, 4, &mut parser).unwrap();
+    let mut destination = core::mem::MaybeUninit::uninit();
+    let mut driver = Standalone::<Chain, Limits>::new(&document, &mut destination);
+    let mut policy = Limits::unlimited();
+    let snapshot = |driver: &mut Standalone<'_, '_, '_, Chain, Limits>| {
+        let mut levels = Levels::default();
+        assert_eq!(
+            driver.observe_custody(&mut levels),
+            PermitsObserved::Complete
+        );
+        levels
+    };
+    let mut distinguished = false;
+    loop {
+        let before = snapshot(&mut driver);
+        let remaining = driver.remaining().unwrap();
+        let built = driver.build_step(&mut policy).unwrap();
+        let after = snapshot(&mut driver);
+        assert_eq!(after, snapshot(&mut driver));
+        if before.observations.len() == 2
+            && after.observations.len() == 2
+            && before.permits == after.permits
+            && remaining == driver.remaining().unwrap()
+            && before.observations[0] == after.observations[0]
+            && before.observations[1] != after.observations[1]
+        {
+            distinguished = true;
+        }
+        if built == Built::Done {
+            break;
+        }
+    }
+    let Some(Chain::Link(first)) = driver.value() else {
+        panic!("missing first box")
+    };
+    let Chain::Link(second) = first.get() else {
+        panic!("missing second box")
+    };
+    assert!(matches!(second.get(), Chain::Leaf(7)));
+    assert!(
+        distinguished,
+        "the inner child's progress must survive the recursive edge"
+    );
+    let mut count = 2;
+    reclaims_as_declared("recursive chain", driver.remaining().unwrap(), || {
+        let step = driver.reclaim_step(&mut policy).unwrap();
+        let next = snapshot(&mut driver).observations.len();
+        assert!(next <= count && count - next <= 1);
+        count = next;
+        step
+    });
+    assert_eq!(count, 0);
+    assert_eq!(policy.live_bytes(), 0);
+}
 
 /// The enumeration constructed from `wire` retired after every number of
 /// turns through its publication ([`support::stop_matrix`]), its queued

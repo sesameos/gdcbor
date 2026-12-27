@@ -72,6 +72,27 @@ pub(super) fn expand(schema: &Schema<'_>) -> TokenStream2 {
         .predicates
         .push(syn::parse_quote!(Self: Sync));
     let (transfer_ig, transfer_tg, transfer_wc) = transfer.split_for_impl();
+    // An omitted predicate breaks a recursive where-clause cycle. It cannot
+    // waive the unsafe transfer obligation: Schema alone permits local cursors.
+    // Check in a method under the same predicates, where the generated impl
+    // is available for the recursive edge and Self denotes the input type.
+    let omitted = schema.representation_types(true);
+    let recursive_transfer = (!omitted.is_empty()).then(|| {
+        quote! {
+            const _: () = {
+                #[allow(dead_code)]
+                trait __DcborCheckTransfer {
+                    fn check();
+                }
+                impl #transfer_ig __DcborCheckTransfer for #name #transfer_tg #transfer_wc {
+                    fn check() {
+                        fn __dcbor_transfer<T: dcbor::bounded::encoding::TransferableSchema>() {}
+                        #(__dcbor_transfer::<#omitted>();)*
+                    }
+                }
+            };
+        }
+    });
     let body = match &schema.shape {
         Shape::Unit => quote!(match index {
             0 => __i::Head(__m::Simple, __a::Shortest(22)),
@@ -130,13 +151,13 @@ pub(super) fn expand(schema: &Schema<'_>) -> TokenStream2 {
     };
     quote! {
         #transferable
+        #recursive_transfer
         // SAFETY: references: generated instructions return only fields of
         // self and scalar heads. cursors: generated schemas create no entry
         // cursors; a field's cursors are its own type's. recursion: every
-        // field type is `TransferableSchema`, a field type naming a generic
-        // parameter by the `transfer` where clause, which also bounds
-        // `Self: Sync`, and every other by the assertion before this impl
-        // (`assert_bounds`), which does not compile otherwise.
+        // field type is `TransferableSchema`, checked by the `transfer`
+        // predicates, the concrete assertions or the recursive method
+        // above. The transfer predicates also require `Self: Sync`.
         unsafe impl #transfer_ig dcbor::bounded::encoding::TransferableSchema
             for #name #transfer_tg #transfer_wc {}
         impl #ig dcbor::bounded::encoding::Schema for #name #tg #wc {

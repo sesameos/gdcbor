@@ -1,182 +1,206 @@
 #	configuration	rust-nightly-2026-10-04 x86_64-unknown-linux-gnu library usrbinkat/rust@b0f2ead83480ccdaec13ed32a22a14279e8099e9 btree-patch-sha256:9deb04d30ff0a00f0d539ecd162ec6224c7a6d143bdbbbbc0df701e0aa85112b hashbrown@ccb26a32445a94dbf228acf518efa216c6dbfeef rust-overlay@67021b279bfffe654a0201ede805748a255ae5a7 nixpkgs@2786a2a72088ecf32aea5b3ec52099e6a7cff78f
-4096	4096	measured	observed	published	-	bignums (Digits): Digits bytes
-72	64	measured	observed	published	-	bignums (Digits): Digits values
-20797	14859	total	observed	published	-	bignums (Digits): run bytes
-6492	4317	total	observed	published	-	bignums (Digits): run values
-231331	29225	total	observed	cancelled	-	cancelled descriptors: run bytes
-13996	3390	total	observed	cancelled	-	cancelled descriptors: run values
-3136	576	measured	observed	cancelled	-	cancelled map (Cleanup): Cleanup bytes
-641	521	measured	observed	cancelled	-	cancelled map (Cleanup): Cleanup values
-231331	22975	total	observed	cancelled	-	cancelled map (Cleanup): run bytes
-13996	2871	total	observed	cancelled	-	cancelled map (Cleanup): run values
+4352	4352	measured	observed	published	-	bignums (Digits): Digits bytes
+76	68	measured	observed	published	-	bignums (Digits): Digits values
+27402	19333	total	observed	published	-	bignums (Digits): run bytes
+6560	4341	total	observed	published	-	bignums (Digits): run values
+247011	20907	total	observed	cancelled	-	cancelled descriptors: run bytes
+16390	1792	total	observed	cancelled	-	cancelled descriptors: run values
+3798	640	measured	observed	cancelled	-	cancelled map (Cleanup): Cleanup bytes
+652	518	measured	observed	cancelled	-	cancelled map (Cleanup): Cleanup values
+247011	39888	total	observed	cancelled	-	cancelled map (Cleanup): run bytes
+16390	4548	total	observed	cancelled	-	cancelled map (Cleanup): run values
 5120	5120	measured	observed	published	-	deep cursors (Cursors): Cursors allocated
 4800	4112	measured	observed	published	-	deep cursors (Cursors): Cursors bytes
 3968	3392	measured	observed	published	-	deep cursors (Cursors): Cursors peak
 82	80	measured	observed	published	-	deep cursors (Cursors): Cursors values
-38490	13950	total	observed	published	-	deep cursors (Cursors): run bytes
-1429	561	total	observed	published	-	deep cursors (Cursors): run values
-67807	14367	total	observed	published	-	deep frames: run bytes
-2011	843	total	observed	published	-	deep frames: run values
-15711	6855	total	observed	published	-	deep maps: run bytes
-596	314	total	observed	published	-	deep maps: run values
-2	2	joint	observed	published	-	discovery array of 0: discovery values
-302	302	joint	observed	published	-	discovery array of 100: discovery values
-5	5	joint	observed	published	-	discovery array of 1: discovery values
-71	71	joint	observed	published	-	discovery array of 23: discovery values
-74	74	joint	observed	published	-	discovery array of 24: discovery values
-2	2	joint	observed	published	-	discovery bignum: discovery values
-3	3	joint	observed	published	-	discovery bytes of 0: discovery values
-3	3	joint	observed	published	-	discovery bytes of 1: discovery values
-3	3	joint	observed	published	-	discovery bytes of 4096: discovery values
-14	14	joint	observed	published	-	discovery cursor of 0 moves: discovery values
-19	19	joint	observed	published	-	discovery cursor of 1 moves: discovery values
-29	29	joint	observed	published	-	discovery cursor of 3 moves: discovery values
-49	49	joint	observed	published	-	discovery cursor of 7 moves: discovery values
-2	2	joint	observed	published	-	discovery entry map of 0: discovery values
-7	7	joint	observed	published	-	discovery entry map of 1: discovery values
-27	27	joint	observed	published	-	discovery entry map of 5: discovery values
-2	2	joint	observed	published	-	discovery field map of 0: discovery values
-5	5	joint	observed	published	-	discovery field map of 1: discovery values
-17	17	joint	observed	published	-	discovery field map of 5: discovery values
-2	2	joint	observed	published	hashbrown	discovery hash table of 0: discovery values
-4	4	joint	observed	published	hashbrown	discovery hash table of 1: discovery bytes
-11	8	joint	observed	published	hashbrown	discovery hash table of 1: discovery values
-8	8	joint	observed	published	hashbrown	discovery hash table of 5: discovery bytes
-31	28	joint	observed	published	hashbrown	discovery hash table of 5: discovery values
-2	2	joint	observed	published	-	discovery scalar: discovery values
-5	5	joint	observed	published	-	discovery tagged: discovery values
-2	2	joint	observed	published	-	discovery text of 0: discovery values
-1000	1000	joint	observed	published	-	discovery text of 1000: discovery bytes
-2	2	joint	observed	published	-	discovery text of 1000: discovery values
-1	1	joint	observed	published	-	discovery text of 1: discovery bytes
-2	2	joint	observed	published	-	discovery text of 1: discovery values
-64	64	joint	observed	published	-	discovery text of 64: discovery bytes
-2	2	joint	observed	published	-	discovery text of 64: discovery values
-65	65	joint	observed	published	-	discovery text of 65: discovery bytes
-2	2	joint	observed	published	-	discovery text of 65: discovery values
-4	4	joint	observed	published	-	discovery wrapped: discovery values
-317075	269860	total	observed	published	-	disordered text: run bytes
-82427	69947	total	observed	published	-	disordered text: run values
-17527	12807	total	observed	published	-	field map: run bytes
-4498	2645	total	observed	published	-	field map: run values
-28720643	14554618	total	observed	published	-	gapped values: run bytes
-1486552	988218	total	observed	published	-	gapped values: run values
+40251	15396	total	observed	published	-	deep cursors (Cursors): run bytes
+1582	661	total	observed	published	-	deep cursors (Cursors): run values
+70816	17209	total	observed	published	-	deep frames: run bytes
+2620	1247	total	observed	published	-	deep frames: run values
+16296	7213	total	observed	published	-	deep maps: run bytes
+661	350	total	observed	published	-	deep maps: run values
+2322	1218	joint	observed	published	-	discovery array of 0: discovery bytes
+42	29	joint	observed	published	-	discovery array of 0: discovery values
+50014	3918	joint	observed	published	-	discovery array of 100: discovery bytes
+1392	429	joint	observed	published	-	discovery array of 100: discovery values
+2957	1245	joint	observed	published	-	discovery array of 1: discovery bytes
+58	33	joint	observed	published	-	discovery array of 1: discovery values
+16447	1839	joint	observed	published	-	discovery array of 23: discovery bytes
+402	121	joint	observed	published	-	discovery array of 23: discovery values
+16474	1866	joint	observed	published	-	discovery array of 24: discovery bytes
+408	125	joint	observed	published	-	discovery array of 24: discovery values
+2322	1218	joint	observed	published	-	discovery bignum: discovery bytes
+42	29	joint	observed	published	-	discovery bignum: discovery values
+2331	1227	joint	observed	published	-	discovery bytes of 0: discovery bytes
+44	30	joint	observed	published	-	discovery bytes of 0: discovery values
+2331	1227	joint	observed	published	-	discovery bytes of 1: discovery bytes
+44	30	joint	observed	published	-	discovery bytes of 1: discovery values
+2331	1227	joint	observed	published	-	discovery bytes of 4096: discovery bytes
+44	30	joint	observed	published	-	discovery bytes of 4096: discovery values
+5942	1723	joint	observed	published	-	discovery cursor of 0 moves: discovery bytes
+128	56	joint	observed	published	-	discovery cursor of 0 moves: discovery values
+5942	1723	joint	observed	published	-	discovery cursor of 1 moves: discovery bytes
+133	61	joint	observed	published	-	discovery cursor of 1 moves: discovery values
+5942	1723	joint	observed	published	-	discovery cursor of 3 moves: discovery bytes
+143	71	joint	observed	published	-	discovery cursor of 3 moves: discovery values
+5942	1723	joint	observed	published	-	discovery cursor of 7 moves: discovery bytes
+163	91	joint	observed	published	-	discovery cursor of 7 moves: discovery values
+2378	1514	joint	observed	published	-	discovery entry map of 0: discovery bytes
+44	35	joint	observed	published	-	discovery entry map of 0: discovery values
+3095	1623	joint	observed	published	-	discovery entry map of 1: discovery bytes
+67	45	joint	observed	published	-	discovery entry map of 1: discovery values
+10667	2491	joint	observed	published	-	discovery entry map of 5: discovery bytes
+237	91	joint	observed	published	-	discovery entry map of 5: discovery values
+2322	1218	joint	observed	published	-	discovery field map of 0: discovery bytes
+42	29	joint	observed	published	-	discovery field map of 0: discovery values
+2957	1245	joint	observed	published	-	discovery field map of 1: discovery bytes
+58	33	joint	observed	published	-	discovery field map of 1: discovery values
+5785	1353	joint	observed	published	-	discovery field map of 5: discovery bytes
+126	49	joint	observed	published	-	discovery field map of 5: discovery values
+2378	1265	joint	observed	published	hashbrown	discovery hash table of 0: discovery bytes
+44	30	joint	observed	published	hashbrown	discovery hash table of 0: discovery values
+3099	1618	joint	observed	published	hashbrown	discovery hash table of 1: discovery bytes
+71	46	joint	observed	published	hashbrown	discovery hash table of 1: discovery values
+10639	2454	joint	observed	published	hashbrown	discovery hash table of 5: discovery bytes
+237	92	joint	observed	published	hashbrown	discovery hash table of 5: discovery values
+2322	1218	joint	observed	published	-	discovery scalar: discovery bytes
+42	29	joint	observed	published	-	discovery scalar: discovery values
+2957	1245	joint	observed	published	-	discovery tagged: discovery bytes
+58	33	joint	observed	published	-	discovery tagged: discovery values
+2322	1218	joint	observed	published	-	discovery text of 0: discovery bytes
+43	30	joint	observed	published	-	discovery text of 0: discovery values
+3322	2218	joint	observed	published	-	discovery text of 1000: discovery bytes
+59	45	joint	observed	published	-	discovery text of 1000: discovery values
+2323	1219	joint	observed	published	-	discovery text of 1: discovery bytes
+43	30	joint	observed	published	-	discovery text of 1: discovery values
+2386	1282	joint	observed	published	-	discovery text of 64: discovery bytes
+44	30	joint	observed	published	-	discovery text of 64: discovery values
+2387	1283	joint	observed	published	-	discovery text of 65: discovery bytes
+44	31	joint	observed	published	-	discovery text of 65: discovery values
+2948	1236	joint	observed	published	-	discovery wrapped: discovery bytes
+56	32	joint	observed	published	-	discovery wrapped: discovery values
+386779	336252	total	observed	published	-	disordered text: run bytes
+82890	70375	total	observed	published	-	disordered text: run values
+26540	20757	total	observed	published	-	field map: run bytes
+6058	3673	total	observed	published	-	field map: run values
+29120295	14822592	total	observed	published	-	gapped values: run bytes
+1489514	988800	total	observed	published	-	gapped values: run values
 16832	16832	measured	observed	published	-	gaps (Gaps): Gaps allocated
 11200	10496	measured	observed	published	-	gaps (Gaps): Gaps bytes
 12352	12352	measured	observed	published	-	gaps (Gaps): Gaps peak
 8192	8192	measured	observed	published	-	gaps (Gaps): Gaps retained
 556	555	measured	observed	published	-	gaps (Gaps): Gaps values
-43997	29649	total	observed	published	-	gaps (Gaps): run bytes
-11174	6247	total	observed	published	-	gaps (Gaps): run values
+61976	41859	total	observed	published	-	gaps (Gaps): run bytes
+13328	7451	total	observed	published	-	gaps (Gaps): run values
 320	320	measured	observed	published	-	gaps (OpenMaps): OpenMaps allocated
 384	240	measured	observed	published	-	gaps (OpenMaps): OpenMaps bytes
 320	320	measured	observed	published	-	gaps (OpenMaps): OpenMaps peak
 6	5	measured	observed	published	-	gaps (OpenMaps): OpenMaps values
-43997	29649	total	observed	published	-	gaps (OpenMaps): run bytes
-11174	6247	total	observed	published	-	gaps (OpenMaps): run values
-43997	29649	total	observed	published	-	gaps: run bytes
-11174	6247	total	observed	published	-	gaps: run values
-256	256	measured	observed	published	hashbrown	hash table (Buckets): Buckets bytes
-207	201	measured	observed	published	hashbrown	hash table (Buckets): Buckets values
-432166	103258	total	observed	published	hashbrown	hash table (Buckets): run bytes
-25330	7394	total	observed	published	hashbrown	hash table (Buckets): run values
-1	1	measured	observed	published	-	integers (Completion): Completion values
-44909	38313	total	observed	published	-	integers (Completion): run bytes
-15761	9192	total	observed	published	-	integers (Completion): run values
+61976	41859	total	observed	published	-	gaps (OpenMaps): run bytes
+13328	7451	total	observed	published	-	gaps (OpenMaps): run values
+61976	41859	total	observed	published	-	gaps: run bytes
+13328	7451	total	observed	published	-	gaps: run values
+512	512	measured	observed	published	hashbrown	hash table (Buckets): Buckets bytes
+414	402	measured	observed	published	hashbrown	hash table (Buckets): Buckets values
+454467	124708	total	observed	published	hashbrown	hash table (Buckets): run bytes
+27772	9210	total	observed	published	hashbrown	hash table (Buckets): run values
+2	2	measured	observed	published	-	integers (Completion): Completion values
+78808	69423	total	observed	published	-	integers (Completion): run bytes
+21811	13196	total	observed	published	-	integers (Completion): run values
 288	288	measured	observed	published	-	integers (Frames): Frames allocated
 384	240	measured	observed	published	-	integers (Frames): Frames bytes
 288	288	measured	observed	published	-	integers (Frames): Frames peak
 6	5	measured	observed	published	-	integers (Frames): Frames values
-44909	38313	total	observed	published	-	integers (Frames): run bytes
-15761	9192	total	observed	published	-	integers (Frames): run values
-27018	27018	measured	observed	published	-	integers (Instructions): Instructions bytes
-3002	3002	measured	observed	published	-	integers (Instructions): Instructions values
-44909	38313	total	observed	published	-	integers (Instructions): run bytes
-15761	9192	total	observed	published	-	integers (Instructions): run values
-8892	8892	measured	observed	published	-	integers (PlanBytes): PlanBytes allocated
-8316	7372	measured	observed	published	-	integers (PlanBytes): PlanBytes bytes
-6208	6208	measured	observed	published	-	integers (PlanBytes): PlanBytes peak
-4096	4096	measured	observed	published	-	integers (PlanBytes): PlanBytes retained
+78808	69423	total	observed	published	-	integers (Frames): run bytes
+21811	13196	total	observed	published	-	integers (Frames): run values
+54036	54036	measured	observed	published	-	integers (Instructions): Instructions bytes
+6004	6004	measured	observed	published	-	integers (Instructions): Instructions values
+78808	69423	total	observed	published	-	integers (Instructions): run bytes
+21811	13196	total	observed	published	-	integers (Instructions): run values
+8892	7519	measured	observed	published	-	integers (PlanBytes): PlanBytes allocated
+12408	11464	measured	observed	published	-	integers (PlanBytes): PlanBytes bytes
+6208	4835	measured	observed	published	-	integers (PlanBytes): PlanBytes peak
+4096	2723	measured	observed	published	-	integers (PlanBytes): PlanBytes retained
 4158	4157	measured	observed	published	-	integers (PlanBytes): PlanBytes values
-44909	38313	total	observed	published	-	integers (PlanBytes): run bytes
-15761	9192	total	observed	published	-	integers (PlanBytes): run values
-3003	1001	measured	observed	published	-	integers (Pushes): Pushes values
-44909	38313	total	observed	published	-	integers (Pushes): run bytes
-15761	9192	total	observed	published	-	integers (Pushes): run values
-44909	38313	total	observed	published	-	integers: run bytes
-15761	9192	total	observed	published	-	integers: run values
-2883252	1801436	total	observed	published	-	large permuted map: run bytes
-162846	103279	total	observed	published	-	large permuted map: run values
-156626	103593	joint	observed	published	-	large permuted map: total allocated
-2883252	1801436	joint	observed	published	-	large permuted map: total bytes
-92480	58400	joint	observed	published	-	large permuted map: total peak
-8256	8256	joint	observed	published	-	large permuted map: total retained
-162846	103279	joint	observed	published	-	large permuted map: total values
-2061160	767842	total	observed	published	-	long keys: run bytes
-158785	45554	total	observed	published	-	long keys: run values
-126295	41605	total	observed	published	-	map keys: run bytes
-7144	2605	total	observed	published	-	map keys: run values
+78808	69423	total	observed	published	-	integers (PlanBytes): run bytes
+21811	13196	total	observed	published	-	integers (PlanBytes): run values
+6006	2002	measured	observed	published	-	integers (Pushes): Pushes values
+78808	69423	total	observed	published	-	integers (Pushes): run bytes
+21811	13196	total	observed	published	-	integers (Pushes): run values
+78808	69423	total	observed	published	-	integers: run bytes
+21811	13196	total	observed	published	-	integers: run values
+3009525	1920829	total	observed	published	-	large permuted map: run bytes
+181913	116089	total	observed	published	-	large permuted map: run values
+156626	102206	joint	observed	published	-	large permuted map: total allocated
+3009525	1920829	joint	observed	published	-	large permuted map: total bytes
+92480	52917	joint	observed	published	-	large permuted map: total peak
+8256	6869	joint	observed	published	-	large permuted map: total retained
+181913	116089	joint	observed	published	-	large permuted map: total values
+2170817	786115	total	observed	published	-	long keys: run bytes
+159807	45980	total	observed	published	-	long keys: run values
+135474	49307	total	observed	published	-	map keys: run bytes
+8060	3203	total	observed	published	-	map keys: run values
 65	65	measured	observed	published	-	ordered map (Check): Check values
-231331	43991	total	observed	published	-	ordered map (Check): run bytes
-13996	4337	total	observed	published	-	ordered map (Check): run values
-231331	43991	total	observed	published	-	ordered map: run bytes
-13996	4337	total	observed	published	-	ordered map: run values
-8792	8192	measured	observed	published	-	permuted map (Compaction): Compaction bytes
-652	256	measured	observed	published	-	permuted map (Compaction): Compaction values
-231331	128543	total	observed	published	-	permuted map (Compaction): run bytes
-13996	8481	total	observed	published	-	permuted map (Compaction): run values
+247011	59000	total	observed	published	-	ordered map (Check): run bytes
+16390	5947	total	observed	published	-	ordered map (Check): run values
+247011	59000	total	observed	published	-	ordered map: run bytes
+16390	5947	total	observed	published	-	ordered map: run values
+12897	12288	measured	observed	published	-	permuted map (Compaction): Compaction bytes
+781	384	measured	observed	published	-	permuted map (Compaction): Compaction values
+247011	143552	total	observed	published	-	permuted map (Compaction): run bytes
+16390	10091	total	observed	published	-	permuted map (Compaction): run values
 728	292	measured	observed	published	-	permuted map (Comparisons): Comparisons bytes
 467	192	measured	observed	published	-	permuted map (Comparisons): Comparisons values
-231331	128543	total	observed	published	-	permuted map (Comparisons): run bytes
-13996	8481	total	observed	published	-	permuted map (Comparisons): run values
+247011	143552	total	observed	published	-	permuted map (Comparisons): run bytes
+16390	10091	total	observed	published	-	permuted map (Comparisons): run values
 8448	8448	measured	observed	published	-	permuted map (EntryArena): EntryArena allocated
 6272	5728	measured	observed	published	-	permuted map (EntryArena): EntryArena bytes
 6208	6208	measured	observed	published	-	permuted map (EntryArena): EntryArena peak
 160	159	measured	observed	published	-	permuted map (EntryArena): EntryArena values
-231331	128543	total	observed	published	-	permuted map (EntryArena): run bytes
-13996	8481	total	observed	published	-	permuted map (EntryArena): run values
+247011	143552	total	observed	published	-	permuted map (EntryArena): run bytes
+16390	10091	total	observed	published	-	permuted map (EntryArena): run values
 43008	18432	measured	observed	published	-	permuted map (Merging): Merging bytes
 2277	1028	measured	observed	published	-	permuted map (Merging): Merging values
-231331	128543	total	observed	published	-	permuted map (Merging): run bytes
-13996	8481	total	observed	published	-	permuted map (Merging): run values
+247011	143552	total	observed	published	-	permuted map (Merging): run bytes
+16390	10091	total	observed	published	-	permuted map (Merging): run values
 139722	76524	measured	observed	published	-	permuted map (Permutation): Permutation bytes
 5348	3662	measured	observed	published	-	permuted map (Permutation): Permutation values
-231331	128543	total	observed	published	-	permuted map (Permutation): run bytes
-13996	8481	total	observed	published	-	permuted map (Permutation): run values
-24506	15137	joint	observed	published	-	permuted map (Permutation): total allocated
-231331	128543	joint	observed	published	-	permuted map (Permutation): total bytes
-13632	8224	joint	observed	published	-	permuted map (Permutation): total peak
-1088	1088	joint	observed	published	-	permuted map (Permutation): total retained
-13996	8481	joint	observed	published	-	permuted map (Permutation): total values
+247011	143552	total	observed	published	-	permuted map (Permutation): run bytes
+16390	10091	total	observed	published	-	permuted map (Permutation): run values
+24506	14709	joint	observed	published	-	permuted map (Permutation): total allocated
+247011	143552	joint	observed	published	-	permuted map (Permutation): total bytes
+13632	7284	joint	observed	published	-	permuted map (Permutation): total peak
+1088	660	joint	observed	published	-	permuted map (Permutation): total retained
+16390	10091	joint	observed	published	-	permuted map (Permutation): total values
 8448	2176	measured	observed	published	-	permuted map (Scratch): Scratch allocated
 6272	2048	measured	observed	published	-	permuted map (Scratch): Scratch bytes
 6208	1600	measured	observed	published	-	permuted map (Scratch): Scratch peak
 160	51	measured	observed	published	-	permuted map (Scratch): Scratch values
-231331	128543	total	observed	published	-	permuted map (Scratch): run bytes
-13996	8481	total	observed	published	-	permuted map (Scratch): run values
+247011	143552	total	observed	published	-	permuted map (Scratch): run bytes
+16390	10091	total	observed	published	-	permuted map (Scratch): run values
 734	581	measured	observed	published	-	permuted map (Visited): Visited allocated
 3220	1884	measured	observed	published	-	permuted map (Visited): Visited bytes
 256	201	measured	observed	published	-	permuted map (Visited): Visited peak
 196	159	measured	observed	published	-	permuted map (Visited): Visited values
-231331	128543	total	observed	published	-	permuted map (Visited): run bytes
-13996	8481	total	observed	published	-	permuted map (Visited): run values
-231331	128543	total	observed	published	-	permuted map: run bytes
-13996	8481	total	observed	published	-	permuted map: run values
-431654	284645	total	observed	published	-	root map: run bytes
-25401	15418	total	observed	published	-	root map: run values
-4772786	277091	total	observed	published	-	text: run bytes
-1305904	133385	total	observed	published	-	text: run values
+247011	143552	total	observed	published	-	permuted map (Visited): run bytes
+16390	10091	total	observed	published	-	permuted map (Visited): run values
+247011	143552	total	observed	published	-	permuted map: run bytes
+16390	10091	total	observed	published	-	permuted map: run values
+455386	307539	total	observed	published	-	root map: run bytes
+28023	17224	total	observed	published	-	root map: run values
+6442505	478177	total	observed	published	-	text: run bytes
+1313623	134483	total	observed	published	-	text: run values
 10496	10432	measured	observed	published	-	texts (Texts): Texts allocated
-126720	96995	measured	observed	published	-	texts (Texts): Texts bytes
+128064	99264	measured	observed	published	-	texts (Texts): Texts bytes
 96	96	measured	observed	published	-	texts (Texts): Texts peak
-5635	4954	measured	observed	published	-	texts (Texts): Texts values
-136835	102451	total	observed	published	-	texts (Texts): run bytes
-7149	5600	total	observed	published	-	texts (Texts): run values
-136835	102451	total	observed	published	-	texts: run bytes
-7149	5600	total	observed	published	-	texts: run values
-72111	41393	total	observed	published	-	wide cursor: run bytes
-4069	2285	total	observed	published	-	wide cursor: run values
+5784	5120	measured	observed	published	-	texts (Texts): Texts values
+140764	106718	total	observed	published	-	texts (Texts): run bytes
+7695	6026	total	observed	published	-	texts (Texts): run values
+140764	106718	total	observed	published	-	texts: run bytes
+7695	6026	total	observed	published	-	texts: run values
+76876	45591	total	observed	published	-	wide cursor: run bytes
+4603	2652	total	observed	published	-	wide cursor: run values
 1003	1003	measured	observed	published	-	zeros (Appends): Appends bytes
 1030	1001	measured	observed	published	-	zeros (Appends): Appends values
-37629	32913	total	observed	published	-	zeros (Appends): run bytes
-9208	6103	total	observed	published	-	zeros (Appends): run values
+66736	60951	total	observed	published	-	zeros (Appends): run bytes
+15231	10107	total	observed	published	-	zeros (Appends): run values

@@ -1,0 +1,16 @@
+--- src/bounded/decode/construction/in_place/text.rs
++++ src/bounded/decode/construction/in_place/text.rs
+@@ -692,12 +692,12 @@
+             // `AllocatePayload` not granted) had its release settled at the
+             // operation's cleanup entry: the ticket is forgotten.
+             state.ticket = None;
+-            state.installed()?.phase = Phase::BufferFreed;
+             // SAFETY: the slot pairs the place with this state, whose written
+             // phase, matched above, proves the header initialized; it is
+             // recorded freed, so nothing uses it again whether or not the
+             // drop returns; a `Buffer`'s drop frees only its storage.
+             unsafe { place.drop_in_place(state) };
++            state.installed()?.phase = Phase::BufferFreed; // Planted: recorded after the drop.
+         }
+         Phase::BufferFreed => {
+             // The payload's permit, if one was granted, and the metadata are

@@ -69,7 +69,7 @@ fn a_refused_segment_preserves_the_emitted_prefix_and_position() {
     let value = ByteString::new(vec![0x5a; 100]);
     let at = |written: usize, finished: bool| EmitPosition {
         source: written,
-        hole: 0,
+        gap: 0,
         written,
         finished,
     };

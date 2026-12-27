@@ -20,7 +20,7 @@ pub mod record;
 use crate::bounded::decode::construction::TypedPosition;
 use crate::bounded::decode::construction::reclamation::AbortOnUnwind;
 use crate::sync::{AtomicBool, AtomicU64, Ordering};
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use record::{Recording, Session};
 
 /// The quantum of one bounded turn: three values and 64 bytes.
@@ -1222,8 +1222,25 @@ impl AdmissionTrace {
             .position(|(a, b)| a != b)
             .unwrap_or(actual.len().min(expected.len()));
         let start = at.saturating_sub(2);
+        // Sequences of one length differ only in amounts: every differing
+        // call, by index, actual then expected, so a change of one size
+        // shows each admission it moved, not only the first.
+        let mut changed = String::new();
+        if actual.len() == expected.len() {
+            for (index, (a, b)) in actual.iter().zip(expected).enumerate() {
+                if a != b {
+                    // Writing into a `String` cannot fail.
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut changed,
+                        format_args!("\n  call {index}: {a:?} (recorded {b:?})"),
+                    );
+                }
+            }
+        } else {
+            changed.push_str(" lengths differ; see the windows");
+        }
         panic!(
-            "admission replay: run={run}, first_difference={at}, actual_len={}, expected_len={}\nactual_window={:?}\nexpected_window={:?}\n{self:?}",
+            "admission replay: run={run}, first_difference={at}, actual_len={}, expected_len={}\nactual_window={:?}\nexpected_window={:?}\nchanged_calls:{changed}\n{self:?}",
             actual.len(),
             expected.len(),
             &actual[start..actual.len().min(at + 4)],

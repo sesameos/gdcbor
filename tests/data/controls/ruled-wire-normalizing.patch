@@ -1,0 +1,11 @@
+--- src/bounded/decode/construction/in_place/checked.rs
++++ src/bounded/decode/construction/in_place/checked.rs
+@@ -452,7 +452,7 @@
+     /// An ASCII rule's texts are all proven NFC by the quick check, so a
+     /// text it does not prove is refused before normalization runs; any
+     /// other rule's are validated strictly.
+-    const WIRE: crate::bounded::decode::Options = if RuledText::<R>::ASCII {
++    const WIRE: crate::bounded::decode::Options = if RuledText::<R>::ASCII && false { // Planted: an ASCII rule normalizes.
+         crate::bounded::decode::Options::quick_only(0)
+     } else {
+         crate::bounded::decode::Options::TEXT

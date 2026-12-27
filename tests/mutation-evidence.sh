@@ -2,8 +2,9 @@
 # The same production mutation domain, tests, features and toolchain in both
 # layers. Timeouts and noncompiling mutants are not counted as caught defects.
 # `unsafe fn` bodies are mutated like any other (--mutate-unsafe=true). A
-# survivor of both layers in a module holding `unsafe`, or a descendant of
-# one, is decided under Miri on the tests that reach it (the reach map,
+# survivor of both layers in a module within an unsafe trust boundary (the
+# census's `tainted`, tests/unsafe_census.rs) is decided under Miri on the
+# tests that reach it (the reach map,
 # tests/reach-map.sh; the judge, tests/miri-owned.sh --judge), against an
 # unmutated Miri gate run of the same identity. The domains, the layers'
 # comparison, the Miri plan and the run's verdict are the gate tool's

@@ -9,9 +9,13 @@ use super::super::boundary::{Valuation, boundary, position};
 use super::super::*;
 use super::construction::reclamation::{Cleanup, Slot, with_cleanup};
 use super::construction::stable::{self, Admitted, Installed, PENDING_UNITS, Pending, Ticket};
-use super::initialization::init_field;
+use super::initialization::{InitSteps, Initialize, field, init_field};
 use crate::sync::{Atomics, Representation};
 use core::mem::{self, MaybeUninit, size_of};
+
+mod element;
+pub use element::Element;
+pub(crate) use element::{erase_newest, erase_work, erasures, overwrite};
 
 /// The old allocation's elements still to relocate, and its permit. Field
 /// order frees the old allocation before releasing its permit.
@@ -83,7 +87,13 @@ enum State<T, P> {
 /// budget: that pairing is refused at the entry
 /// ([`Budget::validate_owner`]), never adopted. Whether the owner is
 /// initialized is the pending's own state, never read from its identity.
-pub struct Storage<T, P, O: Origin> {
+///
+/// An arena of payload ([`Element::PAYLOAD`]) erases every slot an element
+/// leaves, by relocation, truncation or cleanup, in the unit that moves or
+/// drops it: its spare capacity holds no payload, so an emptied allocation is
+/// freed as any other is. Its drop, which no policy performs, erases what it
+/// still holds first.
+pub struct Storage<T: Element, P, O: Origin> {
     state: State<T, P>,
     pending: Pending<O>,
     holder: Option<Ticket>,
@@ -164,12 +174,14 @@ impl Default for StoragePosition {
 }
 
 /// How an arena's cleanup disposes of its settled elements: one admitted
-/// unit each ([`Storage::reclaim_step`], elements that drop), or all of them
-/// in one unit (`Storage::reclaim_copy_step`, plain data).
+/// unit each ([`Storage::reclaim_step`], elements that drop), all of them
+/// in one unit (`Storage::reclaim_copy_step`, plain data), or, plain data
+/// that is payload ([`Element::PAYLOAD`]), a quantum of them erased per unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ElementCleanup {
     Dropped,
     Discarded,
+    Erased,
 }
 
 /// What an arena's own cleanup admits from a position: two positions of one
@@ -203,6 +215,9 @@ pub enum Elements {
     Each(usize),
     /// Discarded at once, in one unit if any is held.
     Any(bool),
+    /// Erased a quantum per unit, newest first: their number, which fixes
+    /// every window.
+    Erased(usize),
 }
 
 /// What a holder that steps an arena's cleanup only while the arena is not
@@ -246,7 +261,10 @@ impl StoragePosition {
             relocating,
             elements: match cleanup {
                 ElementCleanup::Discarded if !relocating => Elements::Any(held > 0),
-                ElementCleanup::Dropped | ElementCleanup::Discarded => Elements::Each(held),
+                ElementCleanup::Erased if !relocating => Elements::Erased(held),
+                ElementCleanup::Dropped | ElementCleanup::Discarded | ElementCleanup::Erased => {
+                    Elements::Each(held)
+                }
             },
         }
     }
@@ -288,8 +306,13 @@ impl<T, P> Spare<'_, T, P> {
     }
 
     /// Remove the newest element, freeing a slot: within the step's unit
-    /// that consumes it.
-    pub fn pop(&mut self) -> Option<T> {
+    /// that consumes it. Bookkeeping only: payload leaves an arena erased
+    /// (`Storage::truncate_copy_step`), so popping it does not compile.
+    pub fn pop(&mut self) -> Option<T>
+    where
+        T: Element,
+    {
+        const { assert!(!T::PAYLOAD, "payload is erased, never popped") };
         self.owned.items.pop()
     }
 
@@ -331,7 +354,7 @@ const WRITE: Capped<Caller> = Capped::new(Caller, 1, TURN.bytes);
 /// it, the relocation's publication and its settlement.
 const GROWTH_WRITES: u64 = 4;
 
-impl<T, P, O: Origin> Storage<T, P, O> {
+impl<T: Element, P, O: Origin> Storage<T, P, O> {
     /// An empty settled arena, no growth staged.
     const EMPTY: State<T, P> = State::Settled {
         arena: Owned::new(),
@@ -362,9 +385,18 @@ impl<T, P, O: Origin> Storage<T, P, O> {
         staging
     };
 
-    /// One element drained, or relocated into a grown allocation: one
-    /// admitted unit of its bytes.
+    /// One element drained, payload erased where it was: one admitted unit
+    /// of its bytes.
     const ELEMENT: Unit<Caller> = Unit::written::<T>(Caller);
+
+    /// One element relocated into a grown allocation: one admitted unit of
+    /// its bytes, and, for payload, of the bytes erased behind it.
+    const RELOCATED: Unit<Caller> = {
+        let size = size_of::<T>() as u64;
+        let bytes = if T::PAYLOAD { 2 * size } else { size };
+        assert!(bytes <= TURN.bytes, "a relocation exceeds one quantum");
+        Unit::new(Caller, 1, bytes)
+    };
 
     /// A caller's phase transition when nothing is held, or a truncation of
     /// plain data: one unit of no bytes.
@@ -383,11 +415,6 @@ impl<T, P, O: Origin> Storage<T, P, O> {
     /// read.
     pub(crate) const TRANSFER_PARTS: usize = Self::TRANSFER.len();
 
-    /// The units initializing an arena in place: its state, its ticket, and
-    /// its pending custody's ([`PENDING_UNITS`], the owner's state among
-    /// them), one field each, each at most a quantum.
-    pub(crate) const INIT_STEPS: usize = 2 + PENDING_UNITS;
-
     /// The work of a whole transfer into an owner's arena
     /// ([`Self::transfer_step`]): its three parts, each one unit.
     pub(crate) fn transfer_work<R>() -> Result<WriteWork, BoundedError<R>> {
@@ -399,10 +426,23 @@ impl<T, P, O: Origin> Storage<T, P, O> {
         .ok_or(BoundedError::Overflow)
     }
 
-    /// The work of moving `count` elements: drained, or relocated into a
-    /// grown allocation.
+    /// The work of draining `count` elements.
     pub(crate) fn element_work<R>(count: u64) -> Result<WriteWork, BoundedError<R>> {
         Self::ELEMENT.times(count)
+    }
+
+    /// The work of relocating `count` elements into grown allocations.
+    pub(crate) fn relocation_work<R>(count: u64) -> Result<WriteWork, BoundedError<R>> {
+        Self::RELOCATED.times(count)
+    }
+
+    /// Drop the newest of `items`, payload erased first; false when there is
+    /// none.
+    fn drop_newest(items: &mut Vec<T>) -> bool {
+        if let Some(newest) = items.last_mut() {
+            T::erase(core::slice::from_mut(newest));
+        }
+        items.pop().is_some()
     }
 
     /// The work of `count` transitions or truncations, one unit of no bytes
@@ -441,43 +481,6 @@ impl<T, P, O: Origin> Storage<T, P, O> {
             pending: Pending::deferred(),
             holder: None,
         }
-    }
-
-    /// Initialize the empty arena directly in its final destination, `slot`,
-    /// one field per admitted unit ([`Self::INIT_STEPS`]): its state, its
-    /// ticket, then its pending custody's units, the owner unobserved. No
-    /// prefix owns a resource: the unobserved owner holds no session.
-    /// Refused once initialized: a second write would discard whatever the
-    /// arena has acquired since. True once every unit is written.
-    pub(crate) fn initialize_step<A: Allocator<Permit = P, Origin = O>>(
-        mut slot: Slot<'_, Self, usize>,
-        a: &mut A,
-    ) -> BoundedResult<bool, A> {
-        use super::initialization::field;
-        let (place, units) = slot.parts();
-        if Bound::new(Predicate::Prefix, Self::INIT_STEPS).reached(a, *units) {
-            return Err(BoundedError::PlanMismatch);
-        }
-        let raw = place.as_ptr(units);
-        // SAFETY: the slot's place is valid, aligned and writable for the
-        // arena, its units below `*units` written; each projection reaches
-        // one field by field syntax, forming no reference to the whole.
-        unsafe {
-            match *units {
-                0 => field(core::ptr::addr_of_mut!((*raw).state), || Self::EMPTY, a)?,
-                1 => field(core::ptr::addr_of_mut!((*raw).holder), || None, a)?,
-                // The owner uninitialized: the arena's first acquisition
-                // entry makes it.
-                unit => stable::initialize_pending(
-                    core::ptr::addr_of_mut!((*raw).pending),
-                    unit - 2,
-                    None,
-                    a,
-                )?,
-            }
-        }
-        *units += 1;
-        Ok(*units == Self::INIT_STEPS)
     }
 
     /// Drop in place the first `written` units [`Self::initialize_step`]
@@ -856,15 +859,17 @@ impl<T, P, O: Origin> Storage<T, P, O> {
     ) -> BoundedResult<(), A> {
         let (next, result) = match mem::replace(&mut self.state, Self::EMPTY) {
             settled @ State::Settled { .. } => (settled, Err(BoundedError::PlanMismatch)),
-            State::Relocating { mut from, mut into } => match Self::ELEMENT.admit(a) {
+            State::Relocating { mut from, mut into } => match Self::RELOCATED.admit(a) {
                 Err(error) => (State::Relocating { from, into }, Err(error)),
                 Ok(()) => {
                     let moved = into.peek().items.len();
                     boundary!(a, Predicate::Growth => Valuation::Relocate);
                     boundary!(a, Predicate::Relocation => position(moved, moved + from.remaining.len()));
                     // The grown allocation reserved more than every old
-                    // element, so the push never reallocates.
-                    if let Some(value) = from.remaining.next() {
+                    // element, so the push never reallocates. Payload's old
+                    // slot is erased in this unit, so the old allocation is
+                    // freed holding none.
+                    if let Some(value) = T::take_oldest(&mut from.remaining) {
                         into.get().items.push(value);
                     }
                     if from.remaining.as_slice().is_empty() {
@@ -896,15 +901,19 @@ impl<T, P, O: Origin> Storage<T, P, O> {
         result
     }
 
-    /// The settled arena, taken, leaving an empty one; or, while its
-    /// elements are relocating, one admitted unit of the relocation and
-    /// `None`. A staged growth stays with the storage for its cleanup.
-    /// Acquires nothing ([`Self::settle_step`]).
-    pub(crate) fn take_step<A: Releasing<Permit = P, Origin = O>>(
-        &mut self,
-        a: &mut A,
-    ) -> BoundedResult<Option<Owned<T, P>>, A> {
-        Ok(self.settle_step(a)?.map(mem::take))
+    /// The settled arena, taken with the owner its acquisitions were bound
+    /// under ([`Self::owner_id`], which the storage keeps after its
+    /// allocation moves out), leaving an empty arena; `None` while its
+    /// elements are relocating, which only [`Self::settle_step`] advances.
+    /// The one publication of a storage's arena: admits nothing and moves
+    /// nothing else, a staged growth staying with the storage for its
+    /// cleanup.
+    pub fn take_settled(&mut self) -> Option<PublishedArena<T, P>> {
+        let owner = self.owner_id();
+        match &mut self.state {
+            State::Settled { arena, .. } => Some(PublishedArena::new(mem::take(arena), owner)),
+            State::Relocating { .. } | State::Relocated { .. } => None,
+        }
     }
 
     /// One admitted unit of growth: the staging block acquired, the grown
@@ -1201,7 +1210,10 @@ impl<T, P, O: Origin> Storage<T, P, O> {
                         relocated - 1
                     };
                     boundary!(cleanup, Predicate::Relocation => position(drained, held));
-                    if into.get().items.pop().is_none() {
+                    if !Self::drop_newest(&mut into.get().items) {
+                        if let Some(newest) = from.remaining.as_mut_slice().last_mut() {
+                            T::erase(core::slice::from_mut(newest));
+                        }
                         from.remaining.next_back();
                     }
                     if from.remaining.as_slice().is_empty() {
@@ -1216,7 +1228,7 @@ impl<T, P, O: Origin> Storage<T, P, O> {
                 match Self::ELEMENT.admit(cleanup) {
                     Err(error) => (State::Relocated { into }, Err(error)),
                     Ok(()) => {
-                        into.get().items.pop();
+                        Self::drop_newest(&mut into.get().items);
                         (State::Relocated { into }, Ok(false))
                     }
                 }
@@ -1280,7 +1292,7 @@ impl<T, P, O: Origin> Storage<T, P, O> {
     ) -> (State<T, P>, BoundedResult<bool, A>) {
         let admitted = if !arena.items.is_empty() {
             Self::ELEMENT.admit(cleanup).map(|()| {
-                arena.items.pop();
+                Self::drop_newest(&mut arena.items);
                 false
             })
         } else if arena.release() {
@@ -1335,10 +1347,11 @@ impl<T, P, O: Origin> Storage<T, P, O> {
     }
 }
 
-impl<T: Copy, P, O: Origin> Storage<T, P, O> {
+impl<T: Element + Copy, P, O: Origin> Storage<T, P, O> {
     /// Remaining Copy cleanup calls, including completion. Block-free
-    /// settled storage clears in one unit; physical growth is released
-    /// before that clear. Relocation still drains complete elements.
+    /// settled storage clears in one unit, or, payload, in one per erasure
+    /// window; physical growth is released before that. Relocation still
+    /// drains complete elements.
     pub(crate) fn reclaim_copy_remaining(&self) -> Option<u64> {
         match &self.state {
             State::Settled { arena, growth } => {
@@ -1346,7 +1359,12 @@ impl<T: Copy, P, O: Origin> Storage<T, P, O> {
                     Growth::Idle | Growth::Staging => 0,
                     Growth::Staged(_) | Growth::Ready(_) | Growth::Retired(_) => 1,
                 };
-                Some(growth + u64::from(!arena.items.is_empty()) + u64::from(arena.holds()) + 1)
+                let elements = if T::PAYLOAD {
+                    erasures::<T>(arena.items.len())?
+                } else {
+                    u64::from(!arena.items.is_empty())
+                };
+                elements.checked_add(growth + u64::from(arena.holds()) + 1)
             }
             State::Relocating { .. } | State::Relocated { .. } => self.reclaim_remaining(),
         }
@@ -1361,7 +1379,8 @@ impl<T: Copy, P, O: Origin> Storage<T, P, O> {
         }
     }
 
-    /// Discard settled plain data beyond `len` in one unit, keeping the
+    /// Discard settled plain data beyond `len` in one unit, or, payload,
+    /// erase the newest window of it ([`erase_newest`]), keeping the
     /// allocation and its reservation; while its elements are relocating,
     /// one unit of the relocation instead. True once truncated.
     pub fn truncate_copy_step<A: Allocator<Permit = P, Origin = O>>(
@@ -1372,15 +1391,21 @@ impl<T: Copy, P, O: Origin> Storage<T, P, O> {
         let Some(arena) = self.settle_step(a)? else {
             return Ok(false);
         };
+        let shorter = boundary!(a, Predicate::ArenaLength, len, arena.items.len()).is_lt();
+        if T::PAYLOAD && shorter {
+            erase_newest(&mut arena.items, len, a)?;
+            return Ok(arena.items.len() == len);
+        }
         Self::STEP.admit(a)?;
-        if boundary!(a, Predicate::ArenaLength, len, arena.items.len()).is_lt() {
+        if shorter {
             arena.items.truncate(len);
         }
         Ok(true)
     }
 
     /// [`Self::reclaim_step`], discarding settled plain data in one unit
-    /// instead of one value at a time. Its entry settles the pending custody
+    /// instead of one value at a time, or, payload, erasing a quantum of it
+    /// per unit ([`erase_newest`]). Its entry settles the pending custody
     /// ([`Self::enter_cleanup`]) before that unit; falling through to
     /// [`Self::reclaim_step`] enters again, which settles nothing a second
     /// time: the pending is idle by then. A staging growth holds no block,
@@ -1400,23 +1425,80 @@ impl<T: Copy, P, O: Origin> Storage<T, P, O> {
         } = &mut self.state
             && !arena.items.is_empty()
         {
-            Self::STEP.admit(cleanup)?;
-            arena.items.clear();
+            if T::PAYLOAD {
+                erase_newest(&mut arena.items, 0, cleanup)?;
+            } else {
+                Self::STEP.admit(cleanup)?;
+                arena.items.clear();
+            }
             return Ok(false);
         }
         self.reclaim_under(cleanup)
     }
 }
 
-impl<T, P, O: Origin> Default for Storage<T, P, O> {
+impl<T: Element, P, O: Origin> Default for Storage<T, P, O> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T, P, O: Origin> Drop for Storage<T, P, O> {
+/// The units initializing an arena in place: its state, its ticket, and its
+/// pending custody's ([`PENDING_UNITS`], the owner's state among them), one
+/// field each, each at most a quantum.
+impl<T: Element, P, O: Origin> InitSteps for Storage<T, P, O> {
+    const INIT_STEPS: usize = 2 + PENDING_UNITS;
+}
+
+// SAFETY: each unit is one admitted field write through the slot's place,
+// by field syntax ([`field`], `stable::initialize_pending` for the pending
+// custody's own fields), the count advanced by one after it: the state, the
+// ticket, then the pending's units, the owner unobserved. No prefix owns a
+// resource: the unobserved owner holds no session. Refused once built: a
+// second write would discard whatever the arena has acquired since.
+unsafe impl<T: Element, P, O: Origin, A: Allocator<Permit = P, Origin = O>> Initialize<A>
+    for Storage<T, P, O>
+{
+    type Args = ();
+
+    /// The empty arena [`Storage::new`] builds, one unit in its final
+    /// destination `slot`.
+    fn initialize_step(
+        mut slot: Slot<'_, Self, usize>,
+        (): (),
+        a: &mut A,
+    ) -> BoundedResult<bool, A> {
+        let (place, units) = slot.parts();
+        if Bound::new(Predicate::Prefix, Self::INIT_STEPS).reached(a, *units) {
+            return Err(BoundedError::PlanMismatch);
+        }
+        let raw = place.as_ptr(units);
+        // SAFETY: the slot's place is valid, aligned and writable for the
+        // arena, its units below `*units` written; each projection reaches
+        // one field by field syntax, forming no reference to the whole.
+        unsafe {
+            match *units {
+                0 => field(core::ptr::addr_of_mut!((*raw).state), || Self::EMPTY, a)?,
+                1 => field(core::ptr::addr_of_mut!((*raw).holder), || None, a)?,
+                // The owner uninitialized: the arena's first acquisition
+                // entry makes it.
+                unit => stable::initialize_pending(
+                    core::ptr::addr_of_mut!((*raw).pending),
+                    unit - 2,
+                    None,
+                    a,
+                )?,
+            }
+        }
+        *units += 1;
+        Ok(*units == Self::INIT_STEPS)
+    }
+}
+
+impl<T: Element, P, O: Origin> Drop for Storage<T, P, O> {
     /// The terminal release of storage dropped without stepped cleanup:
-    /// every allocation, staged, relocating or settled, freed with its
+    /// payload still held erased, with no policy to admit it; every
+    /// allocation, staged, relocating or settled, freed with its
     /// permit, each a release its acquisition paid for; whatever credit the
     /// pending custody still holds forfeited, each obligation into its own
     /// origin, with no policy performing it. Allocation-free and
@@ -1425,18 +1507,25 @@ impl<T, P, O: Origin> Drop for Storage<T, P, O> {
     fn drop(&mut self) {
         self.enter_cleanup(Performer::None);
         match mem::replace(&mut self.state, Self::EMPTY) {
-            State::Settled { arena, growth } => {
+            State::Settled { mut arena, growth } => {
+                // A staged or ready arena beside it is empty.
                 Self::release_growth(growth);
+                T::erase(&mut arena.items);
                 drop(arena);
             }
-            State::Relocating { from, into } => {
+            State::Relocating { mut from, mut into } => {
+                T::erase(from.remaining.as_mut_slice());
                 drop(from);
+                T::erase(&mut into.get().items);
                 // SAFETY: the grown arena owns its relocated elements, its
                 // allocation and its permit, dropped as a vector's.
                 unsafe { into.dispose() };
             }
-            // SAFETY: as above.
-            State::Relocated { into } => unsafe { into.dispose() },
+            State::Relocated { mut into } => {
+                T::erase(&mut into.get().items);
+                // SAFETY: as above.
+                unsafe { into.dispose() };
+            }
         }
     }
 }
@@ -2037,7 +2126,7 @@ mod tests {
                 let slot = unsafe {
                     Slot::new(Place::root(core::ptr::NonNull::from(&mut raw)), &mut units)
                 };
-                Arena::initialize_step(slot, &mut r).expect("an unlimited unit");
+                Arena::initialize_step(slot, (), &mut r).expect("an unlimited unit");
             }
             assert_eq!(units, written);
             // SAFETY: exactly the first `written` units are initialized,
@@ -2060,6 +2149,77 @@ mod tests {
                 (written, written),
                 "{written} units: one admitted unit, consumed whole, per field written"
             );
+        }
+    }
+
+    /// A payload arena, grown and then cleaned up from every growth
+    /// position, stays within what its bounds charge: each relocation admits
+    /// the byte moved and the byte erased behind it, cleanup admits every
+    /// byte erased once and takes no more calls than it declares, each
+    /// refused once with nothing moved.
+    #[test]
+    fn a_payload_arena_erases_as_it_relocates_and_as_it_is_cleaned_up() {
+        for steps in 0..=80usize {
+            let mut a = Limits::unlimited();
+            let mut storage = Storage::<u8, Reservation, Family>::new();
+            while storage.len() < 64 {
+                if let Some(spare) = storage.reserve_step(usize::MAX, &mut a).unwrap() {
+                    let room = spare.room();
+                    spare.extend(&[0x5a; 64][..room], &mut a);
+                }
+            }
+            for _ in 0..steps {
+                let stage = storage.position().stage;
+                let before = a.used();
+                if storage.reserve_step(usize::MAX, &mut a).unwrap().is_some() {
+                    break;
+                }
+                if stage == StorageStage::Relocating {
+                    let used = a.used();
+                    assert_eq!(
+                        (used.values - before.values, used.bytes - before.bytes),
+                        (1, 2),
+                        "a byte moved and a byte erased"
+                    );
+                }
+            }
+            let held = storage.len() as u64;
+            let settled = storage.settled().is_some();
+            let declared = storage.reclaim_copy_remaining().unwrap();
+            let before = a.used();
+            let mut calls = 0u64;
+            loop {
+                let position = storage.position();
+                a.refuse_next();
+                let refused = storage.reclaim_copy_step(&mut Cleanup::new(&mut a));
+                a.clear_refusal();
+                let done = match refused {
+                    Err(BoundedError::Refused(_)) => {
+                        assert_eq!(storage.position(), position, "a refused unit moved");
+                        storage
+                            .reclaim_copy_step(&mut Cleanup::new(&mut a))
+                            .unwrap()
+                    }
+                    // A prepaid release admits nothing.
+                    other => other.unwrap(),
+                };
+                calls += 1;
+                assert!(
+                    calls <= declared,
+                    "{steps} steps: cleanup exceeded its count"
+                );
+                if done {
+                    break;
+                }
+            }
+            if settled {
+                assert_eq!(
+                    a.used().bytes - before.bytes,
+                    held,
+                    "{steps} steps: every byte erased once"
+                );
+            }
+            assert_eq!(a.live_bytes(), 0, "{steps} steps: storage kept");
         }
     }
 
@@ -2222,7 +2382,8 @@ mod tests {
                 bound.peak
             );
             assert_eq!(a.live_bytes(), bound.held, "{n}: the bytes held at the end");
-            let relocation = Arena::element_work::<()>(relocated).expect("the domain's work fits");
+            let relocation =
+                Arena::relocation_work::<()>(relocated).expect("the domain's work fits");
             // The first growth's settlement write is never made.
             let writes = (growths * GROWTH_WRITES).saturating_sub(u64::from(growths != 0));
             let used = a.used();

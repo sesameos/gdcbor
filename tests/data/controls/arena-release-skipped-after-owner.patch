@@ -1,6 +1,6 @@
 --- src/bounded/decode/cursor/publication.rs
 +++ src/bounded/decode/cursor/publication.rs
-@@ -143,7 +143,8 @@
+@@ -170,7 +170,8 @@
              }
              1 => {
                  Self::PERMIT.admit(cleanup)?;
@@ -9,4 +9,4 @@
 +                if boundary!(cleanup, Predicate::Prefix, transferred, STORAGE_PARTS).is_eq() {
                      // SAFETY: as above, the storage's last part transferred
                      // is the permit written.
-                     unsafe { core::ptr::drop_in_place(addr_of_mut!((*raw).entries.permit)) };
+                     unsafe { core::ptr::drop_in_place(addr_of_mut!((*raw).storage.permit)) };

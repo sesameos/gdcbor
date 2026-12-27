@@ -1,10 +1,15 @@
 --- src/bounded/decode/cursor.rs
 +++ src/bounded/decode/cursor.rs
-@@ -324,1 +324,6 @@
+@@ -325,7 +325,11 @@
+                     .ok_or(BoundedError::Overflow)?,
+                 ),
+             );
 -            set(RetainedPlace::Normalization, normalizations);
 +            // Planted: normalization requests are omitted from the shared bound.
 +            set(RetainedPlace::Normalization, ResourceBound {
 +                allocated: 0,
 +                ..normalizations
 +            });
-+
+             // Each output compared, then, equal to its source and no longer
+             // than its item, erased.
+             set(

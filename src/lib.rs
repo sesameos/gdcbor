@@ -106,6 +106,11 @@ pub use byte_string::ByteString;
 mod fixed_bytes;
 pub use fixed_bytes::FixedBytes;
 
+#[cfg(feature = "derive")]
+mod uuid_bytes;
+#[cfg(feature = "derive")]
+pub use uuid_bytes::UuidBytes;
+
 mod bool_value;
 
 mod float;
@@ -167,6 +172,9 @@ pub use stabilized_text::{StabilizedText, UNICODE_VERSION, is_assigned};
 mod ascii_text;
 pub use ascii_text::AsciiText;
 
+mod ruled_text;
+pub use ruled_text::{RuledText, TextRule};
+
 mod string_util;
 
 mod simple;
@@ -207,11 +215,8 @@ pub use dcbor_derive::{
     CBORBoundedDecodable, CBORBoundedEncodable, CBORCddl, CBORCodable, CBORDecodable, CBOREncodable,
 };
 
-/// The crate's own name inside its unit tests, so the paths the derives
-/// generate (`dcbor::...`) resolve where a unit test derives a record: the
-/// generated code itself is what those tests measure. Gated as the one
-/// module that derives is (`in_place`'s `derived` census).
-#[cfg(all(test, feature = "std", feature = "derive"))]
+/// The same derive expansions serve the library's carriers and consumers.
+#[cfg(feature = "derive")]
 extern crate self as dcbor;
 
 #[doc(hidden)]

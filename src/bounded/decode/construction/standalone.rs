@@ -129,7 +129,9 @@ impl<'d, 'a, 'v, T: InPlace<A>, A: Allocator> Standalone<'d, 'a, 'v, T, A> {
         in_place::remaining::<T, A>(self.slot().into_observe())
     }
 
-    /// The session's custody observation: its stage and the binding's own.
+    /// The session's inline position: its stage and the binding's own.
+    /// For recursive bindings, collect [`Custodial::observe_custody`] before
+    /// stepping again to include every boxed payload's observation.
     pub fn observe(&mut self) -> SessionObservation<<T::State as Custody>::Observation> {
         self.session.observe()
     }

@@ -1,14 +1,14 @@
---- src/bounded/encoding.rs
-+++ src/bounded/encoding.rs
-@@ -1892,8 +1892,10 @@
-                 None => return Err(BoundedError::PlanMismatch),
-             }
-         } else {
-+            let instruction = source.instruction(frame.next);
-+            frame.next = next;
-             INDEXED.admit(a)?;
--            Some(source.instruction(frame.next))
-+            Some(instruction)
-         };
-         frame.next = next;
-         // A transition that yielded no entry is its own step's progress.
+--- src/bounded/encoding/preparation/fetch.rs
++++ src/bounded/encoding/preparation/fetch.rs
+@@ -118,8 +118,10 @@
+         return Ok(Fetched::Instruction(Instruction::End));
+     }
+     if !frame.cursor {
++        // Planted: the instruction requested before its unit is admitted.
++        let instruction = frame.source.instruction(frame.next);
+         INDEXED.admit(a)?;
+-        return Ok(Fetched::Instruction(frame.source.instruction(frame.next)));
++        return Ok(Fetched::Instruction(instruction));
+     }
+     let top = cursors
+         .len()

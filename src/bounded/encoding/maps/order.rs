@@ -1,7 +1,11 @@
-use super::*;
-use crate::bounded::boundary::{boundary, side};
-use decode::comparison::compare_step;
-use decode::initialization::{init_field, init_part};
+use crate::bounded::boundary::{Bound, Predicate, boundary, side};
+use crate::bounded::decode::comparison::compare_step;
+use crate::bounded::decode::construction::reclamation::Cleanup;
+use crate::bounded::decode::initialization::in_place;
+use crate::bounded::decode::storage::{Element, Storage};
+use crate::bounded::encoding::units::PreparationPlace;
+use crate::bounded::{Allocator, BoundedError, BoundedResult, Origin, Owned, Unit, at};
+use core::cmp;
 
 /// One step of a merge: a run begun or passed, a phase changed, the merge
 /// finished.
@@ -23,6 +27,8 @@ pub(in crate::bounded::encoding) struct Entry {
     pub end: usize,
     pub output: usize,
 }
+
+impl Element for Entry {}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OrderPhase {
@@ -48,47 +54,41 @@ pub struct OrderPosition {
     pub scratch: usize,
 }
 
+/// The merge ordering of a map's entries: its scratch arena and its merge's
+/// bounds, private to it, so only its own steps change them; its holder
+/// reads them through [`Self::reclaim_remaining`],
+/// [`Self::observe_custody`], [`Self::scratch_position`] and
+/// [`Self::merge`].
 pub(in crate::bounded::encoding) struct Order<P, O: Origin> {
-    pub(in crate::bounded::encoding) scratch: Storage<Entry, P, O>,
+    scratch: Storage<Entry, P, O>,
     position: OrderPosition,
-    pub(in crate::bounded::encoding) middle: usize,
-    pub(in crate::bounded::encoding) end: usize,
-    pub(in crate::bounded::encoding) forward: bool,
+    middle: usize,
+    end: usize,
+    forward: bool,
+}
+
+in_place! {
+    /// The scratch arena, then the scalar fields: the empty ordering
+    /// [`Order::new`] builds.
+    impl<P, O: Origin> InitSteps for Order<P, O> {}
+    // SAFETY: each unit is one admitted write through the slot's place, a
+    // unit of the scratch arena or one scalar field by field syntax, the
+    // count advanced by one after it; every factory builds resource-free
+    // metadata, so an incomplete prefix owns nothing. Refused once built.
+    unsafe impl<P, O: Origin, A: Allocator<Permit = P, Origin = O>> Initialize<A> for Order<P, O> {
+        fn initialize_step((): ()) {
+            parts(scratch = ());
+            fields(
+                position = OrderPosition::default,
+                middle = || 0,
+                end = || 0,
+                forward = || true,
+            );
+        }
+    }
 }
 
 impl<P, O: Origin> Order<P, O> {
-    /// Every unit of [`Self::initialize_step`]: the scratch arena and four
-    /// scalar fields.
-    pub const INIT_STEPS: usize = Storage::<Entry, P, O>::INIT_STEPS + 4;
-
-    /// Initialize one unit of the empty ordering [`Self::new`] builds in
-    /// `slot`, its destination paired with its units initialized: the
-    /// scratch arena, then one scalar field per unit. An incomplete prefix
-    /// owns nothing. Refused once initialized.
-    pub fn initialize_step<A: Allocator<Permit = P, Origin = O>>(
-        mut slot: decode::construction::reclamation::Slot<'_, Self, usize>,
-        a: &mut A,
-    ) -> BoundedResult<bool, A> {
-        let storage = Storage::<Entry, P, O>::INIT_STEPS;
-        let units = *slot.custody();
-        if Bound::new(Predicate::Prefix, storage).below(a, units) {
-            init_part!(slot, scratch, 0, a, |scratch| Storage::initialize_step(
-                scratch, a
-            )?);
-            return Ok(false);
-        }
-        match *slot.custody() - storage {
-            0 => init_field!(slot, position, OrderPosition::default, a)?,
-            1 => init_field!(slot, middle, || 0, a)?,
-            2 => init_field!(slot, end, || 0, a)?,
-            3 => init_field!(slot, forward, || true, a)?,
-            _ => return Err(BoundedError::PlanMismatch),
-        }
-        let units = slot.custody();
-        *units += 1;
-        Ok(*units == Self::INIT_STEPS)
-    }
-
     /// Whether the merge scratch holds nothing.
     pub fn is_released(&self) -> bool {
         self.scratch.is_released()
@@ -102,6 +102,31 @@ impl<P, O: Origin> Order<P, O> {
         cleanup: &mut Cleanup<'_, A>,
     ) -> BoundedResult<bool, A> {
         self.scratch.reclaim_copy_step(cleanup)
+    }
+
+    /// The calls releasing the merge scratch still takes, none once
+    /// released; `None` when the count does not fit in `u64`.
+    pub fn reclaim_remaining(&self) -> Option<u64> {
+        self.scratch.unreleased_remaining()
+    }
+
+    /// The merge scratch's custody, one group under its own owner.
+    pub fn observe_custody(
+        &self,
+        sink: &mut dyn crate::bounded::CustodySink<P>,
+    ) -> crate::bounded::PermitsObserved {
+        self.scratch.observe_custody(sink)
+    }
+
+    /// The merge scratch's held storage, as its holder's position reports it.
+    pub fn scratch_position(&self) -> crate::bounded::decode::storage::HeldPosition {
+        self.scratch.held_position()
+    }
+
+    /// The current merge's bounds: the run's middle and end, and whether
+    /// the earlier run is the one copied to the scratch.
+    pub fn merge(&self) -> (usize, usize, bool) {
+        (self.middle, self.end, self.forward)
     }
 
     pub fn new() -> Self {

@@ -11,6 +11,7 @@ struct Leaf;
 
 // SAFETY: the binding owns nothing; its one cleanup unit is `Done`.
 unsafe impl Reclaim<Limits> for Leaf {
+    const DISPATCH_DEPTH: usize = 1;
     type State = Written;
     const INITIAL: Written = Written::Empty;
 

@@ -2,32 +2,30 @@
 use super::*;
 
 /// A prepared text: its normalized characters, the arena of them taken from
-/// the preparation with its permit, and the identity of the owner that arena's
-/// acquisitions were bound under, immutable for its life (observational
-/// identity only, never settlement authority); `None` exactly when the arena
-/// never allocated.
+/// the preparation with its permit and the owner its acquisitions were bound
+/// under ([`PublishedArena`]), and its header.
 pub struct PreparedText<P> {
-    chars: Owned<char, P>,
-    owner: Option<Identity>,
+    chars: PublishedArena<char, P>,
     count: usize,
     header: [u8; MAX_HEAD_LEN],
     header_len: usize,
     length: u64,
 }
 
-/// Its custody, observed ([`CustodySink`]): its characters' permit under the
-/// owner its arena's acquisitions were bound under, one group, when the arena
-/// allocated. Never contended. The traversal reads the plan only, so it is
-/// defined on a shared borrow: a plan lent to its [`TextWriter`] is observed
-/// by its owner through the borrow the writer shares.
+/// Its characters are payload: dropped, they are erased before their
+/// allocation is freed, with no policy to admit it.
+impl<P> Drop for PreparedText<P> {
+    fn drop(&mut self) {
+        char::erase(self.chars.storage_mut().as_mut_slice());
+    }
+}
+
+/// Its custody: its characters' arena's ([`PublishedArena`]'s traversal),
+/// defined on a shared borrow, so a plan lent to its [`TextWriter`] is
+/// observed by its owner through the borrow the writer shares.
 impl<P> Custodial<P> for &PreparedText<P> {
     fn observe_custody(&mut self, sink: &mut dyn CustodySink<P>) -> PermitsObserved {
-        if let Some(permit) = self.chars.permit() {
-            sink.begin(self.owner);
-            sink.permit(permit, None);
-            sink.end();
-        }
-        PermitsObserved::Complete
+        (&self.chars).observe_custody(sink)
     }
 }
 
@@ -119,16 +117,19 @@ impl<'a, P, O: Origin> TextPreparation<'a, P, O> {
         // publishes the characters, never an output.
         if self.cursor.phase == Phase::ReleaseOutput {
             let length = add(self.cursor.payload_len, self.cursor.header_len as u64)?;
-            // Read before the take: the arena keeps its stored owner after
-            // its allocation moves into the plan.
-            let owner = self.cursor.chars.owner_id();
-            let Some(chars) = self.cursor.chars.take_step(allocator)? else {
+            // The plan carries the owner the arena's acquisitions were
+            // bound under (`Storage::take_settled`).
+            if self.cursor.chars.settle_step(allocator)?.is_none() {
                 return Ok(Step::Progress);
-            };
+            }
+            let chars = self
+                .cursor
+                .chars
+                .take_settled()
+                .ok_or(BoundedError::PlanMismatch)?;
             self.finished = true;
             self.cursor.phase = Phase::Finished;
             return Ok(Step::Complete(PreparedText {
-                owner: chars.permit().and(owner),
                 chars,
                 count: self.cursor.written,
                 header: self.cursor.header,
@@ -158,7 +159,7 @@ pub fn preparation_bound<P, R>(text: TextShape) -> Result<ResourceBound, Bounded
         text,
         WriteWork::default(),
         WriteWork::default(),
-        super::cleanup::<R>()?,
+        super::cleanup::<R>(0)?,
     )?
     .prepared()
     .bound()

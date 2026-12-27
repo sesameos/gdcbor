@@ -3,34 +3,32 @@ use super::support::{
     Finding, Retirement, pipeline::Unwitnessed, prepare_turns, repeated_refusal, shape,
 };
 use dcbor::bounded::{
-    BoundedError, Family, Owner, WriteWork,
+    BoundedError, Family, WriteWork,
     encoding::{
-        BUCKET_WINDOW,
-        buckets::{BucketCursor, BucketPosition, BucketStep, Buckets},
-        maps::MapPreparation,
+        BUCKET_WINDOW, Preparation,
+        buckets::{BucketEnumeration, BucketPosition, BucketStep, Buckets},
     },
 };
 use hashbrown::HashTable;
 
+/// The enumeration every case of this group holds.
+type Enumeration = BucketEnumeration<Family>;
+
 fn enumerated_case(
     table: &HashTable<(u64, u64)>,
     refusals: usize,
-    inspect: impl FnOnce(Vec<(usize, u64)>, u64, &mut Enumeration, &Owner, &mut Limits),
+    inspect: impl FnOnce(Vec<(usize, u64)>, u64, &mut Enumeration, &mut Limits),
 ) {
     suite(|run, policy| {
         let owner = run.with_policy(policy, |m| m.owner().expect("the meter makes an owner"));
         run.holding(
-            EnumerationCustody {
-                enumeration: (BucketPosition::new(), None, None),
-                owner,
-            },
+            Enumeration::new(owner),
             Retirement::Released,
             &Unwitnessed,
             |held| {
-                held.with_policy(policy, |held, m| {
-                    let (found, calls) =
-                        enumerate(table, refusals, m, &mut held.enumeration, &held.owner)?;
-                    inspect(found, calls, &mut held.enumeration, &held.owner, m);
+                held.with_policy(policy, |enumeration, m| {
+                    let (found, calls) = enumerate(table, refusals, m, enumeration)?;
+                    inspect(found, calls, enumeration, m);
                     Ok::<_, Finding>(())
                 })
             },
@@ -38,39 +36,15 @@ fn enumerated_case(
     });
 }
 
-/// A cursor over `enumeration`'s three parts.
-fn cursor(enumeration: &mut Enumeration) -> BucketCursor<'_, Family> {
-    BucketCursor::new(&mut enumeration.0, &mut enumeration.1, &mut enumeration.2)
-}
-
 /// What a refusal must leave unchanged: the position, the controls the
 /// window holds and the credit it holds. The first refused admission may
 /// bind an acquisition; subsequent retries must retain that identity.
-fn snapshot(enumeration: &mut Enumeration) -> (BucketPosition, usize, Option<WriteWork>) {
-    let position = enumeration.0;
-    let cursor = cursor(enumeration);
-    (position, cursor.held(), cursor.held_credit())
-}
-
-/// One call of the enumeration under `m`, the window's acquisitions owned
-/// by `owner`.
-fn step<'t>(
-    enumeration: &mut Enumeration,
-    source: &'t dyn Buckets,
-    owner: &Owner,
-    m: &mut Limits,
-) -> Result<BucketStep<'t>, BoundedError<dcbor::bounded::LimitRefusal>> {
-    cursor(enumeration).step(source, owner, m)
-}
-
-/// The next index the enumeration inspects.
-fn index(enumeration: &mut Enumeration) -> usize {
-    cursor(enumeration).position()
-}
-
-/// The controls the enumeration's window holds.
-fn held(enumeration: &mut Enumeration) -> usize {
-    cursor(enumeration).held()
+fn snapshot(enumeration: &Enumeration) -> (BucketPosition, usize, Option<WriteWork>) {
+    (
+        enumeration.position(),
+        enumeration.held(),
+        enumeration.held_credit(),
+    )
 }
 
 /// `table` enumerated to completion by the engine's one bucket traversal,
@@ -81,15 +55,14 @@ fn held(enumeration: &mut Enumeration) -> usize {
 /// control inspected that was not admitted; a vacant call reporting where it
 /// began, an entry the bucket it stopped at; the completion one value and no
 /// control, its credit forfeited. Returns the entries found with their
-/// buckets, in bucket order, the calls made, the completion included, the
-/// completed enumeration and the owner of its windows; or an unexpected step
-/// outcome, or the calls spent without completion, as the run's finding.
+/// buckets, in bucket order, and the calls made, the completion included; or
+/// an unexpected step outcome, or the calls spent without completion, as the
+/// run's finding.
 fn enumerate(
     table: &HashTable<(u64, u64)>,
     refusals: usize,
     m: &mut Limits,
     enumeration: &mut Enumeration,
-    owner: &Owner,
 ) -> Result<(Vec<(usize, u64)>, u64), Finding> {
     let source: &dyn Buckets = table;
     let buckets = table.num_buckets();
@@ -100,10 +73,11 @@ fn enumerate(
         if refusals > 0 {
             let progress = repeated_refusal(m, enumeration, refusals, calls, |m, enumeration| {
                 let before = snapshot(enumeration);
-                let binding = cursor(enumeration).bound();
-                let result =
-                    step(enumeration, source, owner, m).map(dcbor::bounded::Step::Complete);
-                let after_binding = cursor(enumeration).bound();
+                let binding = enumeration.bound();
+                let result = enumeration
+                    .step(source, m)
+                    .map(dcbor::bounded::Step::Complete);
+                let after_binding = enumeration.bound();
                 if let Some(binding) = binding {
                     assert_eq!(
                         after_binding,
@@ -128,12 +102,12 @@ fn enumerate(
             }
         }
         m.fresh();
-        let (at, holding, used) = (index(enumeration), held(enumeration), m.used());
-        let outcome = step(enumeration, source, owner, m).map_err(|error| {
+        let (at, holding, used) = (enumeration.position().index(), enumeration.held(), m.used());
+        let outcome = enumeration.step(source, m).map_err(|error| {
             Finding::Driver(format!("the enumeration's call {calls} failed: {error:?}"))
         })?;
         let charged = WriteWork::new(m.used().values - used.values, m.used().bytes - used.bytes);
-        let position = index(enumeration);
+        let position = enumeration.position().index();
         if let BucketStep::Complete = outcome {
             assert_eq!(
                 charged,
@@ -141,7 +115,7 @@ fn enumerate(
                 "the completion inspected a control"
             );
             assert_eq!(position, at, "the completion moved");
-            assert_eq!(held(enumeration), 0, "the completion kept its credit");
+            assert_eq!(enumeration.held(), 0, "the completion kept its credit");
             assert_eq!(found.len(), table.len(), "completed before every entry");
             assert_eq!(m.used().bytes, admitted as u64);
             return Ok((found, calls as u64));
@@ -204,7 +178,7 @@ fn sparse_bucket_windows_account_for_every_control_byte_and_repeated_refusal() {
         table.num_buckets() > 6001,
         "buckets lie after the last entry"
     );
-    enumerated_case(&table, 3, |found, calls, enumeration, owner, m| {
+    enumerated_case(&table, 3, |found, calls, enumeration, m| {
         assert_eq!(found, [(0, 0), (2000, 2000), (6000, 6000)]);
         // The windows up to the last entry's: each admitted whole once.
         let windows = 6000 / BUCKET_WINDOW + 1;
@@ -217,7 +191,7 @@ fn sparse_bucket_windows_account_for_every_control_byte_and_repeated_refusal() {
         assert!(m.calls().iter().all(|c| !matches!(c, Call::Allocate(_))));
         let attempts = m.attempts();
         assert!(matches!(
-            step(enumeration, &table as &dyn Buckets, owner, m),
+            enumeration.step(&table as &dyn Buckets, m),
             Ok(BucketStep::Finished)
         ));
         assert_eq!(m.attempts(), attempts, "a finished cursor admitted");
@@ -361,7 +335,7 @@ fn long_key_comparison_retains_exact_offset_across_repeated_refusal() {
             expected.extend([last, value]);
         }
         run.holding(
-            MapPreparation::new(&table),
+            Preparation::new(&table),
             Retirement::Released,
             &Unwitnessed,
             |operation| {
@@ -429,10 +403,10 @@ fn deletion_sparse_cursor_refuses_at_every_call_and_terminal_transition() {
     let last = 255;
     assert_eq!(table.get_bucket(last), Some(&(255, 255)));
     assert!(buckets > last + 1, "buckets lie after the last entry");
-    enumerated_case(&table, 3, |found, calls, enumeration, owner, m| {
+    enumerated_case(&table, 3, |found, calls, enumeration, m| {
         assert_eq!(found, [(0, 0), (127, 127), (255, 255)]);
         assert_eq!(
-            index(enumeration),
+            enumeration.position().index(),
             last + 1,
             "a bucket after the last entry"
         );
@@ -443,7 +417,7 @@ fn deletion_sparse_cursor_refuses_at_every_call_and_terminal_transition() {
         );
         let attempts = m.attempts();
         assert!(matches!(
-            step(enumeration, &table as &dyn Buckets, owner, m),
+            enumeration.step(&table as &dyn Buckets, m),
             Ok(BucketStep::Finished)
         ));
         assert_eq!(m.attempts(), attempts, "a finished cursor admitted");
@@ -459,9 +433,13 @@ fn a_call_inspects_only_controls_its_window_admitted() {
     let mut table = HashTable::with_capacity(8192);
     table.insert_unique(4096, (4096u64, 7u64), |pair| pair.0);
     assert_eq!(table.get_bucket(4096), Some(&(4096, 7)));
-    enumerated_case(&table, 0, |found, calls, enumeration, _, m| {
+    enumerated_case(&table, 0, |found, calls, enumeration, m| {
         assert_eq!(found, [(4096, 7)]);
-        assert_eq!(index(enumeration), 4097, "a bucket after the entry");
+        assert_eq!(
+            enumeration.position().index(),
+            4097,
+            "a bucket after the entry"
+        );
         // The entry opens its window: one call per window through it, then
         // the completion.
         let windows = 4096 / BUCKET_WINDOW + 1;
@@ -518,7 +496,7 @@ fn long_prefix_map_ordering_has_input_derived_n_log_n_work_bound() {
                 expected.push(0);
             }
             run.holding(
-                MapPreparation::new(&table),
+                Preparation::new(&table),
                 Retirement::Released,
                 &Unwitnessed,
                 |operation| {

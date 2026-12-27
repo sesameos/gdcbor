@@ -1,8 +1,9 @@
 # Sourced by the evidence gates (tests/miri-owned.sh, tests/reach-map.sh,
 # tests/mutation-evidence.sh, tests/concurrency-models.sh, tests/controls.sh,
 # tests/proofs.sh, tests/record-evidence.sh, tests/profile-codec.sh,
-# fuzz/qualify.sh): their one definition of the process group a gate runs
-# in, of an input closure, of the mutation domains' features, of the Miri
+# fuzz/qualify.sh), and by ./run_tests.sh for `time_run` alone: their one
+# definition of the process group a gate runs in, of the time a run took, of
+# an input closure, of the mutation domains' features, of the Miri
 # gate's selection and models, of the tests a suite runs under Miri, of what
 # a passing run and an aborting one are, of the commit evidence is of, its
 # copies, and applying a planted diff to one. Run from the repository root
@@ -74,6 +75,19 @@ own_process_group() {
 	done
 	kill -TERM -- "-$leader" 2>/dev/null || :
 	exit "$status"
+}
+
+# Print what this run took once it ends, however it ends, with its exit
+# status: `time_run RUN`, RUN its command and configuration as the line names
+# them. The times ./run_tests.sh and tests/record-evidence.sh state are
+# written from this line alone. Takes the shell's EXIT trap.
+time_run() {
+	timed_run="$1"
+	trap 'run_time "$?"' EXIT
+}
+run_time() {
+	printf '=== %s: %dh%02dm%02ds, exit %d ===\n' "$timed_run" \
+		$((SECONDS / 3600)) $((SECONDS % 3600 / 60)) $((SECONDS % 60)) "$1"
 }
 
 # Every workload a gate runs (a checker, a test binary, a build: each cargo,

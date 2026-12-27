@@ -5,8 +5,10 @@
 //! never enters the library's test builds, Miri's included.
 //!
 //! One row per module of the crate: its file, its path, its line span,
-//! whether its own code holds `unsafe`, whether it or an ancestor does
-//! (tainted), whether it or an ancestor is compiled only under `cfg(test)`
+//! whether its own code holds `unsafe`, whether it lies in the trust
+//! boundary of a module that does (tainted: that module, its descendants, and
+//! every scope its restricted-visibility fields and enums are exposed to),
+//! whether it or an ancestor is compiled only under `cfg(test)`
 //! (test code), and the line spans of its own items so compiled
 //! (`test_items`), test code within a shipped module. The record's first row
 //! names the columns; a row of any other shape is refused.
@@ -31,7 +33,9 @@ pub struct CensusModule {
     pub end: usize,
     /// Its own code holds `unsafe`.
     pub holds_unsafe: bool,
-    /// It or an ancestor holds `unsafe`.
+    /// It lies in the trust boundary of a shipped module holding `unsafe`:
+    /// that module, a descendant of it, or within the scope of a field or an
+    /// enum it exposes by a restricted visibility.
     pub tainted: bool,
     /// It or an ancestor is compiled only under `cfg(test)`.
     pub test: bool,

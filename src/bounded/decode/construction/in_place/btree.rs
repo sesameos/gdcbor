@@ -9,8 +9,8 @@ use crate::bounded::boundary::{Bound, Predicate, Valuation, boundary, units};
 use crate::bounded::decode::construction::Nodes;
 use crate::bounded::decode::construction::reclamation::{Custody, Place};
 use crate::bounded::decode::construction::stable::{self, Installed, Pending, Ticket};
-use crate::bounded::decode::initialization::field;
-use crate::bounded::decode::storage::{Storage, StoragePosition};
+use crate::bounded::decode::initialization::{InitSteps, Initialize, field};
+use crate::bounded::decode::storage::{Element, Storage, StoragePosition};
 use crate::sync::{Atomics, Representation};
 use alloc::collections::{BTreeMap, btree_map::InPlaceNode};
 use alloc::string::String;
@@ -59,10 +59,19 @@ pub unsafe trait TreeKey: Ord {
 // and changes nothing. cost: `cost::cost::<K, V, A>()` (btree/cost.rs) prices
 // every admitted unit, allocation and child cost.
 unsafe impl<K: TreeKey + InPlace<A>, V: InPlace<A>, A: Allocator> InPlace<A> for BTreeMap<K, V> {
-    const COST: ConstructionCost = crate::const_cost!(cost::cost::<K, V, A>());
+    const COST: ConstructionCost =
+        crate::const_cost!(cost::cost::<K, V, A>(both_children(K::COST, V::COST)));
     /// A map of `K` keys and `V` values: one level over the deeper of the
     /// two, the stricter text policy.
     const WIRE: crate::bounded::decode::Options = K::WIRE.either(V::WIRE).nested();
+    /// As `COST`, over its keys' and values' level costs.
+    const LEVEL_COST: ConstructionCost = crate::const_cost!(cost::cost::<K, V, A>(both_children(
+        K::LEVEL_COST,
+        V::LEVEL_COST
+    )));
+    /// As `WIRE`, over their level profiles.
+    const LEVEL_WIRE: crate::bounded::decode::Options =
+        K::LEVEL_WIRE.either(V::LEVEL_WIRE).nested();
     fn build_step<'b>(
         ctx: BindingContext<'b, '_, '_, '_, Self, A>,
         a: &mut A,
@@ -83,11 +92,8 @@ unsafe impl<K: TreeKey + InPlace<A>, V: InPlace<A>, A: Allocator> InPlace<A> for
 // nothing; the count reads only the state. depth: one level above the deeper
 // of `K` and `V`, exact. count: `cleanup::remaining` counts every unit left.
 unsafe impl<K: Reclaim<A>, V: Reclaim<A>, A: Allocator> Reclaim<A> for BTreeMap<K, V> {
-    const DISPATCH_DEPTH: usize = if K::DISPATCH_DEPTH > V::DISPATCH_DEPTH {
-        K::DISPATCH_DEPTH.saturating_add(1)
-    } else {
-        V::DISPATCH_DEPTH.saturating_add(1)
-    };
+    const DISPATCH_DEPTH: usize = deeper(K::DISPATCH_DEPTH, V::DISPATCH_DEPTH).saturating_add(1);
+    const LEVEL_DEPTH: usize = deeper(K::LEVEL_DEPTH, V::LEVEL_DEPTH).saturating_add(1);
     type State = State<K, V, A>;
     const INITIAL: Self::State = State {
         meta: None,
@@ -120,6 +126,23 @@ unsafe impl<K: Reclaim<A>, V: Reclaim<A>, A: Allocator> Reclaim<A> for BTreeMap<
 // always `Bytes`. span: the view is the text payload itself, borrowed, no
 // longer than its encoded subtree.
 unsafe impl TreeKey for String {
+    fn view(kind: Kind<'_>) -> Option<TreeKeyView<'_>> {
+        match kind {
+            Kind::Text(text) => Some(TreeKeyView::Bytes(text.as_bytes())),
+            _ => None,
+        }
+    }
+}
+
+// SAFETY: view: one match on the kind, allocating nothing and never
+// unwinding, `Some` exactly for a text, the kind a ruled text's binding
+// constructs; the rule's refusals belong to that construction, which builds
+// no key for a text it refuses. order: construction copies the checked NFC
+// text unchanged into the transparent `String`, and `RuledText`'s order is
+// that `String`'s, the lexicographic order of its UTF-8 bytes. variant:
+// always `Bytes`. span: the view is the text payload itself, borrowed, no
+// longer than its encoded subtree.
+unsafe impl<R: crate::TextRule> TreeKey for crate::RuledText<R> {
     fn view(kind: Kind<'_>) -> Option<TreeKeyView<'_>> {
         match kind {
             Kind::Text(text) => Some(TreeKeyView::Bytes(text.as_bytes())),
@@ -190,7 +213,10 @@ pub enum Phase {
     Scratch,
     SortStart,
     Sort,
-    SortWrite,
+    /// The left run's next index is the lesser: its write is next.
+    SortLeft,
+    /// The right run's next index is the lesser: its write is next.
+    SortRight,
     Height,
     PlanRoot,
     AllocateWrite,
@@ -243,6 +269,11 @@ struct Node<K, V, P> {
     permit: P,
     shape: Shape,
 }
+
+// A node's and an entry's records name where keys and values are, and hold
+// none: each is built, and erased, in its node by its own binding.
+impl<K, V, P> Element for Node<K, V, P> {}
+impl<K: Reclaim<A>, V: Reclaim<A>, A: Allocator> Element for Entry<K, V, A> {}
 
 /// One entry's custody record: its key's and value's places, each rooted at
 /// its final slot in a node allocation, and their construction states.
@@ -474,8 +505,8 @@ where
 {
 }
 
-/// The units of one arena of the metadata ([`Storage::INIT_STEPS`]): the
-/// same for every element, permit and origin type.
+/// The units of one arena of the metadata ([`InitSteps`]): the same for
+/// every element, permit and origin type.
 const ARENA_STEPS: u8 = Storage::<u8, (), ()>::INIT_STEPS as u8;
 
 /// The metadata's arenas, in field and initialization order: `order[0]`,
@@ -492,14 +523,27 @@ const INIT: u8 = PLAIN + 11;
 
 const COMPARE: crate::bounded::Capped<Caller> = crate::bounded::Capped::new(Caller, 3, 64);
 
-/// One admitted unit of the arena at `raw` ([`Storage::initialize_step`]),
+/// The most keys a node holds, the fork's own: the same for every key and
+/// value type.
+const CAPACITY: usize = InPlaceNode::<(), ()>::CAPACITY;
+
+/// The most children a node holds: one beside each key and one more.
+const EDGES: usize = CAPACITY + 1;
+
+/// The fewest children a node other than the root holds: half its most.
+const LEAST_EDGES: usize = EDGES / 2;
+
+/// The fewest children a root above leaves holds: it holds a key.
+const LEAST_ROOT_EDGES: usize = 2;
+
+/// One admitted unit of the arena at `raw` ([`Initialize`]),
 /// its `within`th: the arena's own units in place, its pending credit's
 /// owner made by its first acquisition entry.
 ///
 /// # Safety
 /// `raw` is valid, aligned and writable for the arena, exactly its first
 /// `within` units are written, and nothing else reaches it meanwhile.
-unsafe fn arena_unit<T, A: Allocator>(
+unsafe fn arena_unit<T: Element, A: Allocator>(
     raw: *mut Arena<T, A>,
     within: u8,
     a: &mut A,
@@ -515,7 +559,7 @@ unsafe fn arena_unit<T, A: Allocator>(
             &mut units,
         )
     };
-    Storage::initialize_step(slot, a)?;
+    Storage::initialize_step(slot, (), a)?;
     Ok(())
 }
 
@@ -635,7 +679,7 @@ unsafe fn drop_prefix_arenas<K: Reclaim<A>, V: Reclaim<A>, A: Allocator>(
 /// # Safety
 /// `raw` holds an arena whose first `written` units are initialized, owning
 /// no allocation and no admitted credit, read by nothing afterwards.
-unsafe fn drop_arena<T, A: Allocator>(raw: *mut Arena<T, A>, written: usize) {
+unsafe fn drop_arena<T: Element, A: Allocator>(raw: *mut Arena<T, A>, written: usize) {
     // SAFETY: forwarded from the caller.
     unsafe {
         if written == usize::from(ARENA_STEPS) {
@@ -697,14 +741,13 @@ fn compare<K: TreeKey, A: Allocator>(
 }
 
 /// The most entries a tree one level taller holds than one holding at most
-/// `maximum`: a node of `CAPACITY + 1` children of `maximum` each and
-/// `CAPACITY` keys between them, `(maximum + 1) * 12 - 1` for this node
-/// representation; saturated at `usize::MAX`, which no count exceeds. The one
-/// recurrence construction's `Height` phase and [`planned`] raise a tree's
-/// height by.
+/// `maximum`: a node of [`EDGES`] children of `maximum` each and
+/// [`CAPACITY`] keys between them, `(maximum + 1) * EDGES - 1`; saturated at
+/// `usize::MAX`, which no count exceeds. The one recurrence construction's
+/// `Height` phase and [`planned`] raise a tree's height by.
 const fn raised(maximum: usize) -> usize {
     match maximum.checked_add(1) {
-        Some(n) => match n.checked_mul(12) {
+        Some(n) => match n.checked_mul(EDGES) {
             Some(n) => n - 1,
             None => usize::MAX,
         },
@@ -800,10 +843,11 @@ fn shape(span: usize, first: usize, height: u8, child_max: usize, root: bool) ->
     let keys = if height == 0 {
         span
     } else {
-        span.saturating_add(1)
-            .div_ceil(child_max + 1)
-            .max(if root { 2 } else { 6 })
-            - 1
+        span.saturating_add(1).div_ceil(child_max + 1).max(if root {
+            LEAST_ROOT_EDGES
+        } else {
+            LEAST_EDGES
+        }) - 1
     };
     Shape {
         span,
@@ -825,7 +869,7 @@ impl Shape {
             base + usize::from(edge < extra),
             self.first + edge * (base + 1) + edge.min(extra),
             self.height - 1,
-            self.child_max.saturating_sub(11) / 12,
+            self.child_max.saturating_sub(CAPACITY) / EDGES,
             false,
         )
     }
@@ -956,24 +1000,31 @@ fn build<'b, K: TreeKey + InPlace<A>, V: InPlace<A>, A: Allocator>(
                         Some(ordering) => ordering == Ordering::Less,
                     }
                 };
-                m.position = input[if left { s.i } else { s.j }];
-                s.offset = usize::from(left);
-                m.phase = Phase::SortWrite;
+                s.offset = 0;
+                m.phase = if left {
+                    Phase::SortLeft
+                } else {
+                    Phase::SortRight
+                };
             }
         }
-        Phase::SortWrite => {
+        Phase::SortLeft | Phase::SortRight => {
+            let taken = if m.phase == Phase::SortLeft {
+                &mut m.sort.i
+            } else {
+                &mut m.sort.j
+            };
+            let index = m.order[m.source]
+                .settled()
+                .ok_or(BoundedError::PlanMismatch)?
+                .as_slice()[*taken];
             let Some(output) = m.order[m.source ^ 1].settle_step(a)? else {
                 return Ok(Building::Progress);
             };
             sized::<usize>().admit(a)?;
-            output.as_mut_slice()[m.sort.out] = m.position;
-            if m.sort.offset != 0 {
-                m.sort.i += 1;
-            } else {
-                m.sort.j += 1;
-            }
+            output.as_mut_slice()[m.sort.out] = index;
+            *taken += 1;
             m.sort.out += 1;
-            m.sort.offset = 0;
             m.phase = Phase::Sort;
         }
         Phase::Height => {
@@ -1110,7 +1161,9 @@ fn build<'b, K: TreeKey + InPlace<A>, V: InPlace<A>, A: Allocator>(
                 m.phase = Phase::Seal;
             } else {
                 let node = &nodes.as_slice()[m.parent];
-                if m.slot == usize::from(node.shape.keys) {
+                // At or past the node's keys: no slot beyond them is ever
+                // projected below.
+                if m.slot >= usize::from(node.shape.keys) {
                     STEP.admit(a)?;
                     m.parent += 1;
                     m.slot = 0;
@@ -1235,8 +1288,9 @@ fn build<'b, K: TreeKey + InPlace<A>, V: InPlace<A>, A: Allocator>(
             // its value's `Done`, each record, confined by its brand to the
             // step that minted it, verified by `build_part` against the node
             // slot this tree projected for that part. `Seal` set every
-            // node's length over those entries. The slot is not reclaimed: cleanup moves the
-            // phase to `ReclaimValue`, which this function refuses.
+            // node's length over those entries. The slot is not reclaimed:
+            // cleanup moves the phase to `ReclaimValue`, which this function
+            // refuses.
             return Ok(Building::Done(unsafe { assembly.assemble() }));
         }
         _ => return Err(BoundedError::PlanMismatch.into()),
@@ -1401,6 +1455,71 @@ mod plan_tests {
     }
 }
 
+/// Validated names as map keys: a ruled text keys a tree exactly as a
+/// `String` does, every key checked by its rule before any key is built.
+#[cfg(test)]
+#[cfg(feature = "std")]
+mod ruled_keys {
+    use super::super::fixtures::Profile;
+    use super::*;
+    use crate::bounded::Limits;
+    use crate::bounded::decode::{DecodeError, decode_typed};
+    use crate::{Error, RuledText};
+
+    fn map(keys: &[&str]) -> Vec<u8> {
+        let mut map = crate::Map::new();
+        for (value, key) in keys.iter().enumerate() {
+            map.insert(*key, value as u64).unwrap();
+        }
+        crate::CBOR::from(map).to_cbor_data()
+    }
+
+    /// The map's entries, or the rule's refusal; `None` for any other error.
+    fn decode(wire: &[u8]) -> Result<Vec<(String, u64)>, Option<Error>> {
+        match decode_typed::<BTreeMap<RuledText<Profile>, u64>, _>(wire, &mut Limits::unlimited()) {
+            Ok(decoded) => Ok(decoded
+                .value()
+                .iter()
+                .map(|(key, value)| (String::from(key.as_str()), *value))
+                .collect()),
+            Err(DecodeError::Invalid(error)) => Err(Some(error)),
+            Err(_) => Err(None),
+        }
+    }
+
+    #[test]
+    fn ruled_keys_build_in_canonical_order_and_refuse_by_their_rule() {
+        let long = "a".repeat(64);
+        let keys = decode(&map(&["work", "a-b", "Z_9", &long])).expect("valid names key a map");
+        let mut expected: Vec<(String, u64)> = [("work", 0), ("a-b", 1), ("Z_9", 2)]
+            .into_iter()
+            .map(|(key, value)| (String::from(key), value))
+            .chain([(long.clone(), 3)])
+            .collect();
+        expected.sort();
+        assert_eq!(keys, expected);
+        for (refused, point) in [("-ab", 0x2D), ("_ab", 0x5F), ("a.b", 0x2E)] {
+            assert!(
+                matches!(
+                    decode(&map(&["work", refused])),
+                    Err(Some(Error::TextOutsideRule(p))) if p == point
+                ),
+                "{refused:?} keyed a map"
+            );
+        }
+        for (refused, length) in [("", 0), (&*"a".repeat(65), 65)] {
+            assert!(
+                matches!(
+                    decode(&map(&["work", refused])),
+                    Err(Some(Error::TextLength { length: l, min: 1, max: 64 }))
+                        if l == length
+                ),
+                "a key of {length} bytes keyed a map"
+            );
+        }
+    }
+}
+
 /// The tree's declared cost against what its whole construction and cleanup
 /// measure, recorded exactly ([`places::Tightness`]): a change to the cost's
 /// arithmetic, in either direction, changes a recorded ratio and fails the
@@ -1445,7 +1564,8 @@ mod attribution {
         // The tree's `COST`, evaluated here at run time: the engine evaluates
         // it only in constants, which coverage does not observe. Composed at
         // run time, an overflow is a refusal ([`BoundedError::Overflow`]).
-        let cost = cost::cost::<K, u64, Ledgered>()
+        let children = both_children(K::COST, <u64 as InPlace<Ledgered>>::COST);
+        let cost = cost::cost::<K, u64, Ledgered>(children)
             .ok_or(BoundedError::<()>::Overflow)
             .and_then(|cost| cost.bound::<()>(wire.len() as u64))
             .expect("the cost of a fixture fits in u64");

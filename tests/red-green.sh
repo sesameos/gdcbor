@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Test adequacy: whether each test catches the defect class it claims to,
-# run apart from implementation validation (./run_tests.sh), which neither
-# runs nor reads anything here, and no calibration or qualification
-# (tests/proofs.sh) waits on.
+# the red category of ./run_tests.sh (--red), run apart from implementation
+# validation (its --short and --long), which neither runs nor reads anything
+# here, and no calibration or qualification (tests/proofs.sh) waits on.
 #
 # First the evidence tooling's own tests and lints: the record format, the
 # model-bounds and census rows, and the gate tool (outcomes, rows, Miri

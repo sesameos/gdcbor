@@ -7274,6 +7274,7 @@ impl dcbor::bounded::decode::construction::Reduction for InputPhase {
 // unit releases one field in admitted order. No cleanup path invokes Drop on
 // the whole value or reads payload bytes.
 unsafe impl Reclaim<Limits> for Instrumented {
+    const DISPATCH_DEPTH: usize = 1;
     type State = InputPhase;
     const INITIAL: InputPhase = InputPhase::Empty;
 
@@ -7430,6 +7431,7 @@ impl Custody for UnderstatedState {
 // SAFETY: the binding owns nothing; its cleanup only counts down. Its
 // declared count deliberately understates, the defect the scope must refuse.
 unsafe impl Reclaim<Limits> for Understated {
+    const DISPATCH_DEPTH: usize = 1;
     type State = UnderstatedState;
     const INITIAL: UnderstatedState = UnderstatedState { left: 0 };
 
@@ -7753,21 +7755,19 @@ mod tests {
     /// growth prepaid: the first step drops it, admitting nothing; the next
     /// admits its final transition through the route.
     struct PrepaidRelease {
-        storage: Option<dcbor::bounded::Owned<u8, Permit>>,
-        owner: Identity,
+        storage: Option<dcbor::bounded::PublishedArena<u8, Permit>>,
         complete: bool,
     }
 
-    /// The storage's permit while it is held, under the owner its growth was
-    /// acquired for.
+    /// The storage's custody while it is held: its own traversal, under the
+    /// owner its growth was acquired for.
     impl Custodial<Permit> for PrepaidRelease {
         fn observe_custody(&mut self, sink: &mut dyn CustodySink<Permit>) -> PermitsObserved {
-            sink.begin(Some(self.owner));
-            if let Some(permit) = self.storage.as_ref().and_then(|storage| storage.permit()) {
-                sink.permit(permit, None);
-            }
-            sink.end();
-            PermitsObserved::Complete
+            self.storage
+                .as_mut()
+                .map_or(PermitsObserved::Complete, |storage| {
+                    storage.observe_custody(sink)
+                })
         }
     }
 
@@ -7806,21 +7806,20 @@ mod tests {
             // are one growth from empty (`grown_capacity`), so the storage
             // holds one permit and its drop is the session's only release; a
             // second growth would release the first permit as it replaces it.
-            let (storage, owner) = run.with_policy(policy, |m| {
+            let storage = run.with_policy(policy, |m| {
                 let owner = m.owner().expect("an owner of the storage");
-                let mut storage = dcbor::bounded::Owned::new();
+                let mut storage = dcbor::bounded::PublishedArena::default();
                 storage
                     .reserve(4, m, &owner)
                     .map_err(|error| Finding::Driver(format!("the storage's growth: {error:?}")))?;
                 m.measure();
-                Ok::<_, Finding>((storage, owner.id()))
+                Ok::<_, Finding>(storage)
             })?;
             // Each turn's (live bytes, attempts, injected refusals) after it.
             let mut turns = Vec::new();
             run.holding(
                 PrepaidRelease {
                     storage: Some(storage),
-                    owner,
                     complete: false,
                 },
                 Retirement::Released,

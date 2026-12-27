@@ -1,11 +1,11 @@
---- src/bounded/encoding.rs
-+++ src/bounded/encoding.rs
-@@ -563,7 +563,7 @@
-                 .map(|text| text.class()),
-             frames: position.frames.class(Discarded),
-             maps: position.maps.class(Discarded),
--            bytes: position.bytes.class(Discarded),
-+            bytes: position.bytes.class(Discarded).filter(|_| false),
-             holes: position.holes.class(Discarded),
-             cursors: position.cursor_storage.class(Discarded),
-             windows: position.window_storage.class(Dropped),
+--- src/bounded/encoding/position.rs
++++ src/bounded/encoding/position.rs
+@@ -128,7 +128,7 @@
+             normalized: self.normalized_output,
+             frames: self.frames.class(Discarded),
+             maps: self.maps.class(Discarded),
+-            bytes: self.bytes.class(Erased),
++            bytes: self.bytes.class(Erased).filter(|_| false),
+             gaps: self.gaps.class(Discarded),
+             cursors: self.cursor_storage.class(Discarded),
+             windows: self.window_storage.class(Dropped),

@@ -291,6 +291,39 @@ text's canonical form never depends on Unicode data.
 - Its CDDL is `tstr .regexp "[\u0000-\u007F]*"`, checked against both decoders by the independent
   validator (`tests/cddl`).
 
+### Ruled text
+
+`RuledText<R>` is text under a rule its type declares (`TextRule`): the code points it may hold, as
+ascending, disjoint, non-adjacent inclusive ranges (`PERMITTED`), and its least and greatest length
+in bytes (`MIN_BYTES`, `MAX_BYTES`, by default every length). A rule is data, never code: this
+crate's checked-text engine reads the constants and does every check itself, so no code of the
+rule's author runs inside a decoding step, and implementing a rule is safe. A rule with no range,
+ranges out of order, overlapping or touching, or a least length above its greatest fails to compile
+where its text type is first used (E0080).
+
+- Construction (`RuledText::new`, `TryFrom<String>`, `FromStr`, which checks a borrowed text before
+  copying it, `TryFrom<CBOR>`; `RuledText::check` alone checks a borrowed text) refuses, in order:
+  text not in NFC (`Error::NonCanonicalString`, checked only for a rule that is not ASCII, since
+  every ASCII text is NFC), a length outside the bounds (`Error::TextLength`, naming the length and
+  both bounds), then the first code point outside the ranges (`Error::TextOutsideRule`).
+- Bounded decoding refuses in the same order. The length is decided at the first window: a length
+  the rule refuses is refused by one admitted unit of one value, before any byte is inspected and
+  before the binding allocates anything, whatever the text's length; the empty text included. Every
+  other text is checked as `StabilizedText`'s is, in windows of at most a quantum, each admitted
+  before it is inspected, by one binary search of the rule's table per scalar; a refusal is
+  `DecodeError::Invalid` of class `Invalid`. Its `COST` is the engine's, the same for every rule.
+- A rule whose every range lies below U+0080 is an ASCII rule: its wire profile is
+  `Options::quick_only(0)`, as `AsciiText`'s is, and a text the quick check cannot prove is refused
+  as `DecodeError::UnprovenText` before normalization. Any other rule's profile is `Options::TEXT`.
+- Bounded encoding writes its text, as a `String` does. `Option<RuledText<R>>` decodes in bounded
+  mode, its text moved into `Some` once complete.
+- Its CDDL is the XSD class of its ranges, every class metacharacter escaped, intersected with its
+  length bounds where it has any: `(tstr .size (MIN..MAX)) .and (tstr .regexp "[...]*")`. The ranges
+  are the rule's definition, as U+0000 to U+007F is an ASCII text's, so the independent validator
+  checks both decoders against them (`tests/cddl`).
+- A type wanting its own name and inherent methods over a rule wraps it in a newtype, whose derived
+  codecs delegate to the ruled text's.
+
 ### Inline text
 
 `InlineText<N>` stores UTF-8 text inline with a capacity of `N` bytes, not characters.

@@ -28,15 +28,17 @@
 //!
 //! Elsewhere: the B-tree construction's height and plan (`in_place/btree.rs`
 //! `raised`, `height`, `planned`), construction's harnesses to write (6f);
-//! the shape walk's counts (`Shape::walk`), a traversal over a source, not a
-//! recurrence, covered by the preparation's whole-operation bound
+//! the measurement's counts (`Preparation::measure_step`), a traversal over
+//! a source, not a recurrence, covered by the preparation's whole-operation
+//! bound
 //! (`encoding/preparation_proofs.rs`).
 //!
 //! Loops: `tree_height`'s runs at most 25 times over a 64-bit count (6^25
 //! exceeds 2^64); the reference's power the same: `kani::unwind(28)`.
 //! Compiled only under `cfg(kani)`.
 
-use super::{levels, tree_height, tree_moves};
+use super::shape::levels;
+use super::{tree_height, tree_moves};
 
 /// The fewest entries a tree of `h` levels holds (the module's reference).
 fn fewest(h: u32) -> u128 {

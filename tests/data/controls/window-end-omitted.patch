@@ -1,8 +1,8 @@
---- src/bounded/encoding.rs
-+++ src/bounded/encoding.rs
-@@ -868,7 +868,7 @@
-     by: Performer,
- ) {
+--- src/bounded/encoding/window.rs
++++ src/bounded/encoding/window.rs
+@@ -187,7 +187,7 @@
+ 
+ fn end_acquisition<O: Origin>(acquisition: &mut Option<Acquisition<O>>, by: Performer) {
      if let Some(acquisition) = acquisition.take() {
 -        acquisition.end(by);
 +        drop(acquisition);

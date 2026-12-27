@@ -1,13 +1,13 @@
 --- src/bounded/encoding/buckets.rs
 +++ src/bounded/encoding/buckets.rs
-@@ -444,6 +444,11 @@
+@@ -449,6 +449,11 @@
                  };
                  boundary!(budget, Predicate::Buckets => Valuation::Occupied);
                  self.position.yielded += 1;
 +                // Planted: the window's obligation lost across the
 +                // suspension, neither spent nor forfeited.
-+                if let Some(window) = self.window.take() {
-+                    core::mem::forget(window);
++                if let Some(credit) = self.credit.take() {
++                    core::mem::forget(credit);
 +                }
                  Ok(BucketStep::Entry {
                      index: bucket,

@@ -17,7 +17,7 @@ The affected mechanisms are:
   and preparation compose that same continuation cost. Initialization writes and their composed
   bounds must therefore be recorded with the current custody layout.
 - Preparation retains two whole-element window custody parts per cursor. The preparation bound in
-  `src/bounded/encoding.rs` prices their arena using `size_of::<WindowPart<O>>()`, including growth
+  `src/bounded/encoding/bounds/terms.rs` prices their arena using `size_of::<WindowPart<O>>()`, including growth
   rounding, alongside the cursor arena. Cursor storage, initialization, cleanup, and composed run
   bounds include those parts, including empty entry pairs.
 - Owned lifecycle bounds compose scope, parse, construction, and preparation costs. Their records
@@ -32,6 +32,31 @@ The affected mechanisms are:
   (`src/bounded/decode/cursor.rs`, `RetainedTerms::of`), so the public bound falls in the dimensions
   those terms charge (values, bytes, allocated) and in no other; the measured run is unchanged, its
   documents one level deep. Every ratio of the chain is the same witness against a tighter bound.
+
+- Cleanup erases what it reclaims. A written scalar's one cleanup unit overwrites its bytes
+  (`src/bounded/decode/construction/in_place/scalars.rs`), so its cost is two units of its own size
+  (`scalar_cost`), not one of its size and one of none; a byte buffer's bytes are overwritten in
+  windows of at most 64, one value each, before it is freed (`in_place/text.rs`, `reclaim_buffer`);
+  a minimal big integer's sign is overwritten after its magnitude (`in_place/minimal_bigint.rs`). In
+  the B-tree's witness of integer keys and values each entry's measured bytes rise by 16; of
+  one-character text keys, by 9, its values by 1. A child's fixed cost is paid per byte of its
+  container's encoding, so the bounds rise by the same units per encoded byte.
+- An arena of payload (`Element::PAYLOAD`: plan bytes and a text's characters,
+  `src/bounded/decode/storage/element.rs`) erases every slot an element leaves. A relocation admits
+  the element moved and the slot erased behind it, twice the element's bytes in one unit
+  (`Storage::RELOCATED`, `payload_growth`); a settled arena is erased a quantum per unit as it is
+  cleaned up or truncated (`erase_newest`), where it was discarded in one unit of no bytes. The
+  preparation and text records that hold such an arena rise by those bytes and units. An emission
+  erases the plan it wrote from, its own place (`Erasure`), which has a witness of its own.
+- A retained parse erases each normalized text once it is compared with its source
+  (`Phase::CheckText`, `src/bounded/decode/cursor.rs`), charged where it is compared: the witness of
+  300 undecided texts, one window each, goes from 300 values and 900 bytes to twice both.
+- A copied input is a byte buffer, erased as one, whichever record holds it. A cancelled
+  construction's and a truncated parse's `Input` rise by their input's 157 and 147 bytes, three
+  windows each; a wrongly typed construction's `Document`, which holds its input, by 94 bytes, two
+  windows. A copy's bound charges that erasure; its published witness, which keeps its bytes, does
+  not make it. The lifecycle's joint records rise by what they compose.
+- No erasure allocates: the allocated, peak and retained figures are unchanged.
 
 Record values come from executing the attribution witnesses. Preserve each row's outcome and
 evidence class; a passing recording run alone does not establish agreement with the compiled-in

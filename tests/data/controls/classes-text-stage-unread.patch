@@ -1,8 +1,8 @@
 --- src/bounded/text_cursor.rs
 +++ src/bounded/text_cursor.rs
-@@ -140,7 +140,7 @@
+@@ -144,7 +144,7 @@
          };
-         let plain = decode::storage::ElementCleanup::Discarded;
+         let payload = decode::storage::ElementCleanup::Erased;
          TextClass {
 -            stage,
 +            stage: TextCleanupStage::Active,

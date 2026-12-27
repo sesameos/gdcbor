@@ -26,6 +26,7 @@ impl Custody for Held {
 }
 
 unsafe impl<A: Allocator> Reclaim<A> for Lingering {
+    const DISPATCH_DEPTH: usize = 1;
     type State = Held;
     const INITIAL: Held = Held(None);
 
@@ -54,6 +55,7 @@ unsafe impl<A: Allocator> Reclaim<A> for Lingering {
 unsafe impl<A: Allocator> InPlace<A> for Lingering {
     const COST: ConstructionCost =
         ConstructionCost::fixed(dcbor::const_cost!(unit(0).checked_mul(2)));
+    const WIRE: dcbor::bounded::decode::Options = dcbor::bounded::decode::Options::SCALAR;
 
     fn build_step<'b>(
         ctx: BindingContext<'b, '_, '_, '_, Self, A>,

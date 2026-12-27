@@ -93,13 +93,14 @@ const TWO_TEXTS: [u8; 7] = [0x82, 0x63, b'q', 0xcc, 0x81, 0x61, b'b'];
 #[test]
 fn vector_children_survive_every_admission_physical_failure_and_stop() {
     // Crosses parsing, normalization, the document's transfer, vector child
-    // construction and pre-publication cleanup, its stops classed by the
-    // sequence's declared reduction over its texts' complete class.
+    // construction and pre-publication cleanup, its stops classed by its
+    // parse: a sequence of texts declares no reduction, since each complete
+    // text's cleanup erases its own length of bytes.
     pipeline::<Vec<String>>(
         "vector",
         &TWO_TEXTS,
         Expected::Complete,
-        classes::reduced::<ByteString, Vec<String>>(),
+        classes::parsed::<ByteString, Vec<String>>(),
     );
 }
 
@@ -112,22 +113,26 @@ fn an_empty_vector_survives_every_admission_physical_failure_and_stop() {
         "empty vector",
         &[0x80],
         Expected::Complete,
-        classes::reduced::<ByteString, Vec<String>>(),
+        classes::parsed::<ByteString, Vec<String>>(),
     );
 }
 
 /// The claims the sequences' stop classes rest on, each checked on every
 /// state its construction reaches, from nothing built to complete, each
-/// cancelled there and cleaned up: every complete scalar, text and tagged
-/// text is of its declared complete class, and each sequence's declared
-/// reduction, over those elements, is a simulation of its cleanup, for a
-/// vector and an array, of scalars and of texts.
+/// cancelled there and cleaned up: every complete scalar is of its declared
+/// complete class, a text's declared reduction is a simulation of its
+/// cleanup (its erasure windows included), and each sequence's declared
+/// reduction, over scalars, is a simulation of its cleanup, for a vector and
+/// an array.
 #[test]
 fn sequences_and_their_elements_declare_sound_reductions() {
     dcbor_test_support::uniform::<u64>("an integer", &[0x19, 0x01, 0x00]);
-    dcbor_test_support::uniform::<String>("a text", &[0x63, b'q', 0xcc, 0x81]);
-    dcbor_test_support::uniform::<String>("an empty text", &[0x60]);
-    dcbor_test_support::certified::<Vec<String>>("a vector of texts", &TWO_TEXTS);
+    dcbor_test_support::certified::<String>("a text", &[0x63, b'q', 0xcc, 0x81]);
+    dcbor_test_support::certified::<String>("an empty text", &[0x60]);
+    dcbor_test_support::certified::<String>(
+        "a text of three erasure windows",
+        &dcbor::CBOR::from("x".repeat(130)).to_cbor_data(),
+    );
     dcbor_test_support::certified::<Vec<u64>>("a vector of integers", &[0x83, 0x01, 0x02, 0x03]);
     dcbor_test_support::certified::<Vec<u64>>("an empty vector", &[0x80]);
     dcbor_test_support::certified::<[u64; 2]>("an array of integers", &[0x82, 0x01, 0x18, 0x18]);
@@ -146,24 +151,30 @@ fn a_planted_complete_class_is_rejected() {
         "a text under a planted complete class",
         &[0x63, b'q', 0xcc, 0x81],
         <Root as Reduction>::class,
-        (StageClass::Bound, BufferClass::Written { payload: false }),
+        (
+            StageClass::Bound,
+            BufferClass::Written {
+                payload: false,
+                wipe: 3,
+            },
+        ),
     );
 }
 
 /// The sequence reduction's planted control: a class that drops the
-/// committed count merges a vector holding one complete text with one
-/// holding two, whose cleanups differ by a text's, and the simulation check
-/// refuses it.
+/// committed count merges a vector holding one complete integer with one
+/// holding two, whose cleanups differ by an integer's, and the simulation
+/// check refuses it.
 #[test]
 #[should_panic(expected = "the class merges states of different custody")]
 fn a_sequence_class_dropping_its_committed_count_is_rejected() {
     use dcbor::bounded::decode::construction::Reduction;
     use dcbor::bounded::decode::construction::in_place::{SequenceClass, stage_class};
-    type State = <Vec<String> as dcbor::bounded::decode::construction::Reclaim<Limits>>::State;
+    type State = <Vec<u64> as dcbor::bounded::decode::construction::Reclaim<Limits>>::State;
     // The root session's class kept; the sequence's planted.
-    dcbor_test_support::simulation::<Vec<String>, _>(
+    dcbor_test_support::simulation::<Vec<u64>, _>(
         "a vector under a planted class",
-        &TWO_TEXTS,
+        &[0x83, 0x01, 0x02, 0x03],
         |observation| {
             let sequence = match <State as Reduction>::class(&observation.inner) {
                 SequenceClass::Written {
@@ -315,7 +326,7 @@ fn a_stabilized_text_survives_every_boundary_and_refuses_what_it_does_not_assign
     let assigned = dcbor::CBOR::from("\u{1fa8a}").to_cbor_data();
     let unassigned = dcbor::CBOR::from("\u{378}").to_cbor_data();
     let decomposed = [0x63, b'e', 0xcc, 0x81];
-    dcbor_test_support::uniform::<StabilizedText>(
+    dcbor_test_support::certified::<StabilizedText>(
         "an assigned code point-construction-certification",
         &assigned,
     );
@@ -362,7 +373,7 @@ fn an_ascii_text_survives_every_boundary_and_refuses_what_is_not_ascii() {
     let ascii = dcbor::CBOR::from("\u{0}id\u{7f}").to_cbor_data();
     let accented = dcbor::CBOR::from("\u{e9}").to_cbor_data();
     let unproven = dcbor::CBOR::from("q\u{301}").to_cbor_data();
-    dcbor_test_support::uniform::<AsciiText>("an ASCII text-construction-certification", &ascii);
+    dcbor_test_support::certified::<AsciiText>("an ASCII text-construction-certification", &ascii);
     dcbor_test_support::certified::<AsciiText>(
         "a non-ASCII text-construction-certification",
         &accented,
@@ -390,6 +401,80 @@ fn an_ascii_text_survives_every_boundary_and_refuses_what_is_not_ascii() {
     assert_eq!(limits.live_bytes(), 0);
 }
 
+/// Lowercase letters and hyphens, one to eight bytes: an ASCII rule
+/// declared outside the crate.
+struct Slug;
+impl dcbor::TextRule for Slug {
+    const PERMITTED: &'static [(char, char)] = &[('-', '-'), ('a', 'z')];
+    const MIN_BYTES: usize = 1;
+    const MAX_BYTES: usize = 8;
+}
+
+/// A ruled text through the whole pipeline, its stops classed by its
+/// declared reduction (its text's): a text within its rule decodes and
+/// encodes back; a text dCBOR and the quick check accept is refused as
+/// invalid by the rule's code points (`a_b`) and by its length (the empty
+/// text, and nine bytes), each decode cleaned up; a text the quick check
+/// leaves unproven is refused by the parse under the ASCII rule's
+/// quick-only profile, before the binding sees it. The reduction's claims
+/// are certified on the same inputs.
+#[test]
+fn a_ruled_text_survives_every_boundary_and_refuses_what_its_rule_does_not_permit() {
+    use dcbor::RuledText;
+    let text = |source: &str| dcbor::CBOR::from(source).to_cbor_data();
+    let within = text("kappa-v");
+    let outside = text("a_b");
+    let empty = text("");
+    let long = text("abcdefghi");
+    let unproven = text("q\u{301}");
+    dcbor_test_support::certified::<RuledText<Slug>>(
+        "a ruled text-construction-certification",
+        &within,
+    );
+    for (name, wire) in [
+        ("a code point outside the rule", &outside),
+        ("an empty text", &empty),
+        ("a text past the greatest length", &long),
+    ] {
+        dcbor_test_support::certified::<RuledText<Slug>>(
+            &format!("{name}-construction-certification"),
+            wire,
+        );
+    }
+    for (name, wire, expected) in [
+        ("a ruled text", within.as_slice(), Expected::Complete),
+        (
+            "a code point outside the rule",
+            outside.as_slice(),
+            Expected::Invalid,
+        ),
+        ("an empty text", empty.as_slice(), Expected::Invalid),
+        (
+            "a text past the greatest length",
+            long.as_slice(),
+            Expected::Invalid,
+        ),
+    ] {
+        pipeline::<RuledText<Slug>>(
+            name,
+            wire,
+            expected,
+            classes::reduced::<ByteString, RuledText<Slug>>(),
+        );
+    }
+    let mut limits = dcbor::bounded::Limits::unlimited();
+    let refused =
+        dcbor::bounded::decode::decode_typed::<RuledText<Slug>, _>(&unproven, &mut limits);
+    assert!(
+        matches!(
+            refused,
+            Err(dcbor::bounded::decode::DecodeError::UnprovenText)
+        ),
+        "an unproven text reached the ASCII rule's binding"
+    );
+    assert_eq!(limits.live_bytes(), 0);
+}
+
 /// A minimal big integer through the whole pipeline, its stops classed by
 /// its declared reduction (its magnitude's): 2^64, a bignum, and 1, a plain
 /// integer, decode and encode back; `c2 41 01`, which dCBOR accepts as a
@@ -401,8 +486,8 @@ fn a_minimal_big_integer_survives_every_boundary_and_refuses_a_non_minimal_encod
     let big = [0xc2, 0x49, 0x01, 0, 0, 0, 0, 0, 0, 0, 0];
     let plain = [0x01];
     let tagged = [0xc2, 0x41, 0x01];
-    dcbor_test_support::uniform::<MinimalBigInt>("2^64-construction-certification", &big);
-    dcbor_test_support::uniform::<MinimalBigInt>("one-construction-certification", &plain);
+    dcbor_test_support::certified::<MinimalBigInt>("2^64-construction-certification", &big);
+    dcbor_test_support::certified::<MinimalBigInt>("one-construction-certification", &plain);
     dcbor_test_support::certified::<MinimalBigInt>(
         "one as a bignum-construction-certification",
         &tagged,

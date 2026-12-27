@@ -1,11 +1,11 @@
 --- src/bounded/decode/construction/parse.rs
 +++ src/bounded/decode/construction/parse.rs
-@@ -237,7 +237,7 @@
-     // `Record::reclaim_step`, which are no dispatch level, as the derive's
-     // declaration accounts for its generated frames. The census records the
-     // margin.
--    const DISPATCH_DEPTH: usize = I::DISPATCH_DEPTH.saturating_add(2);
-+    const DISPATCH_DEPTH: usize = I::DISPATCH_DEPTH.saturating_add(3);
+@@ -254,7 +254,7 @@
+ // never the dropped parser. depth: one level over the input's. count: the
+ // units the recorded state leaves.
+ unsafe impl<'s, I: DecodeInput<A>, A: Allocator> Reclaim<A> for Parsed<'s, I, A> {
+-    const DISPATCH_DEPTH: usize = I::DISPATCH_DEPTH.saturating_add(1);
++    const DISPATCH_DEPTH: usize = I::DISPATCH_DEPTH.saturating_add(2);
      type State = Prefix;
      const INITIAL: Prefix = Prefix::EMPTY;
- 
+

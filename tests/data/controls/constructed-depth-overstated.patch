@@ -4,8 +4,8 @@
      for Constructed<'_, I, T, A>
  {
      const DISPATCH_DEPTH: usize = {
--        let value = T::DISPATCH_DEPTH.saturating_add(1);
-+        let value = T::DISPATCH_DEPTH.saturating_add(2);
-         let input = I::DISPATCH_DEPTH.saturating_add(3);
-         if value > input { value } else { input }
+-        let value = T::DISPATCH_DEPTH;
++        let value = T::DISPATCH_DEPTH.saturating_add(1);
+         let document = <super::parse::Parsed<'_, I, A> as Reclaim<A>>::DISPATCH_DEPTH;
+         in_place::deeper(value, document).saturating_add(1)
      };

@@ -129,6 +129,19 @@ impl<'b, 'c, 's, 'a, T, S, A: crate::bounded::Allocator> Context<'b, 'c, 's, 'a,
         self.depth.descend()
     }
 
+    /// The governed boxes entered on the path from the root to this
+    /// context's value ([`reclamation::Depth`]).
+    pub(crate) fn boxes(&self) -> usize {
+        self.depth.boxes()
+    }
+
+    /// Enter one governed box: every part projected from this context after
+    /// counts it ([`Self::part`] carries the count). Refused
+    /// [`crate::bounded::BoundedError::Overflow`] past `usize`.
+    pub(crate) fn enter_box<R>(&mut self) -> Result<(), crate::bounded::BoundedError<R>> {
+        self.depth.enter_box()
+    }
+
     /// The value's slot and the construction's pending acquisition, both for
     /// the length of a borrow of the context: what an acquisition site
     /// ([`stable::acquire`], [`stable::admit_release`],
@@ -238,9 +251,9 @@ impl<'c, 'a, P> Nodes<'c, 'a, P> {
 }
 
 pub fn node_at<'d, 'a, P>(document: &'d Document<'a, P>, index: usize) -> Option<Node<'d, 'a>> {
-    (index < document.entries.len()).then(|| Node {
+    (index < document.arena.len()).then(|| Node {
         input: document.input,
-        entries: document.entries.as_slice(),
+        entries: document.arena.as_slice(),
         index,
     })
 }
@@ -503,10 +516,11 @@ mod attribution {
     }
 
     fn bounds(bytes: &[u8]) -> Bounds {
-        // The copy's buffer released ([`ByteString`]'s binding); its record's
-        // release was paid for by the record's acquisition, which the copy's
-        // record term counts.
-        let input = super::in_place::text::buffer_cleanup::<ByteString>();
+        // The copy's buffer erased and released ([`ByteString`]'s binding),
+        // at the input's length; its record's release was paid for by the
+        // record's acquisition, which the copy's record term counts.
+        let input = super::in_place::text::buffer_cleanup::<ByteString>(len(bytes))
+            .expect("an input buffer's cleanup fits in u64");
         let (parse, task) = parse_terms::<ByteString, A, ()>(len(bytes), options(), input).unwrap();
         // The document's record: its transition, its arena's cleanup and an
         // emptied slot; its input's record; its released parser's one unit.

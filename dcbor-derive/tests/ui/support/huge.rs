@@ -12,6 +12,7 @@ use dcbor::bounded::{Allocator, BoundedResult, CustodySink, PermitsObserved, Res
 pub struct Huge;
 
 unsafe impl<A: Allocator> Reclaim<A> for Huge {
+    const DISPATCH_DEPTH: usize = 1;
     type State = Written;
     const INITIAL: Written = Written::Empty;
 
@@ -41,6 +42,7 @@ unsafe impl<A: Allocator> InPlace<A> for Huge {
         peak: 0,
         retained: 0,
     });
+    const WIRE: dcbor::bounded::decode::Options = dcbor::bounded::decode::Options::SCALAR;
 
     fn build_step<'b>(ctx: BindingContext<'b, '_, '_, '_, Self, A>, a: &mut A) -> ConstructResult<Building<'b, Self>, A> {
         step(a)?;

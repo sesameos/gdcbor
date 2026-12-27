@@ -1,9 +1,9 @@
 #	configuration	rust-nightly-2026-10-04 x86_64-unknown-linux-gnu library usrbinkat/rust@b0f2ead83480ccdaec13ed32a22a14279e8099e9 btree-patch-sha256:9deb04d30ff0a00f0d539ecd162ec6224c7a6d143bdbbbbc0df701e0aa85112b hashbrown@ccb26a32445a94dbf228acf518efa216c6dbfeef rust-overlay@67021b279bfffe654a0201ede805748a255ae5a7 nixpkgs@2786a2a72088ecf32aea5b3ec52099e6a7cff78f
-reordered/false/depth/1/bytes/256	1485	28
-reordered/false/depth/1/bytes/64	649	24
-reordered/false/depth/8/bytes/256	2199	44
-reordered/false/depth/8/bytes/64	1605	42
-reordered/true/depth/1/bytes/256	2905	40
-reordered/true/depth/1/bytes/64	1133	32
-reordered/true/depth/8/bytes/256	13811	126
-reordered/true/depth/8/bytes/64	5729	92
+reordered/false/depth/1/bytes/256	1517	28
+reordered/false/depth/1/bytes/64	681	24
+reordered/false/depth/8/bytes/256	2385	44
+reordered/false/depth/8/bytes/64	1791	42
+reordered/true/depth/1/bytes/256	2955	40
+reordered/true/depth/1/bytes/64	1183	32
+reordered/true/depth/8/bytes/256	14141	126
+reordered/true/depth/8/bytes/64	6059	92

@@ -16,7 +16,7 @@ error: repeated #[cbor(n = N)] attribute
 17 |     #[cbor(n = 1)]
    |     ^^^^^^^^^^^^^^
 
-error: expected `tag = N` or `closed`
+error: expected `tag = N`, `closed` or `open`
   --> tests/ui/fail/repeated_attributes.rs:22:17
    |
 22 | #[cbor(tag = 0, n = 1)]

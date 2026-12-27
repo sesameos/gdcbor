@@ -28,6 +28,12 @@ pub(crate) fn digits_work<R>(digits: u64, bignums: u64) -> Result<WriteWork, Bou
     DIGITS.covering(mul(digits, 8)?, bignums)
 }
 
+/// The work of erasing each of `bignums` bignums' staged quantum once: one
+/// whole unit each.
+pub(crate) fn erasures_work<R>(bignums: u64) -> Result<WriteWork, BoundedError<R>> {
+    DIGITS.covering(mul(bignums, DIGITS.cap())?, 0)
+}
+
 impl Schema for BigUint {
     fn instruction(&self, index: usize) -> Instruction<'_> {
         match index {
@@ -52,10 +58,12 @@ impl Schema for BigInt {
     }
 }
 
-/// Where a bignum is: scanning its digits, or emitting its bytes.
+/// Where a bignum is: scanning its digits, emitting its bytes, or, all of
+/// them appended, erasing the staged quantum that held them.
 enum Phase {
     Scan,
     Emit,
+    Erase,
 }
 
 /// A bignum being prepared: its tag staged when it begins, then its digits
@@ -101,9 +109,12 @@ impl<'a> Bignum<'a> {
     }
 
     /// The digits read in the current pass, and whether its bytes are
-    /// being emitted.
+    /// being emitted, their erasure included.
     pub(crate) fn position(&self) -> (usize, bool) {
-        (self.read(), matches!(self.phase, Phase::Emit))
+        (
+            self.read(),
+            matches!(self.phase, Phase::Emit | Phase::Erase),
+        )
     }
 
     /// The number of 64-bit digits.
@@ -162,9 +173,10 @@ impl<'a> Bignum<'a> {
     }
 
     /// One admitted unit, once every staged byte was appended: a quantum
-    /// of digits scanned, its last staging the byte string's head; or a
-    /// quantum of digits read into staged bytes. True once every byte is
-    /// staged.
+    /// of digits scanned, its last staging the byte string's head; a
+    /// quantum of digits read into staged bytes; or, every byte appended,
+    /// the staged quantum erased. True once nothing is left to stage or
+    /// erase.
     pub(crate) fn step<A: Allocator>(
         &mut self,
         staged: &mut Staged,
@@ -173,7 +185,12 @@ impl<'a> Bignum<'a> {
         let digits = self.count();
         // At most a quantum of digit bytes: the emission's chunk holds them.
         let count = Bound::new(Predicate::Quantum, DIGITS_PER_UNIT).clamp(a, self.digits.len());
-        DIGITS.admit(a, widen(count * 8)?)?;
+        // The erasure writes the whole quantum, no digit left to read.
+        let bytes = match self.phase {
+            Phase::Scan | Phase::Emit => count * 8,
+            Phase::Erase => decode::construction::stable::QUANTUM,
+        };
+        DIGITS.admit(a, widen(bytes)?)?;
         match self.phase {
             Phase::Scan => {
                 for _ in 0..count {
@@ -188,6 +205,8 @@ impl<'a> Bignum<'a> {
                     return Ok(false);
                 }
                 let bytes = self.encoded_bytes().ok_or(BoundedError::PlanMismatch)?;
+                // The length was the one use of the digit kept.
+                self.top = 0;
                 self.skip = digits
                     .checked_mul(8)
                     .and_then(|all| all.checked_sub(bytes))
@@ -199,24 +218,36 @@ impl<'a> Bignum<'a> {
                 Ok(bytes == 0)
             }
             Phase::Emit => {
-                let mut chunk = [0u8; decode::construction::stable::QUANTUM];
-                let mut filled = 0;
-                for _ in 0..count {
-                    let digit = self.digits.next_back().ok_or(BoundedError::PlanMismatch)?;
-                    // The digit just taken from the top: those left lie
-                    // below it.
-                    let index = self.digits.len();
-                    for byte in self.adjusted(digit, index).to_be_bytes() {
-                        if self.skip > 0 {
-                            self.skip -= 1;
-                        } else {
-                            chunk[filled] = byte;
-                            filled += 1;
+                staged.fill(
+                    |chunk| {
+                        let mut filled = 0;
+                        for _ in 0..count {
+                            let digit =
+                                self.digits.next_back().ok_or(BoundedError::PlanMismatch)?;
+                            // The digit just taken from the top: those left
+                            // lie below it.
+                            let index = self.digits.len();
+                            for byte in self.adjusted(digit, index).to_be_bytes() {
+                                if self.skip > 0 {
+                                    self.skip -= 1;
+                                } else {
+                                    chunk[filled] = byte;
+                                    filled += 1;
+                                }
+                            }
                         }
-                    }
+                        Ok(filled)
+                    },
+                    a,
+                )?;
+                if self.digits.len() == 0 {
+                    self.phase = Phase::Erase;
                 }
-                staged.fill(&chunk[..filled], a)?;
-                Ok(self.digits.len() == 0)
+                Ok(false)
+            }
+            Phase::Erase => {
+                staged.erase();
+                Ok(true)
             }
         }
     }

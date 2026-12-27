@@ -1,12 +1,21 @@
---- src/bounded/encoding.rs
-+++ src/bounded/encoding.rs
-@@ -1442,7 +1442,8 @@
-     /// transition into reclaiming its preparation); [`Self::reclaim_step`]
-     /// enters it for every other caller.
-     fn enter_cleanup(&mut self, by: Performer) {
--        let malformed = windows_malformed(&self.windows, self.cursors.len());
-+        let malformed =
-+            self.end == End::Running && !windows_valid(&self.windows, self.cursors.len());
+--- src/bounded/encoding/preparation/cleanup.rs
++++ src/bounded/encoding/preparation/cleanup.rs
+@@ -86,6 +86,9 @@
+     /// (the owned record's transition); [`Self::reclaim_step`] enters it for
+     /// every other caller.
+     pub(in crate::bounded::encoding) fn enter_cleanup(&mut self, by: Performer) {
++        // Planted: malformed custody judged only while the preparation runs.
++        let uninitialized = crate::bounded::decode::construction::stable::OwnerState::UNMADE;
++        let owner = if self.end == End::Running { &self.owner } else { &uninitialized };
          if self.end == End::Running {
              self.end = End::Failed;
          }
+@@ -93,7 +96,7 @@
+             close_windows(
+                 &mut self.windows,
+                 self.cursors.len(),
+-                &self.owner,
++                owner,
+                 by,
+                 Forfeit::Cancelled,
+             );

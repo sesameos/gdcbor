@@ -230,16 +230,16 @@ impl<'s, I: DecodeInput<A>, T: Reclaim<A>, A: Allocator> Constructed<'s, I, T, A
 // admitting nothing, from `ConstructPhase::Done` or a released prefix alike;
 // the count and observation read only the recorded prefix and state,
 // nothing of a released prefix, and never the dropped pending. depth:
-// the larger of `T`'s plus one and the input's plus three, the two chains its
+// one level over the larger of `T`'s and the document's, the two chains its
 // cleanup dispatches. count: the value's remaining plus the record's own
 // units, composed checked.
 unsafe impl<I: DecodeInput<A>, T: InPlace<A>, A: Allocator> Reclaim<A>
     for Constructed<'_, I, T, A>
 {
     const DISPATCH_DEPTH: usize = {
-        let value = T::DISPATCH_DEPTH.saturating_add(1);
-        let input = I::DISPATCH_DEPTH.saturating_add(3);
-        if value > input { value } else { input }
+        let value = T::DISPATCH_DEPTH;
+        let document = <super::parse::Parsed<'_, I, A> as Reclaim<A>>::DISPATCH_DEPTH;
+        in_place::deeper(value, document).saturating_add(1)
     };
     type State = Prefix;
     const INITIAL: Prefix = Prefix::EMPTY;
@@ -1328,17 +1328,17 @@ mod released {
 /// operations and handles alone, its scope shut down after, exactly. A
 /// record is dispatched by its cleanup (its own advance, then the records
 /// its custody holds), and a value's construction by the engine below it.
-/// `Parsed` declares one level over its input chain (1). `Constructed`
-/// declares the larger of its value's chain (0, the value dominating) and
-/// its document's (1, `Parsed`'s margin, reached when the construction is
-/// cancelled while the record still holds the document). `Planned` declares
-/// one level over the published value it holds, so its margin is that
-/// value's (0). A change in either direction fails here and is re-recorded
-/// deliberately. Planted control
+/// Every record declares exactly what it dispatches, a margin of 0: `Parsed`
+/// one level over its input; `Constructed` one over the deeper of its value
+/// and its document, the document's chain reached when the construction is
+/// cancelled while the record still holds it; `Planned` one over the
+/// published value it holds. A change in either direction fails here.
+/// Planted control
 /// `tests/data/controls/parsed-depth-margin-changed.patch` (`Parsed`
 /// declaring one level more) fails "Parsed".
 #[cfg(all(test, feature = "std"))]
 mod depth {
+    use super::super::cuts::{completed, scope, shut_down, until_done};
     use super::super::parse::Parsed;
     use super::super::reclamation::{DecodeOwner, deepest_reached};
     use super::*;
@@ -1354,23 +1354,6 @@ mod depth {
     /// `[[[7]]]`, canonical.
     const NESTED: [u8; 4] = [0x81, 0x81, 0x81, 0x07];
 
-    /// `operation` stepped to its output.
-    fn completed<'s, K: Task<'s, Limits>>(
-        mut operation: Operation<'s, K, Limits>,
-        a: &mut Limits,
-    ) -> K::Output
-    where
-        K::Error: core::fmt::Debug,
-    {
-        loop {
-            match operation.step(a).unwrap() {
-                Step::Complete(output) => return output,
-                Step::Progress => {}
-                Step::Finished => panic!("an operation finished without its output"),
-            }
-        }
-    }
-
     /// `wire` copied into `owner`'s scope and parsed into a document.
     fn parsed(
         owner: &DecodeOwner<'static, Limits>,
@@ -1379,18 +1362,6 @@ mod depth {
     ) -> OwnedDocument<'static, ByteString, Limits> {
         let input = completed(owner.copy_input(wire), a);
         completed(DocumentDecoder::parse(input, Options::normalizing(8)), a)
-    }
-
-    /// An initialized scope.
-    fn scope(a: &mut Limits) -> DecodeOwner<'static, Limits> {
-        let mut owner = DecodeOwner::new();
-        owner.initialize_step(a).unwrap();
-        owner
-    }
-
-    /// `owner` shut down to `Done`, every record it queued reclaimed.
-    fn shut_down(mut owner: DecodeOwner<'static, Limits>, a: &mut Limits) {
-        while owner.shutdown_step(a).unwrap() != Reclaimed::Done {}
     }
 
     /// `run`'s deepest dispatch level against `declared`: their difference is
@@ -1411,12 +1382,14 @@ mod depth {
         margin(
             "Parsed",
             <Parsed<'static, ByteString, Limits> as Reclaim<Limits>>::DISPATCH_DEPTH,
-            1,
+            0,
             |a| {
                 let owner = scope(a);
                 let mut document = Some(parsed(&owner, &[0x07], a));
-                while OwnedDocument::reclaim_step(&mut document, a).unwrap() != Reclaimed::Done {}
-                shut_down(owner, a);
+                until_done("Parsed", || {
+                    OwnedDocument::reclaim_step(&mut document, a).unwrap()
+                });
+                shut_down(owner, a, "Parsed");
             },
         );
         margin(
@@ -1432,14 +1405,16 @@ mod depth {
                 ));
                 let expected: Nested = vec![vec![vec![7]]];
                 assert_eq!(value.as_ref().map(TypedValue::value), Some(&expected));
-                while TypedValue::reclaim_step(&mut value, a).unwrap() != Reclaimed::Done {}
-                shut_down(owner, a);
+                until_done("Constructed, its value", || {
+                    TypedValue::reclaim_step(&mut value, a).unwrap()
+                });
+                shut_down(owner, a, "Constructed, its value");
             },
         );
         margin(
             "Constructed, its document",
             <Constructed<'static, ByteString, u64, Limits> as Reclaim<Limits>>::DISPATCH_DEPTH,
-            1,
+            0,
             |a| {
                 let owner = scope(a);
                 let document = parsed(&owner, &[0x07], a);
@@ -1447,13 +1422,22 @@ mod depth {
                     Construction::<'static, ByteString, u64, Limits>::construct(document);
                 // The record holds the document from its first unit; its
                 // phase is written before the value is built or detached.
-                while construction.position().detail.phase != Some(ConstructPhase::Build) {
+                until_done("Constructed, to its build", || {
+                    if construction.position().detail.phase == Some(ConstructPhase::Build) {
+                        return Reclaimed::Done;
+                    }
                     assert!(matches!(construction.step(a).unwrap(), Step::Progress));
-                }
+                    Reclaimed::Progress
+                });
                 construction.cancel();
-                while !matches!(construction.step(a).unwrap(), Step::Finished) {}
+                until_done("Constructed, cancelled", || {
+                    match construction.step(a).unwrap() {
+                        Step::Finished => Reclaimed::Done,
+                        _ => Reclaimed::Progress,
+                    }
+                });
                 drop(construction);
-                shut_down(owner, a);
+                shut_down(owner, a, "Constructed, its document");
             },
         );
         margin(
@@ -1469,8 +1453,10 @@ mod depth {
                 );
                 let mut plan = Some(completed(OwnedPreparation::prepare(value), a));
                 assert_eq!(plan.as_ref().map(OwnedPrepared::len), Some(NESTED.len()));
-                while OwnedPrepared::reclaim_step(&mut plan, a).unwrap() != Reclaimed::Done {}
-                shut_down(owner, a);
+                until_done("Planned", || {
+                    OwnedPrepared::reclaim_step(&mut plan, a).unwrap()
+                });
+                shut_down(owner, a, "Planned");
             },
         );
     }

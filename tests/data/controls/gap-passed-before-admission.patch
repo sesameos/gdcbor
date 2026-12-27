@@ -1,12 +1,12 @@
 --- src/bounded/encoding/writer.rs
 +++ src/bounded/encoding/writer.rs
-@@ -81,9 +81,10 @@
-         if let Some(&(start, skip)) = self.holes.get(at.hole)
+@@ -89,9 +89,10 @@
+         if let Some(&(start, skip)) = self.gaps.get(at.gap)
              && at.source == start
          {
 -            BOUNDARY.admit(b)?;
              at.source += skip;
-             at.hole += 1;
+             at.gap += 1;
 +            // Planted: the gap is passed before its unit is admitted.
 +            BOUNDARY.admit(b)?;
              return Ok(Segment::Skip);

@@ -30,21 +30,28 @@ pub mod fields;
 mod optional;
 mod stable_option;
 pub use stable_option::{
-    Decision as StableOptionDecision, Phase as StableOptionPhase, StableOption, StableOptionClass,
-    StableOptionObservation,
+    Decision as StableOptionDecision, Phase as StableOptionPhase, StableBox, StableOption,
+    StableOptionClass, StableOptionObservation,
 };
-mod scalars;
+pub(crate) mod scalars;
 pub use optional::{OptionalClass, OptionalObservation, Phase as OptionalPhase};
-mod fixed_bytes;
+pub(crate) mod fixed_bytes;
 pub use fixed_bytes::{FixedClass, FixedObservation, FixedState};
 mod minimal_bigint;
-pub use minimal_bigint::{MinimalObservation, MinimalState};
-mod checked;
+pub use minimal_bigint::{MinimalClass, MinimalObservation, MinimalState};
+pub(crate) mod checked;
 pub use checked::{CheckedObservation, CheckedState};
+mod protected;
 #[doc(hidden)]
 pub mod tagged;
+pub use protected::{Protected, ProtectedStorage};
 pub(crate) mod text;
 pub use text::{BufferClass, BufferCustody, BufferObservation, Phase as BufferPhase};
+mod entries;
+pub use entries::{
+    CanonicalKey, CanonicalMap, EntryClass as MapEntryClass,
+    EntryObservation as MapEntryObservation, EntryRecord as MapEntryRecord, MapEntry,
+};
 mod vector;
 pub use vector::{
     ElementObservation, Phase as SequencePhase, SequenceClass, SequenceCustody, SequenceObservation,
@@ -403,12 +410,37 @@ impl ConstructionCost {
     }
 }
 
+/// The dispatch depth of a binding over a key and a value of depths `key`
+/// and `value`: the deeper. The one definition every map binding's
+/// `DISPATCH_DEPTH` and `LEVEL_DEPTH` read (`CanonicalMap`'s entries, the
+/// B-tree).
+pub(crate) const fn deeper(key: usize, value: usize) -> usize {
+    if key > value { key } else { value }
+}
+
+/// A key costing `key` and a value costing `value` as children of a map's
+/// bytes, each encoding at least one byte
+/// ([`ConstructionCost::checked_children`]): the one definition every map
+/// binding's children cost reads, for its `COST` and its `LEVEL_COST`. None
+/// when a quantity does not fit in `u64`.
+pub(crate) const fn both_children(
+    key: ConstructionCost,
+    value: ConstructionCost,
+) -> Option<ConstructionCost> {
+    cost!(key.checked_children()).checked_add(cost!(value.checked_children()))
+}
+
 /// Admit the unit that found a node of the wrong kind, then report it: an
 /// invalid input is discovered by admitted work, like every other outcome, and
 /// a refusal of that unit reports nothing.
 pub(crate) fn rejected<R, A: Allocator>(a: &mut A) -> ConstructResult<R, A> {
+    refused(crate::Error::WrongType, a)
+}
+
+/// [`rejected`] for any refusal of the input.
+pub(crate) fn refused<R, A: Allocator>(refusal: crate::Error, a: &mut A) -> ConstructResult<R, A> {
     STEP.admit(a)?;
-    Err(wrong_type())
+    Err(crate::bounded::decode::DecodeError::Invalid(refusal))
 }
 
 /// Constructs into stable storage and shares its initialization state with
@@ -440,7 +472,7 @@ pub(crate) fn rejected<R, A: Allocator>(a: &mut A) -> ConstructResult<R, A> {
 ///   in any order: a build from a state it does not continue (completed,
 ///   cleaning up, or another phase's) is refused with
 ///   [`BoundedError::PlanMismatch`] and changes nothing.
-/// - *cost*: [`Self::COST`] is not understated.
+/// - *cost*: [`Self::COST`] is not understated, nor is [`Self::LEVEL_COST`].
 pub unsafe trait InPlace<A: Allocator>: Reclaim<A> {
     const OPTIONAL: bool = false;
 
@@ -464,10 +496,30 @@ pub unsafe trait InPlace<A: Allocator>: Reclaim<A> {
     /// where it accepts unproven text, refuses values the binding accepts.
     /// Built-in and derived bindings compose it exactly from their parts
     /// ([`Options::nested`](crate::bounded::decode::Options::nested),
-    /// [`Options::either`](crate::bounded::decode::Options::either)); the
-    /// default, [`Options::UNRESTRICTED`](crate::bounded::decode::Options::UNRESTRICTED),
-    /// admits every well-formed document.
-    const WIRE: crate::bounded::decode::Options = crate::bounded::decode::Options::UNRESTRICTED;
+    /// [`Options::either`](crate::bounded::decode::Options::either)). Stated
+    /// by every implementation: a default admitting every well-formed
+    /// document would let a binding that omits it accept any depth.
+    const WIRE: crate::bounded::decode::Options;
+
+    /// The cost of one level of this value: [`Self::COST`] with every
+    /// recursion point inside it (a governed box) counted as that point's
+    /// own units alone, never its payload's. What a recursion point over this
+    /// value charges per level, so a recursive type's `COST` names no
+    /// constant of its own (each level encodes at least one byte, so its
+    /// cost is paid from the bytes, [`ConstructionCost::checked_children`]).
+    /// A binding generic over children composes it from its children's
+    /// `LEVEL_COST`, exactly as its `COST` from theirs; a leaf's is its
+    /// `COST`, the default. Understating it understates every recursion
+    /// point's `COST` over this value, which the *cost* obligation forbids.
+    const LEVEL_COST: ConstructionCost = Self::COST;
+
+    /// The wire profile of one level of this value: [`Self::WIRE`] with
+    /// every recursion point inside it counted as that point's own profile
+    /// alone, never its payload's: what a recursion point nests its declared
+    /// bound of times. Composed from children's `LEVEL_WIRE` as `WIRE` from
+    /// their `WIRE`; a leaf's is its `WIRE`, the default. Not a
+    /// memory-safety obligation, as `WIRE` is not.
+    const LEVEL_WIRE: crate::bounded::decode::Options = Self::WIRE;
 
     /// Construct a present map field, distinct from standalone nullable
     /// values. Called only by the engine ([`build_present`]), under the
@@ -1043,92 +1095,29 @@ pub trait Transferable<A: Allocator>: InPlace<A, State: Send> + Send {}
 
 impl<T: InPlace<A, State: Send> + Send, A: Allocator> Transferable<A> for T {}
 
-macro_rules! integers {
-    ($($ty:ty),* $(,)?) => {$(
-        // SAFETY: initial: `Written::Empty`, nothing written. state: `Written`
-        // records whether the integer is written; it acquires nothing.
-        // admission: the one cleanup unit is admitted before it marks the
-        // state, a refusal changing nothing. cleanup: integer storage owns no
-        // child resources and has no destructor; cleanup only marks it empty,
-        // allocating nothing and never unwinding. done: nothing initialized
-        // owns anything. order: the unit is the same from either state,
-        // `Done` each time. depth: a leaf, the default 1. count: one call.
-        unsafe impl<A: Allocator> Reclaim<A> for $ty {
-            type State = Written;
-            const INITIAL: Written = Written::Empty;
-
-            /// An integer owns nothing, so its one cleanup unit, from either
-            /// state, only marks it empty: repeated, it changes nothing.
-            fn reclaim_step(
-                mut slot: Slot<'_, Self, Written>, cleanup: &mut Cleanup<'_, A>,
-            ) -> BoundedResult<Reclaimed, A> {
-                STEP.admit(cleanup)?;
-                *slot.custody() = Written::Empty;
-                Ok(Reclaimed::Done)
-            }
-
-            /// One call, which is `Done`.
-            fn remaining(_: PeekSlot<'_, Self, Written>) -> Option<u64> {
-                Some(1)
-            }
-
-            /// An integer owns no permit.
-            fn observe_permits(
-                _: PeekSlot<'_, Self, Written>,
-                _: &mut dyn CustodySink<A::Permit>,
-            ) -> PermitsObserved {
-                PermitsObserved::Complete
-            }
-        }
-        // SAFETY: admission: `sized::<Self>()` is admitted before the only
-        // write. state: the state becomes `Initialized` with the write; a
-        // wrong kind or an out-of-range value returns with the destination
-        // uninitialized and the state empty. done: `Done` follows the whole
-        // value's write. escape: nothing derived from the place is returned
-        // or kept. provenance: the write goes through the slot's place.
-        // order: a build from any state but `Empty` is refused `PlanMismatch`,
-        // nothing changed. cost: `scalar_cost::<$ty>()` is the one admitted
-        // unit and the cleanup step.
-        unsafe impl<A: Allocator> InPlace<A> for $ty {
-            const COST: ConstructionCost = crate::const_cost!(scalar_cost::<$ty>());
-            const WIRE: crate::bounded::decode::Options = crate::bounded::decode::Options::SCALAR;
-
-            fn build_step<'b>(
-                ctx: BindingContext<'b, '_, '_, '_, Self, A>, a: &mut A,
-            ) -> ConstructResult<Building<'b, Self>, A> {
-                let node = ctx.node();
-                let assembly = ctx.assembly();
-                let mut slot = ctx.into_slot();
-                let (place, state) = slot.parts();
-                if *state != Written::Empty { return Err(BoundedError::PlanMismatch.into()); }
-                sized::<Self>().admit(a)?;
-                let number = match node.map(|node| node.kind()) {
-                    Some(Kind::Unsigned(n)) => i128::from(n),
-                    Some(Kind::Negative(n)) => i128::from(n),
-                    _ => return Err(wrong_type()),
-                };
-                let value = Self::try_from(number).map_err(|_| crate::bounded::decode::DecodeError::Invalid(crate::Error::OutOfRange))?;
-                // SAFETY: the slot pairs the place with this state, which is
-                // empty: nothing to drop, the write admitted above.
-                unsafe { place.write(state, value) };
-                *state = Written::Initialized;
-                // SAFETY: the whole value was written above, by an admitted
-                // unit, and the state records it.
-                Ok(Building::Done(unsafe { assembly.assemble() }))
-            }
-        }
-    )*};
-}
-
-integers!(u8, u16, u32, u64, usize, i8, i16, i32, i64);
-
 /// The cost of a scalar built by one admitted write of its own bytes, and
-/// reclaimed by one step; nothing is allocated. A refused kind or range is
-/// found by that same write unit.
+/// erased by one of as many; nothing is allocated. A refused kind or range
+/// is found by that same write unit.
 pub(crate) const fn scalar_cost<T>() -> Option<ConstructionCost> {
     Some(ConstructionCost::fixed(cost!(
-        sized::<T>().bound().checked_add(STEP_COST)
+        sized::<T>().bound().checked_mul(2)
     )))
+}
+
+/// What the bindings' own tests share.
+#[cfg(test)]
+#[cfg(feature = "std")]
+mod fixtures {
+    /// A profile name: an ASCII alphanumeric first, then alphanumerics,
+    /// hyphens and underscores, one to 64 bytes.
+    pub(super) struct Profile;
+    impl crate::TextRule for Profile {
+        const FIRST: &'static [(char, char)] = &[('0', '9'), ('A', 'Z'), ('a', 'z')];
+        const PERMITTED: &'static [(char, char)] =
+            &[('-', '-'), ('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')];
+        const MIN_BYTES: usize = 1;
+        const MAX_BYTES: usize = 64;
+    }
 }
 
 #[cfg(test)]
@@ -1200,10 +1189,11 @@ mod tests {
                 per_byte: bound(768, 256, 2176, 448, 3584)
             })
         );
-        // A scalar: one write of its own bytes and one step, nothing held.
+        // A scalar: one write of its own bytes and one erasure of them,
+        // nothing held.
         assert_eq!(
             scalar_cost::<u64>(),
-            Some(ConstructionCost::fixed(bound(2, 8, 0, 0, 0)))
+            Some(ConstructionCost::fixed(bound(2, 16, 0, 0, 0)))
         );
         assert_eq!(scalar_cost::<u64>(), Some(<u64 as InPlace<Limits>>::COST));
     }
@@ -1312,6 +1302,7 @@ mod tests {
         use crate::bounded::decode::decode;
         use crate::{MinimalBigInt, StabilizedText};
         use alloc::string::String;
+        use core::ops::ControlFlow;
 
         extern crate alloc;
 
@@ -1334,15 +1325,19 @@ mod tests {
 
             /// The destination's slot with its session.
             fn slot(&mut self) -> Slot<'_, T, Session<T::State>> {
+                Self::paired(&mut self.value, &mut self.session)
+            }
+
+            /// The slot of a root's destination and session, its two fields
+            /// borrowed apart from its pending credit.
+            fn paired<'c>(
+                value: &'c mut MaybeUninit<T>,
+                session: &'c mut Session<T::State>,
+            ) -> Slot<'c, T, Session<T::State>> {
                 // SAFETY: the test owns the destination and pairs it with its
                 // session, created initial; every access to either is
                 // through this slot, minted from the same place each time.
-                unsafe {
-                    Slot::new(
-                        Place::<T, Build>::root(NonNull::from(&mut self.value)),
-                        &mut self.session,
-                    )
-                }
+                unsafe { Slot::new(Place::<T, Build>::root(NonNull::from(value)), session) }
             }
 
             /// The root context over `document`: the slot and the pending
@@ -1351,15 +1346,35 @@ mod tests {
                 &mut self,
                 document: &'c crate::bounded::decode::Document<'d, crate::bounded::Reservation>,
             ) -> Context<'c, 'c, '_, 'd, T, Session<T::State>, Limits> {
-                // SAFETY: as [`Self::slot`].
-                let slot = unsafe {
-                    Slot::new(
-                        Place::<T, Build>::root(NonNull::from(&mut self.value)),
-                        &mut self.session,
-                    )
-                };
+                let slot = Self::paired(&mut self.value, &mut self.session);
                 Context::root(document, slot, &mut self.pending)
             }
+        }
+
+        /// The most steps a root `T` built from `wire` bytes and cleaned up
+        /// takes, by its declared cost.
+        fn declared<T: InPlace<Limits>>(wire: usize) -> ResourceBound {
+            root_cost(T::COST)
+                .expect("a fixture's cost fits in u64")
+                .bound::<()>(wire as u64)
+                .expect("a fixture's bound fits in u64")
+        }
+
+        /// `root` stepped at node `index` until its value is built, within
+        /// its declared cost.
+        fn complete_at<T: InPlace<Limits>>(
+            document: &crate::bounded::decode::Document<'_, crate::bounded::Reservation>,
+            root: &mut Root<T>,
+            index: usize,
+            a: &mut Limits,
+        ) {
+            let bound = declared::<T>(document.root().encoded().len());
+            crate::bounded::within(core::any::type_name::<T>(), bound, || {
+                match step_at(document, root, index, a).unwrap() {
+                    Built::Done => ControlFlow::Break(()),
+                    Built::Progress => ControlFlow::Continue(()),
+                }
+            });
         }
 
         /// One engine unit of `root` as a standalone value from node `index`
@@ -1473,20 +1488,15 @@ mod tests {
             // SAFETY: the child is initialized at the published location.
             // Reclamation uses that location with the transferred session.
             let child = unsafe { place.reach(&mut root.session, Option::as_mut) }.unwrap();
-            let count =
-                remaining::<u64, Limits>(unsafe { Slot::new(child.observe(), &mut root.session) })
-                    .unwrap();
-            for _ in 0..count {
-                // SAFETY: only the destination is paired with this custody.
-                if reclaim::<u64, Limits>(
-                    unsafe { Slot::new(child, &mut root.session) },
-                    &mut Cleanup::new(&mut a),
-                )
-                .unwrap()
-                    == Reclaimed::Done
-                {
-                    break;
-                }
+            // SAFETY: only the destination is paired with this custody.
+            let published = unsafe { Slot::new(child.observe(), &mut root.session) };
+            let count = remaining::<u64, Limits>(published).unwrap();
+            for left in (1..=count).rev() {
+                // SAFETY: as above.
+                let published = unsafe { Slot::new(child, &mut root.session) };
+                let reclaimed =
+                    reclaim::<u64, Limits>(published, &mut Cleanup::new(&mut a)).unwrap();
+                assert_eq!(reclaimed == Reclaimed::Done, left == 1);
             }
             assert_eq!(root.session.stage(), Stage::Released);
             assert_eq!(a.live_bytes(), 0);
@@ -1520,11 +1530,7 @@ mod tests {
             let result = step_at(&document, &mut root, 2, &mut a);
             refused_unchanged(result, &mut root, before, attempts, &a, "another node");
             // The bound node continues, and the text is built from it.
-            loop {
-                if step_at(&document, &mut root, 1, &mut a).unwrap() == Built::Done {
-                    break;
-                }
-            }
+            complete_at(&document, &mut root, 1, &mut a);
             let (place, session) = root.slot().into_parts();
             // SAFETY: construction reported the text written.
             assert_eq!(unsafe { place.get(&*session) }.as_str(), "ab");
@@ -1553,11 +1559,7 @@ mod tests {
             let attempts = a.attempts();
             let result = step_at(&document, &mut root, 2, &mut a);
             refused_unchanged(result, &mut root, before, attempts, &a, "another node");
-            loop {
-                if step_at(&document, &mut root, 1, &mut a).unwrap() == Built::Done {
-                    break;
-                }
-            }
+            complete_at(&document, &mut root, 1, &mut a);
             let (place, session) = root.slot().into_parts();
             // SAFETY: construction reported the integer written.
             let value = unsafe { place.get(&*session) };
@@ -1717,6 +1719,7 @@ mod tests {
         // SAFETY: construction is the scalar's, at the same place and state.
         unsafe impl<A: Allocator, const DECLARED: usize> InPlace<A> for Wrapped<DECLARED> {
             const COST: ConstructionCost = <u64 as InPlace<A>>::COST;
+            const WIRE: crate::bounded::decode::Options = <u64 as InPlace<A>>::WIRE;
 
             fn build_step<'b>(
                 ctx: BindingContext<'b, '_, '_, '_, Self, A>,
@@ -1767,11 +1770,7 @@ mod tests {
             refused_unchanged(result, &mut root, before, attempts, &a, "understated build");
             // Its true depth: built from the node and cleaned up to `Done`.
             let mut root = Root::<Wrapped<2>>::new();
-            loop {
-                if step_at(&document, &mut root, 0, &mut a).unwrap() == Built::Done {
-                    break;
-                }
-            }
+            complete_at(&document, &mut root, 0, &mut a);
             let (place, session) = root.slot().into_parts();
             // SAFETY: construction reported the value written.
             assert_eq!(unsafe { place.get(&*session) }.0, 7);
@@ -1828,13 +1827,22 @@ mod tests {
             let document = decode(wire, 8, &mut parser).unwrap();
             let mut a = Limits::unlimited();
             let mut value = MaybeUninit::<T>::uninit();
+            let (name, bound) = (core::any::type_name::<T>(), declared::<T>(wire.len()));
             let deepest = super::super::super::reclamation::deepest_reached(|| {
                 let mut driver = Standalone::<T, Limits>::new(&document, &mut value);
-                while driver.build_step(&mut a).unwrap() != Built::Done {}
+                crate::bounded::within(name, bound, || match driver.build_step(&mut a).unwrap() {
+                    Built::Done => ControlFlow::Break(()),
+                    Built::Progress => ControlFlow::Continue(()),
+                });
                 inspect(driver.value().expect("a value built to `Done` is readable"));
-                while driver.reclaim_step(&mut a).unwrap() != Reclaimed::Done {}
+                crate::bounded::within(name, bound, || {
+                    match driver.reclaim_step(&mut a).unwrap() {
+                        Reclaimed::Done => ControlFlow::Break(()),
+                        Reclaimed::Progress | Reclaimed::Waiting => ControlFlow::Continue(()),
+                    }
+                });
             });
-            assert_eq!(a.live_bytes(), 0, "{}", core::any::type_name::<T>());
+            assert_eq!(a.live_bytes(), 0, "{name}");
             deepest
         }
 
@@ -1874,22 +1882,80 @@ mod tests {
                 #[cbor(n = 1)]
                 Count(u64),
             }
+
+            #[derive(CBORBoundedDecodable)]
+            #[cbor(tag = 99)]
+            pub(super) struct TaggedCount(pub(super) u64);
+
+            #[derive(CBORBoundedDecodable)]
+            pub(super) struct Null;
+
+            /// A recursive binding: a chain of links through a governed box
+            /// of itself, at most three links deep. The recursive field
+            /// declares `omit_bounds`: its bound would require the impl
+            /// being derived.
+            #[derive(CBORBoundedDecodable)]
+            #[repr(u8)]
+            pub(super) enum Chain {
+                #[cbor(n = 0)]
+                End,
+                #[cbor(n = 1)]
+                Link(
+                    #[cbor(omit_bounds)]
+                    crate::bounded::decode::construction::in_place::StableBox<Chain, 3>,
+                ),
+            }
+        }
+
+        /// A recursive binding through governed boxes: a chain of three links
+        /// is built, read back link by link, and cleaned up to no live bytes;
+        /// a chain of four, which the parse admits (the chain's wire profile
+        /// nests three levels of its own one-level profile under its root's
+        /// array), is refused by the fourth box as input nested past its
+        /// bound (`DepthLimit` of the box's three, not the parse's four),
+        /// nothing left held.
+        #[cfg(all(feature = "std", feature = "derive"))]
+        #[test]
+        fn a_recursive_binding_builds_through_its_boxes_and_refuses_one_past_its_bound() {
+            use derived::Chain;
+            fn links(chain: &Chain) -> usize {
+                let mut count = 0;
+                let mut at = chain;
+                while let Chain::Link(next) = at {
+                    count += 1;
+                    at = next.get();
+                }
+                count
+            }
+            // [1, [1, [1, 0]]]: three links, then the end.
+            let three = [0x82, 0x01, 0x82, 0x01, 0x82, 0x01, 0x00];
+            measured::<Chain>(&three, |chain| assert_eq!(links(chain), 3));
+            // [1, [1, [1, [1, 0]]]]: four links.
+            let four = [0x82, 0x01, 0x82, 0x01, 0x82, 0x01, 0x82, 0x01, 0x00];
+            let mut limits = Limits::unlimited();
+            let refused = crate::bounded::decode::decode_typed::<Chain, Limits>(&four, &mut limits);
+            assert!(
+                matches!(refused, Err(DecodeError::DepthLimit { limit: 3 })),
+                "a fourth link was not refused by its box: {:?}",
+                refused.map(|_| ())
+            );
+            assert_eq!(limits.live_bytes(), 0, "a refused chain left storage held");
         }
 
         /// The declaration census: for every binding of this crate at its
         /// deepest fixture, its declared dispatch depth less the deepest
-        /// level its construction and cleanup reach, exactly. 0 for the
-        /// leaves, the sequences and the tree; 1 for the two options,
-        /// which declare one level more than they dispatch, kept for the
-        /// composed declarations; 5 per derived level for derived records
-        /// and enums, read from the `DISPATCH_DEPTH` the derive generated,
-        /// each built value read back. A change in either direction fails
-        /// here and is re-recorded deliberately. Planted control
+        /// level its construction and cleanup reach, exactly: 0 for every
+        /// binding, the derived ones' read from the `DISPATCH_DEPTH` the
+        /// derive generated, each built value read back; but for a recursive
+        /// binding, 2, the levels of the box past its bound, which a valid
+        /// value never enters (`StableBox`) and an input refused there
+        /// reaches exactly (`refused`). A change in either direction
+        /// fails here and is re-recorded deliberately. Planted control
         /// `tests/data/controls/derive-depth-understated.patch` (the derive
-        /// adding 5 over its deepest field) fails "Scalars: declared 6,
-        /// measured 2". The records (`Parsed`,
-        /// `Constructed`, `Planned`) are measured through their public
-        /// steps (`construct`'s census), not the standalone driver.
+        /// adding nothing over its deepest field) is refused at the field's
+        /// dispatch. The records (`Parsed`, `Constructed`, `Planned`) are
+        /// measured through their public steps (`construct`'s census), not
+        /// the standalone driver.
         #[cfg(feature = "std")]
         #[test]
         fn every_bindings_declaration_exceeds_its_dispatch_by_its_recorded_margin() {
@@ -1924,39 +1990,84 @@ mod tests {
             margin::<Vec<u64>>(&[0x81, 0x07], 0);
             margin::<[u64; 1]>(&[0x81, 0x07], 0);
             margin::<Vec<Vec<String>>>(&[0x81, 0x81, 0x61, b'a'], 0);
-            // Options: one level over what they dispatch.
-            margin::<Option<u64>>(&[0x07], 1);
-            margin::<Option<Vec<u64>>>(&[0x81, 0x07], 1);
-            margin::<StableOption<u64, Limits>>(&[0x07], 1);
-            // A present option within a sequence: the option's margin.
-            margin::<Vec<Option<u64>>>(&[0x81, 0x07], 1);
-            // Derived: the generated declaration is its deepest field's and
-            // 6, the record or enum dispatching one level over its fields,
-            // so 5 over what it dispatches, per derived level.
+            // Options: their own level and their payload's.
+            margin::<Option<u64>>(&[0x07], 0);
+            margin::<Option<Vec<u64>>>(&[0x81, 0x07], 0);
+            margin::<StableOption<u64, Limits>>(&[0x07], 0);
+            margin::<Vec<Option<u64>>>(&[0x81, 0x07], 0);
+            // Derived: a record's or an enum's own level and its deepest
+            // field's, a tag adding none; a unit struct's and the ()'s it is
+            // built as.
             #[cfg(feature = "derive")]
             {
-                use derived::{Choice, Deeper, Nested, Scalars};
+                use derived::{Chain, Choice, Deeper, Nested, Null, Scalars, TaggedCount};
                 // {0: 7, 1: true}
                 let scalars = [0xa2, 0x00, 0x07, 0x01, 0xf5];
-                inspected::<Scalars>(&scalars, 5, |value| {
+                inspected::<Scalars>(&scalars, 0, |value| {
                     assert_eq!((value.count, value.flag), (7, true));
                 });
                 // {0: {0: 7, 1: true}}
                 let nested = [0xa1, 0x00, 0xa2, 0x00, 0x07, 0x01, 0xf5];
-                inspected::<Nested>(&nested, 10, |value| {
+                inspected::<Nested>(&nested, 0, |value| {
                     assert_eq!((value.inner.count, value.inner.flag), (7, true));
                 });
                 // {0: {0: {0: 7, 1: true}}}
                 let deeper = [0xa1, 0x00, 0xa1, 0x00, 0xa2, 0x00, 0x07, 0x01, 0xf5];
-                inspected::<Deeper>(&deeper, 15, |value| {
+                inspected::<Deeper>(&deeper, 0, |value| {
                     let inner = &value.nested.inner;
                     assert_eq!((inner.count, inner.flag), (7, true));
                 });
                 // [1, 7]: the variant of discriminant 1 and its payload.
-                inspected::<Choice>(&[0x82, 0x01, 0x07], 5, |value| {
+                inspected::<Choice>(&[0x82, 0x01, 0x07], 0, |value| {
                     assert!(matches!(value, Choice::Count(7)));
                 });
+                // 99(7), a tagged newtype, and null, a unit struct.
+                inspected::<TaggedCount>(&[0xd8, 0x63, 0x07], 0, |value| {
+                    assert_eq!(value.0, 7);
+                });
+                margin::<Null>(&[0xf6], 0);
+                // Three links, the most: the root and three levels of a box,
+                // its option and a link, 10. A fourth link's box is entered
+                // to be refused, and its empty option dispatched by cleanup:
+                // the two levels more the declaration states, reached
+                // exactly by the refused input.
+                let three = [0x82, 0x01, 0x82, 0x01, 0x82, 0x01, 0x00];
+                margin::<Chain>(&three, 2);
+                let four = [0x82, 0x01, 0x82, 0x01, 0x82, 0x01, 0x82, 0x01, 0x00];
+                assert_eq!(
+                    refused::<Chain>(&four),
+                    <Chain as Reclaim<Limits>>::DISPATCH_DEPTH,
+                    "the refused fourth link reaches the declaration"
+                );
             }
+        }
+
+        /// The deepest dispatch level `T` reaches when `wire` is refused as
+        /// nested past a box's bound, its cleanup to `Done` included.
+        #[cfg(all(feature = "std", feature = "derive"))]
+        fn refused<T: InPlace<Limits>>(wire: &[u8]) -> usize {
+            use super::super::super::Standalone;
+            let mut parser = Limits::unlimited();
+            let document = decode(wire, 8, &mut parser).unwrap();
+            let mut a = Limits::unlimited();
+            let mut value = MaybeUninit::<T>::uninit();
+            let (name, bound) = (core::any::type_name::<T>(), declared::<T>(wire.len()));
+            let deepest = super::super::super::reclamation::deepest_reached(|| {
+                let mut driver = Standalone::<T, Limits>::new(&document, &mut value);
+                crate::bounded::within(name, bound, || match driver.build_step(&mut a) {
+                    Ok(Built::Progress) => ControlFlow::Continue(()),
+                    Err(DecodeError::DepthLimit { .. }) => ControlFlow::Break(()),
+                    other => panic!("{name}: not refused for its depth: {other:?}"),
+                });
+                crate::bounded::within(name, bound, || {
+                    match driver.reclaim_step(&mut a).unwrap() {
+                        Reclaimed::Done => ControlFlow::Break(()),
+                        Reclaimed::Progress | Reclaimed::Waiting => ControlFlow::Continue(()),
+                    }
+                });
+            });
+            assert_eq!(a.live_bytes(), 0, "{name}");
+            deepest
         }
 
         /// The run-time checks on a binding's record of its value

@@ -138,7 +138,7 @@ fn excessive_nested_table_depth_is_terminal_without_publication() {
             Retirement::Released,
             &Unwitnessed,
             |operation| {
-                // The source is past the depth limit, so its shape walk is refused
+                // The source is past the depth limit, so its measurement is refused
                 // and no derived bound exists: the general bound applies.
                 let result =
                     operation.drive(policy, super::support::TURNS, Retirement::Released, |_| ());

@@ -116,13 +116,13 @@ record-brand-covariant-nightly	tests/data/controls/record-brand-covariant.patch	
 # its parent's level, which the resource-free witness names; no scope or
 # record is held, so the failure leaves nothing to reclaim.
 depth-not-restored	tests/data/controls/depth-not-restored.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::reclamation::tests::successive_siblings_each_enter_the_level_after_their_parents	-	failed	the second sibling was refused at its parent's level
-# The declaration censuses, each margin recorded exactly: the derive's
-# generated declaration one level short (dcbor-derive in_place.rs, adding 5
-# over its deepest field, not 6), which the bindings' census reports at the
-# first derived fixture (in_place.rs, adversarial); `Parsed` declaring one
-# level more over its input chain (parse.rs), which the records' census
+# The declaration censuses, each declaration exact: the derive's own level
+# uncounted (dcbor-derive in_place.rs), so the first derived fixture's field
+# is dispatched past its root's declaration and refused, where the bindings'
+# census builds it (in_place.rs, adversarial); `Parsed` declaring one level
+# more than its input chain dispatches (parse.rs), which the records' census
 # reports first (construct.rs, depth).
-derive-depth-understated	tests/data/controls/derive-depth-understated.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::tests::adversarial::every_bindings_declaration_exceeds_its_dispatch_by_its_recorded_margin	-	failed	Scalars: declared 6, measured 2
+derive-depth-understated	tests/data/controls/derive-depth-understated.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::tests::adversarial::every_bindings_declaration_exceeds_its_dispatch_by_its_recorded_margin	-	failed	called `Result::unwrap()` on an `Err` value: Resource(PlanMismatch)
 # A typed decode's parse under every document's profile instead of its
 # type's (construct.rs, TypedDecoder::new): a type that accepts no text
 # reaches construction with unproven text.
@@ -183,6 +183,22 @@ governor-allocation-standing-unchecked	tests/data/controls/governor-allocation-s
 ascii-rule-widened	tests/data/controls/ascii-rule-widened.patch	native	nightly	dcbor	all	fast	lib	ascii_text::tests::the_ascii_range_is_exactly_below_u_0080	-	failed	U+0080 was accepted as ASCII
 ascii-wire-normalizing	tests/data/controls/ascii-wire-normalizing.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::an_ascii_text_decodes_quick_only	-	failed	an unproven text reached an ASCII text's binding
 ascii-wire-normalizing-parse	tests/data/controls/ascii-wire-normalizing.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction_tests::an_ascii_text_is_decoded_under_quick_checks_alone	-	failed	an ASCII text's parse normalized an unproven text
+# A value in storage its owner supplies (in_place/protected.rs, over the byte
+# buffer engine of in_place/text.rs), one plant each: the drop recorded only
+# once it returns, so a destructor that unwinds is run again; the bytes
+# copied left in the storage its owner frees; and storage of another length
+# than asked taken as reserved.
+protected-drop-unrecorded	tests/data/controls/protected-drop-unrecorded.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::protected::tests::a_storages_unwinding_destructor_runs_once	-	failed	a protected value's cleanup: exceeded its bound of 16 steps
+protected-bytes-left	tests/data/controls/protected-bytes-left.patch	native	nightly	dcbor	all	fast	governed_protected	a_construction_stopped_at_any_step_erases_what_it_copied	-	failed	[(130, false)]
+protected-length-unchecked	tests/data/controls/protected-length-unchecked.patch	native	nightly	dcbor	all	fast	governed_protected	refused_storage_is_a_local_refusal_that_leaves_nothing_held	-	failed	Err(Resource(PlanMismatch))
+# The ruled text (ruled_text.rs, in_place/checked.rs), one plant each: the
+# length never decided, so a text outside the rule's bounds is built; the
+# rule's code points never refused by the bounded check; and an ASCII rule's
+# wire profile strict, so a text the quick check cannot prove reaches the
+# binding.
+ruled-length-unchecked	tests/data/controls/ruled-length-unchecked.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::a_ruled_text_refuses_its_rules_lengths_and_code_points	-	failed	"" was not refused by its length
+ruled-rule-unchecked	tests/data/controls/ruled-rule-unchecked.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::a_ruled_text_refuses_its_rules_lengths_and_code_points	-	failed	a code point outside the rule was not refused by it
+ruled-wire-normalizing	tests/data/controls/ruled-wire-normalizing.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::a_ruled_text_refuses_its_rules_lengths_and_code_points	-	failed	an unproven text reached an ASCII rule's binding
 # A closed record's unknown key skipped by the bounded field engine as an
 # open record's is (fields.rs, Search): the symbolic decoder still refuses.
 fields-closed-key-skipped	tests/data/controls/fields-closed-key-skipped.patch	native	nightly	dcbor	all	fast	derive	a_closed_record_refuses_every_key_no_field_names	-	failed	between the fields: the bounded decoder
@@ -217,7 +233,7 @@ storage-readmit-on-refusal	tests/data/controls/storage-readmit-on-refusal.patch	
 # A bucket cursor admitting a fresh window at every call, replacing the one
 # it holds: a call within a window under B admits a window's controls, which
 # the witness reports at B's credits (buckets.rs, BucketCursor::step).
-bucket-window-readmitted	tests/data/controls/bucket-window-readmitted.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::buckets::attribution::a_call_within_a_window_admits_its_base_alone_across_refusal_and_policies	-	failed	a call within the window under B admitted other than its base value
+bucket-window-readmitted	tests/data/controls/bucket-window-readmitted.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::buckets::tests::a_call_within_a_window_admits_its_base_alone_across_refusal_and_policies	-	failed	a call within the window under B admitted other than its base value
 # A prefix dropped one unit past what it wrote: at two units the pending's
 # owner state, never written, is dropped, its discriminant read uninitialized,
 # which only Miri observes: initialized prefixes currently hold no owned
@@ -366,12 +382,12 @@ acquisition-drop-unsettled	tests/data/controls/acquisition-drop-unsettled.patch	
 # block's release precedes the token's forfeit in the session, which the
 # witness reads from the finished stream (owned.rs, Acquisition::drop).
 acquisition-drop-reference-first	tests/data/controls/acquisition-drop-reference-first.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::reclamation::owned::tests::an_acquisition_outliving_its_owner_forfeits_before_the_scope_is_freed	-	failed	the scope was freed before the token's forfeit
-# An owned preparation's drained preparation left in its record instead of
-# dropped in place (encoding.rs, `Planned`'s `reclaim_step`): the record's
+# An owned preparation's drained preparation left in its record's cell
+# instead of retired (encoding/owned.rs, `Planned`'s `reclaim_step`): the record's
 # block runs no destructor, so each of its arenas' owners keeps its
 # session's store, and the finish of the published run's recording is
 # refused live, which the plan record's witness names.
-plan-preparation-undropped	tests/data/controls/plan-preparation-undropped.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::plan_record::a_plan_records_cleanup_releases_every_capability_and_admits_nothing_after_done	-	failed	the run's recording is no evidence: Live(
+plan-preparation-undropped	tests/data/controls/plan-preparation-undropped.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::owned::tests::a_plan_records_cleanup_releases_every_capability_and_admits_nothing_after_done	-	failed	the run's recording is no evidence: Live(
 # The storage-resumption fixture's tenant restored to 4 KiB
 # (native_schedules.rs): released, it leaves the blocked decode short of its
 # peak, so no release lets the decode finish, which the fixture's own
@@ -400,18 +416,19 @@ driver-evidence-unchecked-events	tests/data/controls/driver-evidence-unchecked.p
 # `every_fixture`): the failures found before the loss are dropped, which the
 # aggregation witness names across its joined workers.
 fixture-loss-drops-findings	tests/data/controls/fixture-loss-drops-findings.patch	native	nightly	dcbor	all	fast	resumable_contract	harness::an_earlier_fixture_failure_and_a_recording_loss_both_reach_finalization	-	failed	each worker returns its earlier failure beside the loss
-# A preparation's published text continuation marked for its next text's
-# initialization without being destroyed (encoding.rs, `Preparation`'s
-# advance): the next text's raw initialization writes over its arenas' and
-# its output's live owners, whose session references then outlive the run,
-# which the repeated-text witness's session finish names.
-text-continuation-reused-live	tests/data/controls/text-continuation-reused-live.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::bound_tests::every_text_continuation_is_destroyed_before_its_next_text	-	failed	the preparation's recording is no evidence: Live(
+# A held text continuation marked for its next text's initialization
+# without being destroyed (decode/initialization.rs, `InPlaceCell::retire`,
+# the one place any in-place holder's count is cleared): the next text's initialization writes
+# over its arenas' and its output's live owners, whose session references
+# then outlive the run, which the repeated-text witness's session finish
+# names.
+text-continuation-reused-live	tests/data/controls/text-continuation-reused-live.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::preparation::tests::custody::every_text_continuation_is_destroyed_before_its_next_text	-	failed	the preparation's recording is no evidence: Live(
 # An owned preparation's incomplete prefix released as the unstarted prefix
-# instead of released (encoding.rs, `Planned`'s `reclaim_step`): a step
+# instead of released (encoding/owned.rs, `Planned`'s `reclaim_step`): a step
 # after `Done` takes the incomplete-prefix branch again and admits the
 # record's release a second time, which the shared released-prefix witness
 # names (operation.rs, `cuts`).
-plan-prefix-release-unrecorded	tests/data/controls/plan-prefix-release-unrecorded.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::plan_record::a_plan_records_cleanup_releases_every_capability_and_admits_nothing_after_done	-	failed	a step after Done admitted
+plan-prefix-release-unrecorded	tests/data/controls/plan-prefix-release-unrecorded.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::owned::tests::a_plan_records_cleanup_releases_every_capability_and_admits_nothing_after_done	-	failed	a step after Done admitted
 # A dropped uninitialized owner forgetting its pending whole: its held block
 # credit is never forfeited (owned.rs, DecodeOwner::drop).
 owner-drop-unsettled	tests/data/controls/owner-drop-unsettled.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::reclamation::owned::tests::an_uninitialized_owner_dropped_holding_credit_settles_it	-	failed	the drop did not forfeit exactly what was held
@@ -453,7 +470,17 @@ deferral-clear-unchecked	tests/data/controls/deferral-clear-unchecked.patch	shut
 scope-release-extra-site	tests/data/controls/scope-release-extra-site.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::reclamation::owned::tests::every_scope_reference_end_is_classified	-	failed	owned process release_reference: x3, the table lists x2
 scope-release-other-impl	tests/data/controls/scope-release-other-impl.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::reclamation::owned::tests::every_scope_reference_end_is_classified	-	failed	unlisted: owned <OwnedRecord < '_ , T , A > as Drop>::drop release_reference x1
 scope-release-same-name-impl	tests/data/controls/scope-release-same-name-impl.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::reclamation::owned::tests::every_scope_reference_end_is_classified	-	failed	unlisted: owned <twin :: DecodeOwner < A > as Drop>::drop release_reference x1
-# The unsafe-impl census over every public unsafe trait (tests/unsafe_census.rs,
+# The boundary rule (tests/unsafe_census.rs, `governed_operator`, `measures`),
+# one plant each: plain arithmetic never governed; a length tested for
+# equality never governed; and a length within arithmetic no measure. The
+# rule's own fixture tree holds a site of each, and each pattern is the two
+# findings beside the missing one, adjacent only in what the weakened rule
+# found, never in the expected list.
+census-arithmetic-ungoverned	tests/data/controls/census-arithmetic-ungoverned.patch	native	nightly	dcbor	all	fast	unsafe_census	the_boundary_check_finds_every_unwrapped_site_and_nothing_else	-	failed	bypass:5: a raw limit compared (<)", "crate::engine: macroed:13: checked_add
+census-length-equality-ungoverned	tests/data/controls/census-length-equality-ungoverned.patch	native	nightly	dcbor	all	fast	unsafe_census	the_boundary_check_finds_every_unwrapped_site_and_nothing_else	-	failed	S::exempted:21: max", "crate::engine: spent:24: -=
+census-length-arithmetic-unseen	tests/data/controls/census-length-arithmetic-unseen.patch	native	nightly	dcbor	all	fast	unsafe_census	the_boundary_check_finds_every_unwrapped_site_and_nothing_else	-	failed	spent:24: *", "crate::engine: headed:26: +
+# The unsafe-impl census over every governed unsafe trait, public or
+# crate-private (tests/unsafe_census.rs,
 # `UNSAFE_TRAITS`, `UNSAFE_IMPLS`): a scalar binding's `Reclaim` SAFETY
 # comment no longer justifying its `count` obligation (in_place/scalars.rs),
 # and the derive's generated `Variants` impl removed from the listing
@@ -613,16 +640,16 @@ cddl-domain-length-kind-dropped	tests/data/controls/cddl-domain-length-kind-drop
 # `build_step`): its copy written without its admission, which the charge
 # witness names at the first length; and a byte string longer than the
 # type's accepted, which the rejection check names at the empty type.
-fixed-copy-unadmitted	tests/data/controls/fixed-copy-unadmitted.patch	native	nightly	dcbor	all	fast	reclamation_owner	a_fixed_byte_string_copies_every_byte_once_and_allocates_nothing	-	failed	FixedBytes<0>: the bind, 1 copies of 0 bytes
+fixed-copy-unadmitted	tests/data/controls/fixed-copy-unadmitted.patch	native	nightly	dcbor	all	fast	reclamation_owner	a_fixed_byte_string_copies_and_wipes_every_byte_once_without_allocation	-	failed	FixedBytes<0>: bind, 1 copies, begin cleanup and 1 wipes
 fixed-length-unchecked	tests/data/controls/fixed-length-unchecked.patch	native	nightly	dcbor	all	fast	reclamation_owner	a_fixed_byte_string_is_certified_its_transitions_legal_and_within_its_cost	-	failed	FixedBytes<0> was built from
-# The preparation's window custody (encoding.rs): the window arena counted
-# as one cleanup unit while unreleased, as a plain-data clear, understating
-# its per-part drains, which the every-cut schedule names; and the terminal
-# malformation check gated on an unfinished preparation again, so custody
-# left malformed by a terminal error is closed without invalidating its
-# session.
-window-cleanup-understated	tests/data/controls/window-cleanup-understated.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::bound_tests::preparation_cleanup_is_bounded_at_every_cut	-	failed	calls remained after call
-window-malformation-gated-on-finished	tests/data/controls/window-malformation-gated-on-finished.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::bound_tests::malformed_custody_after_a_terminal_error_still_invalidates	-	failed	malformed custody after a terminal error was not invalidated
+# The preparation's window custody (encoding/preparation/cleanup.rs): the
+# window arena counted as one cleanup unit while unreleased, as a plain-data
+# clear, understating its per-part drains (`reclaim_remaining`), which the
+# every-cut schedule names; and the terminal malformation check gated on an
+# unfinished preparation again (`enter_cleanup`), so custody left malformed
+# by a terminal error is closed without invalidating its session.
+window-cleanup-understated	tests/data/controls/window-cleanup-understated.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::preparation::tests::custody::preparation_cleanup_is_bounded_at_every_cut	-	failed	calls remained after call
+window-malformation-gated-on-finished	tests/data/controls/window-malformation-gated-on-finished.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::preparation::tests::custody::malformed_custody_after_a_terminal_error_still_invalidates	-	failed	malformed custody after a terminal error was not invalidated
 # The window custody's mechanisms, one plant each:
 # - the pair append dropping its second part (storage.rs, `Spare::push_pair`):
 #   a cursor is published beside half its pair, which the publication
@@ -630,33 +657,33 @@ window-malformation-gated-on-finished	tests/data/controls/window-malformation-ga
 # - the pair append growing the allocation (`Spare::push_pair`): reserved
 #   capacity no longer bounds the arena, which the atomic-append witness's
 #   capacity check names;
-# - the root instruction fetched, and the instruction index advanced, before
-#   its admission (encoding.rs, `Preparation::advance`): a refused step has
-#   consumed its instruction, which the refused-reservation witness names;
+# - the root instruction fetched before its admission
+#   (encoding/preparation/fetch.rs, `fetch`): a refused step has consumed
+#   its instruction, which the refused-reservation witness names;
 # - the relocating traversal skipping a part (storage.rs, `for_each_mut`):
 #   the terminal close leaves a capability behind at a relocation cut;
 # - the terminal close ending acquisitions before settling credits
-#   (encoding.rs, `forfeit_windows`): an end precedes a forfeit;
-# - an acquisition dropped instead of ended (encoding.rs,
-#   `end_window_acquisition`): no end is published;
+#   (encoding/window.rs, `close_windows`): an end precedes a forfeit;
+# - an acquisition dropped instead of ended (encoding/window.rs,
+#   `end_acquisition`): no end is published;
 # - a window minting a fresh acquisition on every retry (buckets.rs,
 #   `BucketCursor::step`): the credit-free binding is replaced by the next
 #   refused retry;
 # - a window's credit adopting the performing budget's origin (buckets.rs,
 #   `BucketCursor::step`): its spends leave its admitting family, and the
 #   refinement machine refuses the stream.
-window-second-part-skipped	tests/data/controls/window-second-part-skipped.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::bound_tests::cursor_publication_is_whole_and_a_refused_reservation_fetches_nothing	-	failed	a cursor without its whole window pair
+window-second-part-skipped	tests/data/controls/window-second-part-skipped.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::preparation::tests::custody::cursor_publication_is_whole_and_a_refused_reservation_fetches_nothing	-	failed	a cursor without its whole window pair
 window-append-allocates	tests/data/controls/window-append-allocates.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::storage::tests::pair_append_is_atomic_at_the_reserved_capacity_boundary	-	failed	pair append allocated
-window-premature-publication	tests/data/controls/window-premature-publication.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::bound_tests::cursor_publication_is_whole_and_a_refused_reservation_fetches_nothing	-	failed	a refused step fetched an instruction
-window-traversal-skips-part	tests/data/controls/window-traversal-skips-part.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::bound_tests::window_custody_is_whole_and_closed_in_order_at_every_relocation_boundary	-	failed	a capability survived the terminal close
-window-end-before-settlement	tests/data/controls/window-end-before-settlement.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::bound_tests::window_custody_is_whole_and_closed_in_order_at_every_relocation_boundary	-	failed	an acquisition ended before every credit was settled
-window-end-omitted	tests/data/controls/window-end-omitted.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::bound_tests::window_custody_is_whole_and_closed_in_order_at_every_relocation_boundary	-	failed	each acquisition ended once
+window-premature-publication	tests/data/controls/window-premature-publication.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::preparation::tests::custody::cursor_publication_is_whole_and_a_refused_reservation_fetches_nothing	-	failed	a refused step fetched an instruction
+window-traversal-skips-part	tests/data/controls/window-traversal-skips-part.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::preparation::tests::custody::window_custody_is_whole_and_closed_in_order_at_every_relocation_boundary	-	failed	a capability survived the terminal close
+window-end-before-settlement	tests/data/controls/window-end-before-settlement.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::preparation::tests::custody::window_custody_is_whole_and_closed_in_order_at_every_relocation_boundary	-	failed	an acquisition ended before every credit was settled
+window-end-omitted	tests/data/controls/window-end-omitted.patch	native	nightly	dcbor	all	fast	lib	bounded::encoding::preparation::tests::custody::window_custody_is_whole_and_closed_in_order_at_every_relocation_boundary	-	failed	each acquisition ended once
 window-remint-on-retry	tests/data/controls/window-remint-on-retry.patch	native	nightly	dcbor	all	fast	held_credit	preparation_repeated_refusal_admits_the_window_exactly_once	-	failed	refusal replaced the credit-free acquisition
 window-wrong-origin	tests/data/controls/window-wrong-origin.patch	native	nightly	dcbor	all	fast	held_credit	preparation_continues_a_window_across_families	-	failed	does not refine the protocol
 # A cleanup class losing one fact its cleanup reads, one plant each: the
 # scope queue's drain state (operation.rs, `OperationClass`), whether an arena is
 # released under its holder (storage.rs `HeldPosition::class`) and the cursors' window
-# arena (encoding.rs, `Preparation`'s `Reduction`). Each merges boundaries
+# arena (encoding/position.rs, `Position::class`). Each merges boundaries
 # whose cleanups differ, which only the exhaustive layer, stopping at every
 # member of a class, names (tests/support/lifecycle.rs, `agree`).
 classes-queue-unread	tests/data/controls/classes-queue-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_interleavings	retiring_each_preparation_boundary_preserves_other_operations	-	failed	the class merges states of different custody
@@ -665,7 +692,7 @@ classes-windows-unread	tests/data/controls/classes-windows-unread.patch	native	n
 # Every other field of every cleanup class, one plant each, the field read
 # as a constant where its operation's reduction is declared
 # (operation.rs `OperationClass`, input.rs, parse.rs, construct.rs,
-# encoding.rs `PlanClass` and `Preparation`'s reduction, text_cursor.rs,
+# encoding/owned/task.rs `PlanClass`, encoding/position.rs `Position::class`, text_cursor.rs,
 # storage.rs `StorageClass` and `HeldClass`): each merges boundaries whose
 # cleanups differ, named by the exhaustive layer's agreement. A plant runs
 # where its fact varies: the interleavings prepare two texts, which hold no
@@ -693,6 +720,7 @@ classes-parse-parser-unread	tests/data/controls/classes-parse-parser-unread.patc
 classes-parse-entries-unread	tests/data/controls/classes-parse-entries-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	text_survives_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
 classes-parse-stack-unread	tests/data/controls/classes-parse-stack-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	vector_children_survive_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
 classes-parse-normalizer-unread	tests/data/controls/classes-parse-normalizer-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	text_survives_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
+classes-parse-normalized-unread	tests/data/controls/classes-parse-normalized-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	text_survives_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
 classes-parse-released-unread	tests/data/controls/classes-parse-released-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	text_survives_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
 classes-parse-input-unread	tests/data/controls/classes-parse-input-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	text_survives_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
 classes-construct-record-unread	tests/data/controls/classes-construct-record-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	text_survives_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
@@ -712,15 +740,17 @@ classes-plan-record-unread	tests/data/controls/classes-plan-record-unread.patch	
 classes-plan-source-unread	tests/data/controls/classes-plan-source-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	text_survives_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
 classes-plan-preparation-unread	tests/data/controls/classes-plan-preparation-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_interleavings	retiring_each_preparation_boundary_preserves_other_operations	-	failed	the class merges states of different custody
 classes-preparation-text-unread	tests/data/controls/classes-preparation-text-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_interleavings	retiring_each_preparation_boundary_preserves_other_operations	-	failed	the class merges states of different custody
+classes-preparation-normalized-unread	tests/data/controls/classes-preparation-normalized-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_interleavings	retiring_each_preparation_boundary_preserves_other_operations	-	failed	the class merges states of different custody
 classes-preparation-frames-unread	tests/data/controls/classes-preparation-frames-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_interleavings	retiring_each_preparation_boundary_preserves_other_operations	-	failed	the class merges states of different custody
 classes-preparation-maps-unread	tests/data/controls/classes-preparation-maps-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	nested_tree_values_retain_custody_at_every_pipeline_boundary	-	failed	the class merges states of different custody
 classes-preparation-bytes-unread	tests/data/controls/classes-preparation-bytes-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_interleavings	retiring_each_preparation_boundary_preserves_other_operations	-	failed	the class merges states of different custody
-classes-preparation-holes-unread	tests/data/controls/classes-preparation-holes-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	nested_tree_values_retain_custody_at_every_pipeline_boundary	-	failed	the class merges states of different custody
+classes-preparation-gaps-unread	tests/data/controls/classes-preparation-gaps-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	nested_tree_values_retain_custody_at_every_pipeline_boundary	-	failed	the class merges states of different custody
 classes-preparation-cursors-unread	tests/data/controls/classes-preparation-cursors-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	nested_tree_values_retain_custody_at_every_pipeline_boundary	-	failed	the class merges states of different custody
 classes-preparation-entries-unread	tests/data/controls/classes-preparation-entries-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	nested_tree_values_retain_custody_at_every_pipeline_boundary	-	failed	the class merges states of different custody
 classes-preparation-merge-unread	tests/data/controls/classes-preparation-merge-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	nested_tree_values_retain_custody_at_every_pipeline_boundary	-	failed	the class merges states of different custody
 classes-preparation-bitmap-unread	tests/data/controls/classes-preparation-bitmap-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	nested_tree_values_retain_custody_at_every_pipeline_boundary	-	failed	the class merges states of different custody
 classes-text-scratch-unread	tests/data/controls/classes-text-scratch-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_interleavings	retiring_each_preparation_boundary_preserves_other_operations	-	failed	the class merges states of different custody
+classes-text-output-unread	tests/data/controls/classes-text-output-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_interleavings	retiring_each_preparation_boundary_preserves_other_operations	-	failed	the class merges states of different custody
 classes-text-chars-unread	tests/data/controls/classes-text-chars-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_interleavings	retiring_each_preparation_boundary_preserves_other_operations	-	failed	the class merges states of different custody
 classes-arena-completes-unread	tests/data/controls/classes-arena-completes-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_interleavings	retiring_each_preparation_boundary_preserves_other_operations	-	failed	the class merges states of different custody
 classes-arena-relocating-unread	tests/data/controls/classes-arena-relocating-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	nested_tree_values_retain_custody_at_every_pipeline_boundary	-	failed	the class merges states of different custody
@@ -732,6 +762,7 @@ classes-arena-elements-unread	tests/data/controls/classes-arena-elements-unread.
 # matrix classes at each cleanup position.
 classes-text-stage-unread-parse	tests/data/controls/classes-text-stage-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	text_survives_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
 classes-text-scratch-unread-parse	tests/data/controls/classes-text-scratch-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	text_survives_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
+classes-text-output-unread-parse	tests/data/controls/classes-text-output-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	text_survives_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
 classes-text-chars-unread-parse	tests/data/controls/classes-text-chars-unread.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	text_survives_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
 # A class's mapping rather than its fields: a reclaiming stage folded into
 # the active one, the window arena's elements classed as discarded at once,
@@ -740,7 +771,7 @@ classes-text-chars-unread-parse	tests/data/controls/classes-text-chars-unread.pa
 # partial.
 classes-parse-stage-merged	tests/data/controls/classes-parse-stage-merged.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	text_survives_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
 classes-windows-cleanup-discarded	tests/data/controls/classes-windows-cleanup-discarded.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	nested_tree_values_retain_custody_at_every_pipeline_boundary	-	failed	the class merges states of different custody
-classes-arena-discard-unguarded	tests/data/controls/classes-arena-discard-unguarded.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	text_survives_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
+classes-arena-discard-unguarded	tests/data/controls/classes-arena-discard-unguarded.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	nested_tree_values_retain_custody_at_every_pipeline_boundary	-	failed	the class merges states of different custody
 classes-typed-parse-merged	tests/data/controls/classes-typed-parse-merged.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	text_survives_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
 classes-operation-partial-complete	tests/data/controls/classes-operation-partial-complete.patch	native	nightly	dcbor	all	exhaustive	owned_pipeline_matrix	text_survives_every_admission_physical_failure_and_stop	-	failed	the class merges states of different custody
 # A held input's state folded away while its presence is kept: the copied

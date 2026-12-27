@@ -1,4 +1,7 @@
-//! Native options publish a completed child from governed temporary storage.
+//! Native options publish a completed child from governed temporary storage,
+//! which is erased before it is freed: publication moves the payload, so the
+//! storage it leaves still holds the bytes of an inline payload.
+use super::text::{COPY, wipe_window};
 use super::*;
 use crate::bounded::decode::construction::reclamation::{Custody, Place, Reduction};
 use crate::bounded::decode::construction::stable::{self, Installed, Pending, Ticket};
@@ -98,6 +101,45 @@ impl<S, T, P> OptionalState<S, T, P> {
                 .place()
                 .project(|scratch| core::ptr::addr_of_mut!((*scratch).0).cast::<T>())
         })
+    }
+
+    /// Erase the scratch block's payload bytes in one admitted window
+    /// ([`wipe_window`]). One window covers them: the option's own write
+    /// ([`sized`]) fails to compile for a payload wider than a quantum. A
+    /// refusal changes nothing.
+    ///
+    /// # Safety
+    /// The scratch owns no initialized resource: its payload was transferred
+    /// or reclaimed, or never written.
+    unsafe fn erase_scratch<B: crate::bounded::Budget>(
+        &mut self,
+        budget: &mut B,
+    ) -> BoundedResult<(), B> {
+        let scratch = self.scratch.as_mut().ok_or(BoundedError::PlanMismatch)?;
+        let bytes = scratch.place().as_ptr(scratch).cast::<u8>();
+        // SAFETY: the installed block exclusively owns `Scratch<T>`'s bytes,
+        // writable whatever their initialization; the caller guarantees no
+        // resource is overwritten.
+        unsafe { wipe_window(core::mem::size_of::<Scratch<T>>(), || bytes, budget)? };
+        Ok(())
+    }
+
+    /// Release the vacated scratch: its bytes erased in one admitted unit,
+    /// then the block freed, a release its acquisition paid for. The one
+    /// release of the scratch, construction's and cleanup's alike.
+    ///
+    /// # Safety
+    /// As [`Self::erase_scratch`].
+    unsafe fn release_scratch<B: crate::bounded::Budget>(
+        &mut self,
+        budget: &mut B,
+    ) -> BoundedResult<(), B> {
+        // SAFETY: forwarded from the caller; erased bytes own nothing.
+        unsafe {
+            self.erase_scratch(budget)?;
+            stable::uninstall(&mut self.scratch);
+        }
+        Ok(())
     }
 
     /// The installed metadata, borrowed from the state: released before the
@@ -230,8 +272,10 @@ impl<S: Custody, T, P> Custody for OptionalState<S, T, P> {
     }
 }
 
-/// Construction includes temporary storage, atomic publication, and both
-/// prepaid block releases. Only metadata remains retained after publication.
+/// Construction includes temporary storage, atomic publication, the
+/// scratch's one erasure window, and both prepaid block releases. The scratch
+/// is erased once, by construction or by cleanup, whichever releases it. Only
+/// metadata remains retained after publication.
 const fn cost<S, T, P>(payload: ConstructionCost) -> Option<ConstructionCost> {
     let meta = contract::<S, T, P>();
     let scratch = scratch_contract::<T, P>();
@@ -246,7 +290,14 @@ const fn cost<S, T, P>(payload: ConstructionCost) -> Option<ConstructionCost> {
             held(meta.block()).checked_add(staged(scratch.block()))
         ))
     );
-    let fixed = cost!(cost!(entered.checked_add(written)).checked_add(released));
+    let erased = Unit::new(
+        Caller,
+        COPY.values(),
+        core::mem::size_of::<Scratch<T>>() as u64,
+    )
+    .bound();
+    let fixed =
+        cost!(cost!(cost!(entered.checked_add(written)).checked_add(released)).checked_add(erased));
     ConstructionCost::fixed(fixed).checked_add(cost!(root_cost(payload)))
 }
 
@@ -280,16 +331,16 @@ fn metadata<T: Reclaim<A>, A: Allocator>(
 // admission: each cleanup unit, the option's and the payload's
 // (`reclaim`), is admitted before it runs, a refusal changing nothing.
 // cleanup: no assumed Option layout or whole-value destructor is used; the
-// payload is reclaimed by its own binding, then the metadata released,
-// allocating nothing and never unwinding. done: `Done` once the payload is
-// reclaimed and the metadata released, which leaves the state `INITIAL`.
-// order: a step after `Done` reports `Done`; the count and observation read
-// only the state and the current child location. depth: the payload's
-// plus two, one more than its counted dispatches, the census recording the
-// margin. count: the payload's remaining plus the option's own units.
+// payload is reclaimed by its own binding, then any scratch erased and
+// freed, then the metadata released, allocating nothing and never unwinding.
+// done: `Done` once the payload is reclaimed and the metadata released, which
+// leaves the state `INITIAL`. order: a step after `Done` reports `Done`; the
+// count and observation read only the state and the current child location.
+// depth: one level over the payload's. count: the payload's remaining plus
+// the option's own units.
 unsafe impl<T: InPlace<A>, A: Allocator> Reclaim<A> for Option<T> {
-    // Child dispatch plus the publication/cleanup projection frame.
-    const DISPATCH_DEPTH: usize = T::DISPATCH_DEPTH.saturating_add(2);
+    const DISPATCH_DEPTH: usize = T::DISPATCH_DEPTH.saturating_add(1);
+    const LEVEL_DEPTH: usize = T::LEVEL_DEPTH.saturating_add(1);
     type State = OptionalState<Payload<T, A>, T, A::Permit>;
     const INITIAL: Self::State = OptionalState {
         present: false,
@@ -357,8 +408,8 @@ unsafe impl<T: InPlace<A>, A: Allocator> Reclaim<A> for Option<T> {
             Phase::Release => {
                 if state.scratch.is_some() {
                     // SAFETY: the child was reclaimed or transferred; scratch
-                    // owns no initialized resource. Its release is prepaid.
-                    unsafe { stable::uninstall(&mut state.scratch) };
+                    // owns no initialized resource.
+                    unsafe { state.release_scratch(a)? };
                     return Ok(Reclaimed::Progress);
                 }
                 // SAFETY: the child, if any, has been reclaimed. The
@@ -433,11 +484,11 @@ unsafe impl<T: InPlace<A>, A: Allocator> Reclaim<A> for Option<T> {
     }
 }
 
-// SAFETY: admission: both block acquisitions, child steps and atomic
-// publication are admitted before execution. state: Ready retains the
-// completed child across refusal; Published transfers custody to Some and
-// leaves scratch empty. done: native Option is fully initialized and scratch
-// released. escape: no construction pointer escapes. provenance: child
+// SAFETY: admission: both block acquisitions, child steps, atomic
+// publication and the scratch's erasure are admitted before execution.
+// state: Ready retains the completed child across refusal; Published
+// transfers custody to Some and leaves scratch empty. done: native Option is
+// fully initialized and scratch released. escape: no construction pointer escapes. provenance: child
 // construction uses stable scratch; completion retires that projection, and
 // the InPlace contract permits moving the child with its retained custody.
 // order: a build past completion or once cleanup began is refused
@@ -451,6 +502,11 @@ unsafe impl<T: InPlace<A>, A: Allocator> InPlace<A> for Option<T> {
     /// Its payload's: an omitted field or a `null` adds no level and no
     /// text.
     const WIRE: crate::bounded::decode::Options = T::WIRE;
+    /// As `COST`, over its payload's level cost.
+    const LEVEL_COST: ConstructionCost =
+        crate::const_cost!(cost::<Payload<T, A>, T, A::Permit>(T::LEVEL_COST));
+    /// As `WIRE`, its payload's level profile.
+    const LEVEL_WIRE: crate::bounded::decode::Options = T::LEVEL_WIRE;
 
     fn build_present<'b>(
         ctx: BindingContext<'b, '_, '_, '_, Self, A>,
@@ -584,8 +640,9 @@ unsafe impl<T: InPlace<A>, A: Allocator> InPlace<A> for Option<T> {
             }
             Phase::Published => {
                 // SAFETY: publication transferred the value, leaving scratch
-                // resource-free; freeing it does not touch child custody.
-                unsafe { stable::uninstall(&mut state.scratch) };
+                // resource-free; erasing and freeing it does not touch child
+                // custody.
+                unsafe { state.release_scratch(a)? };
                 state.phase = Phase::Complete;
                 // SAFETY: the native Some is initialized and owns the child.
                 Ok(Building::Done(unsafe { assembly.assemble() }))
@@ -834,6 +891,127 @@ mod tests {
             reached_completion,
             "construction exceeded its declared bound"
         );
+    }
+
+    /// Publication moves an inline payload out of its scratch block, whose
+    /// bytes stay behind: the block is freed only by a unit that first erases
+    /// them, in construction and in a cleanup that begins after publication.
+    /// Each such unit is admitted, and refused it changes nothing.
+    #[test]
+    fn vacated_scratch_is_erased_before_it_is_freed() {
+        type Value = Option<crate::FixedBytes<32>>;
+
+        let mut wire = Vec::from([0x58u8, 32]);
+        wire.extend_from_slice(&[0x5a; 32]);
+        for cancelled in [false, true] {
+            let mut parser = Limits::unlimited();
+            let document = decode(&wire, 2, &mut parser).unwrap();
+            let mut a = Limits::unlimited();
+            let mut value = MaybeUninit::<Value>::uninit();
+            let mut session = Session::new(<Value as Reclaim<Limits>>::INITIAL);
+            let mut pending = Pending::new(a.owner().unwrap());
+            // SAFETY: this test exclusively owns destination and session.
+            let mut slot =
+                unsafe { Slot::new(Place::root(NonNull::from(&mut value)), &mut session) };
+            let scratch = |slot: &mut Slot<'_, Value, Session<_>>| {
+                let state: &mut OptionalState<
+                    _,
+                    crate::FixedBytes<32>,
+                    crate::bounded::Reservation,
+                > = &mut slot.custody().inner;
+                let bytes = state
+                    .scratch_place::<core::convert::Infallible>()
+                    .unwrap()
+                    .as_ptr(state)
+                    .cast::<u8>();
+                // SAFETY: the installed scratch holds the 32 bytes its
+                // payload was written to, erased or not, and is only read.
+                core::array::from_fn::<u8, 32, _>(|at| unsafe { bytes.add(at).read_volatile() })
+            };
+            crate::bounded::within_steps("build to publication", 64, || {
+                let progress = build::<Value, Limits>(
+                    Context::root(&document, slot.reborrow(), &mut pending),
+                    &mut a,
+                )
+                .unwrap();
+                assert_eq!(progress, Built::Progress);
+                if slot.custody().inner.phase == Phase::Published {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+            assert_eq!(scratch(&mut slot), [0x5a; 32], "the move left no copy");
+
+            if cancelled {
+                pending.settle_all(a.performer());
+                crate::bounded::within_steps("reclaim the published payload", 8, || {
+                    assert_eq!(
+                        reclaim::<Value, Limits>(slot.reborrow(), &mut Cleanup::new(&mut a)),
+                        Ok(Reclaimed::Progress)
+                    );
+                    if slot.custody().inner.phase == Phase::Release {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
+                assert_eq!(scratch(&mut slot), [0x5a; 32]);
+            }
+
+            let before = slot.custody().observe();
+            a.refuse_next();
+            if cancelled {
+                assert!(matches!(
+                    reclaim::<Value, Limits>(slot.reborrow(), &mut Cleanup::new(&mut a)),
+                    Err(BoundedError::Refused(_))
+                ));
+            } else {
+                assert!(
+                    build::<Value, Limits>(
+                        Context::root(&document, slot.reborrow(), &mut pending),
+                        &mut a,
+                    )
+                    .is_err()
+                );
+            }
+            assert_eq!(slot.custody().observe(), before);
+            assert_eq!(scratch(&mut slot), [0x5a; 32], "a refused erasure wrote");
+            a.clear_refusal();
+
+            // SAFETY: the payload was transferred to the destination.
+            unsafe { slot.custody().inner.erase_scratch(&mut a) }.unwrap();
+            assert_eq!(scratch(&mut slot), [0; 32]);
+
+            if !cancelled {
+                assert_eq!(
+                    build::<Value, Limits>(
+                        Context::root(&document, slot.reborrow(), &mut pending),
+                        &mut a,
+                    )
+                    .unwrap(),
+                    Built::Done
+                );
+                let (place, custody) = slot.parts();
+                // SAFETY: construction reported the option written.
+                assert_eq!(
+                    unsafe { place.get(&*custody) }
+                        .as_ref()
+                        .map(|bytes| *bytes.as_array()),
+                    Some([0x5a; 32]),
+                    "erasing the scratch reached the published value"
+                );
+            }
+            let count = remaining::<Value, Limits>(slot.observe()).unwrap();
+            crate::bounded::within_steps("cleanup", count, || {
+                match reclaim::<Value, Limits>(slot.reborrow(), &mut Cleanup::new(&mut a)).unwrap()
+                {
+                    Reclaimed::Done => ControlFlow::Break(()),
+                    _ => ControlFlow::Continue(()),
+                }
+            });
+            assert_eq!(a.live_bytes(), 0);
+        }
     }
 
     #[test]

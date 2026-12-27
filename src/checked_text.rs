@@ -1,16 +1,18 @@
 //! The symbolic surface every refinement of dCBOR text shares: a type
 //! transparent over its `String` whose `new` checks the type's rule
-//! ([`crate::StabilizedText`], [`crate::AsciiText`]). One definition, so the
-//! accessors, conversions and encoding of every refinement are the same
-//! code; each type states only its rule and its construction.
+//! ([`crate::StabilizedText`], [`crate::AsciiText`], [`crate::RuledText`]).
+//! One definition, so the accessors, conversions and encoding of every
+//! refinement are the same code; each type states only its rule and its
+//! construction.
 
 /// The accessors, the conversions from `String` and `CBOR` and into `CBOR`,
 /// and the bounded encoding of `$type`, a refinement transparent over its
-/// `String` with `fn new(impl Into<String>) -> Result<Self>` checking its
-/// rule.
+/// `String` (its field `0`) with `fn new(impl Into<String>) -> Result<Self>`
+/// checking its rule, generic over the parameters in brackets (`[]` for
+/// none).
 macro_rules! checked_text {
-    ($type:ident) => {
-        impl $type {
+    ([$($generics:tt)*] $type:ty) => {
+        impl<$($generics)*> $type {
             /// The text.
             pub fn as_str(&self) -> &str {
                 &self.0
@@ -22,7 +24,7 @@ macro_rules! checked_text {
             }
         }
 
-        impl TryFrom<String> for $type {
+        impl<$($generics)*> TryFrom<String> for $type {
             type Error = $crate::Error;
 
             fn try_from(text: String) -> $crate::Result<Self> {
@@ -30,7 +32,7 @@ macro_rules! checked_text {
             }
         }
 
-        impl From<$type> for $crate::CBOR {
+        impl<$($generics)*> From<$type> for $crate::CBOR {
             fn from(text: $type) -> Self {
                 $crate::CBOR::from(text.0)
             }
@@ -39,7 +41,7 @@ macro_rules! checked_text {
         /// A CBOR text, accepted as dCBOR accepts it (NFC), then refused by
         /// the type's rule (its `new`); any other value is
         /// [`crate::Error::WrongType`].
-        impl TryFrom<$crate::CBOR> for $type {
+        impl<$($generics)*> TryFrom<$crate::CBOR> for $type {
             type Error = $crate::Error;
 
             fn try_from(cbor: $crate::CBOR) -> $crate::Result<Self> {
@@ -52,7 +54,7 @@ macro_rules! checked_text {
 
         /// Bounded encoding: the text, which the value's construction
         /// already proved to keep the type's rule.
-        impl $crate::bounded::encoding::Schema for $type {
+        impl<$($generics)*> $crate::bounded::encoding::Schema for $type {
             fn instruction(&self, index: usize) -> $crate::bounded::encoding::Instruction<'_> {
                 $crate::bounded::encoding::Schema::instruction(self.0.as_str(), index)
             }

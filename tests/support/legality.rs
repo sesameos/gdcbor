@@ -24,8 +24,11 @@
 //! uniform complete class (`Uniform`), whose older, complete records then
 //! all clean up alike, so their count is their custody
 //! (`in_place/vector.rs`, `SequenceClass`; certified in
-//! `owned_pipeline_matrix.rs`). The derived field map and enum, whose
-//! fields differ in type, and the B-tree declare none.
+//! `owned_pipeline_matrix.rs`). A byte buffer and every binding over one
+//! (the checked texts, the minimal big integer) declare no complete class:
+//! cleanup erases the buffer's bytes, so complete buffers differ by length,
+//! and a sequence or map over them declares no reduction. The derived field
+//! map and enum, whose fields differ in type, and the B-tree declare none.
 //!
 //! Every match ends in rejection: a transition is legal only by an arm that
 //! names it. These limits are stated rather than hidden. A build relation
@@ -40,6 +43,7 @@
 //! A generated field or payload state, whose initial states the schema
 //! chooses per field or variant, is related only by [`opaque`]: a progress
 //! step changes its observation, and nothing else is claimed of it.
+use dcbor::bounded::TURN;
 use dcbor::bounded::decode::construction::in_place::enumeration::{EnumObservation, EnumPhase};
 use dcbor::bounded::decode::construction::in_place::fields::{
     FieldsCustody, FieldsObservation, Phase as FieldsPhase,
@@ -49,13 +53,16 @@ use dcbor::bounded::decode::construction::in_place::tagged::{
 };
 use dcbor::bounded::decode::construction::in_place::{
     BufferCustody, BufferObservation, BufferPhase, CheckedObservation, ElementObservation,
-    FixedObservation, MinimalObservation, OptionalObservation, OptionalPhase, SequenceCustody,
-    SequenceObservation, SequencePhase, SessionObservation, StableOptionDecision as Decision,
-    StableOptionObservation, StableOptionPhase, Stage,
+    FixedObservation, MapEntryObservation, MinimalObservation, OptionalObservation, OptionalPhase,
+    SequenceCustody, SequenceObservation, SequencePhase, SessionObservation,
+    StableOptionDecision as Decision, StableOptionObservation, StableOptionPhase, Stage,
 };
 use dcbor::bounded::decode::construction::reclamation::Written;
 use dcbor::bounded::decode::storage::{StoragePosition, StorageStage};
 use std::rc::Rc;
+
+/// The most bytes one erasure window covers: a turn's bytes.
+const QUANTUM: usize = TURN.bytes as usize;
 
 /// Whether one observation may follow another.
 pub type Relation<O> = Rc<dyn Fn(&O, &O) -> bool>;
@@ -210,13 +217,21 @@ pub fn root<O: Copy + PartialEq + 'static>(
 /// leaves `AllocatePayload` holding the permit: a failed step, not progress,
 /// so no build transition admits it. Cleaned: no block completes at once
 /// (the credit settled at the operation's cleanup entry) and no other state
-/// reset; the empty or written buffer is freed, its payload permit and copy
-/// count kept; the freed buffer's permit and block are released,
-/// completing.
+/// reset; a written buffer holding bytes copied and not yet erased erases
+/// the newest quantum of them (or all, if fewer) per unit, entering `Wiping`, its
+/// payload permit kept; the empty buffer, or a written one with nothing
+/// left to erase, is freed, its payload permit and count kept; the freed
+/// buffer's permit and block are released, completing.
 pub fn buffer() -> Legality<BufferObservation> {
     use BufferObservation::{Held, Unallocated};
     use BufferPhase::{
-        AllocatePayload, BufferFreed, Complete, Copy, Empty, Initialized, ReleasePayload,
+        AllocatePayload, BufferFreed, Complete, Copy, Empty, Initialized, ReleasePayload, Wiping,
+    };
+    let written = |phase| {
+        matches!(
+            phase,
+            Initialized | ReleasePayload | AllocatePayload | Copy | Complete | Wiping
+        )
     };
     let at = |phase, held: BufferCustody| BufferCustody { phase, ..held };
     Legality {
@@ -253,20 +268,30 @@ pub fn buffer() -> Legality<BufferObservation> {
                             _ => false,
                         }
                 }
-                Complete | BufferFreed => false,
+                Complete | Wiping | BufferFreed => false,
             },
             _ => false,
         }),
         clean: Rc::new(move |before, after| match (*before, *after) {
             (Unallocated, Unallocated) => true,
-            (Held(held), Held(next)) => held.phase != BufferFreed && next == at(BufferFreed, held),
+            (Held(held), Held(next)) if written(held.phase) && held.copied != 0 => {
+                next == BufferCustody {
+                    phase: Wiping,
+                    copied: held.copied.saturating_sub(QUANTUM),
+                    ..held
+                }
+            }
+            (Held(held), Held(next)) => {
+                (held.phase == Empty || written(held.phase)) && next == at(BufferFreed, held)
+            }
             (Held(held), Unallocated) => held.phase == BufferFreed,
             _ => false,
         }),
-        remaining: Rc::new(|observation| {
+        remaining: Rc::new(move |observation| {
             Some(match observation {
                 Unallocated => 1,
                 Held(held) if held.phase == BufferFreed => 1,
+                Held(held) if written(held.phase) => held.copied.div_ceil(QUANTUM) + 2,
                 Held(_) => 2,
             })
         }),
@@ -283,7 +308,7 @@ pub fn buffer() -> Legality<BufferObservation> {
         physical: Rc::new(|observation| {
             Some(match observation {
                 Unallocated => Vec::new(),
-                Held(held) if matches!(held.phase, Copy | Complete) => vec![0, 1],
+                Held(held) if matches!(held.phase, Copy | Complete | Wiping) => vec![0, 1],
                 Held(_) => vec![0],
             })
         }),
@@ -331,8 +356,9 @@ pub fn checked() -> Legality<CheckedObservation> {
 /// A `MinimalBigInt`: its sign, then its magnitude, a byte buffer
 /// ([`buffer`]). Built: the sign written, from empty to initialized, the
 /// magnitude still initial; then the magnitude's own build steps, the sign
-/// fixed. Cleaned: the magnitude's own units, the sign fixed (it holds
-/// nothing). Its remaining cleanup and its claims are the magnitude's.
+/// fixed. Cleaned: the magnitude's own units, the sign fixed; then, nothing
+/// installed, one unit erasing the sign, or completing an unwritten one's
+/// cleanup. Its claims are the magnitude's.
 pub fn minimal_bigint() -> Legality<MinimalObservation> {
     let Legality {
         initial: first,
@@ -343,11 +369,12 @@ pub fn minimal_bigint() -> Legality<MinimalObservation> {
         physical: allocations,
     } = buffer();
     let magnitude = first.expect("a byte buffer names its initial observation");
+    let unwritten = MinimalObservation {
+        sign: Written::Empty,
+        magnitude,
+    };
     Legality {
-        initial: Some(MinimalObservation {
-            sign: Written::Empty,
-            magnitude,
-        }),
+        initial: Some(unwritten),
         build: Rc::new(move |before, after| match (before.sign, after.sign) {
             (Written::Empty, Written::Initialized) => {
                 before.magnitude == magnitude && after.magnitude == magnitude
@@ -358,9 +385,16 @@ pub fn minimal_bigint() -> Legality<MinimalObservation> {
             _ => false,
         }),
         clean: Rc::new(move |before, after| {
-            after.sign == before.sign && shrink(&before.magnitude, &after.magnitude)
+            if before.magnitude == magnitude {
+                *after == unwritten
+            } else {
+                after.sign == before.sign && shrink(&before.magnitude, &after.magnitude)
+            }
         }),
-        remaining: Rc::new(move |observation| rest(&observation.magnitude)),
+        remaining: Rc::new(move |observation| {
+            let sign = observation.magnitude != magnitude && observation.sign != Written::Empty;
+            rest(&observation.magnitude)?.checked_add(usize::from(sign))
+        }),
         permits: Rc::new(move |observation| claims(&observation.magnitude)),
         physical: Rc::new(move |observation| allocations(&observation.magnitude)),
     }
@@ -369,26 +403,32 @@ pub fn minimal_bigint() -> Legality<MinimalObservation> {
 /// A `FixedBytes` (`in_place/fixed_bytes.rs`): its bytes copied inline,
 /// nothing acquired. Built: each copy advances the bytes copied, by at least
 /// one byte unless it completes (the empty type completes copying nothing),
-/// the last copy completing; nothing follows completion. Cleaned: one unit,
-/// from any state, to the initial one. It holds no permit and no
-/// allocation.
+/// the last copy completing; nothing follows completion. Each cleanup unit
+/// erases the last quantum or the entire shorter remaining prefix.
 pub fn fixed() -> Legality<FixedObservation> {
     let initial = FixedObservation {
         copied: 0,
         complete: false,
+        released: false,
     };
     Legality {
         initial: Some(initial),
         build: Rc::new(|before, after| {
-            !before.complete
+            !before.released
+                && !after.released
+                && !before.complete
                 && if after.complete {
                     after.copied >= before.copied
                 } else {
                     after.copied > before.copied
                 }
         }),
-        clean: Rc::new(move |_, after| *after == initial),
-        remaining: Rc::new(|_| Some(1)),
+        clean: Rc::new(|before, after| {
+            !after.complete
+                && after.released == (before.copied <= QUANTUM)
+                && after.copied == before.copied.saturating_sub(QUANTUM)
+        }),
+        remaining: Rc::new(|state| Some(state.copied.div_ceil(QUANTUM).max(1))),
         permits: Rc::new(|_| Some(Vec::new())),
         physical: Rc::new(|_| Some(Vec::new())),
     }
@@ -774,17 +814,79 @@ pub fn tagged<U: Copy + PartialEq + 'static>(child: Legality<U>) -> Legality<Tag
     }
 }
 
+/// One part record of a map entry (`in_place/entries.rs`): the key's, by the
+/// key's relations, or the value's, by the value's; a record never changes
+/// part. Its initial observation depends on the part, so the sequence checks
+/// it by part ([`map`]).
+fn entry_part<K, V>(key: Legality<K>, value: Legality<V>) -> Legality<MapEntryObservation<K, V>>
+where
+    K: Copy + PartialEq + 'static,
+    V: Copy + PartialEq + 'static,
+{
+    use MapEntryObservation::{Key, Value};
+    let (grow_key, grow_value) = (key.build, value.build);
+    let (shrink_key, shrink_value) = (key.clean, value.clean);
+    let (key_rest, value_rest) = (key.remaining, value.remaining);
+    let (key_claims, value_claims) = (key.permits, value.permits);
+    let (key_allocations, value_allocations) = (key.physical, value.physical);
+    Legality {
+        initial: None,
+        build: Rc::new(move |before, after| match (before, after) {
+            (Key(before), Key(after)) => grow_key(before, after),
+            (Value(before), Value(after)) => grow_value(before, after),
+            _ => false,
+        }),
+        clean: Rc::new(move |before, after| match (before, after) {
+            (Key(before), Key(after)) => shrink_key(before, after),
+            (Value(before), Value(after)) => shrink_value(before, after),
+            _ => false,
+        }),
+        remaining: Rc::new(move |state| match state {
+            Key(key) => key_rest(key),
+            Value(value) => value_rest(value),
+        }),
+        permits: Rc::new(move |state| match state {
+            Key(key) => key_claims(key),
+            Value(value) => value_claims(value),
+        }),
+        physical: Rc::new(move |state| match state {
+            Key(key) => key_allocations(key),
+            Value(value) => value_allocations(value),
+        }),
+    }
+}
+
+/// A canonical map, `Vec<MapEntry<K, V>>`: the sequence ([`parts_sequence`])
+/// of two-part elements read from a map node, the key's record pushed
+/// first, initial as the key, then the value's, initial as the value.
+pub fn map<K, V>(
+    key: Legality<K>,
+    value: Legality<V>,
+) -> Legality<SequenceObservation<MapEntryObservation<K, V>>>
+where
+    K: Copy + PartialEq + 'static,
+    V: Copy + PartialEq + 'static,
+{
+    let (key_first, value_first) = (key.initial, value.initial);
+    let starts: Starts<MapEntryObservation<K, V>> =
+        Rc::new(move |part, record| match (part, record) {
+            (0, MapEntryObservation::Key(key)) => initial(&key_first, key),
+            (1, MapEntryObservation::Value(value)) => initial(&value_first, value),
+            _ => false,
+        });
+    parts_sequence(entry_part(key, value), false, 2, starts)
+}
+
 /// A generated field or payload state, related by its observation alone: a
-/// build step that made progress changes it, and a cleanup unit is whatever
-/// its own binding takes, the last one ending its record in the parent. No
-/// initial observation, remaining cleanup or allocation is claimed, and no
-/// cleanup transition is constrained: the relation is the weakest one the
-/// observation supports, stated as such.
+/// build step that made progress changes it, and so does every cleanup unit
+/// but the last, which ends its record in the parent and is not related
+/// here. No initial observation, remaining cleanup or allocation is claimed:
+/// the relation is the weakest one the observation supports, stated as such.
 pub fn opaque<O: PartialEq + 'static>() -> Legality<O> {
     Legality {
         initial: None,
         build: Rc::new(|before, after| before != after),
-        clean: Rc::new(|_, _| true),
+        clean: Rc::new(|before, after| before != after),
         remaining: Rc::new(|_| None),
         permits: Rc::new(|_| None),
         physical: Rc::new(|_| None),
@@ -897,13 +999,16 @@ pub fn storage_build(before: &StoragePosition, after: &StoragePosition) -> bool 
     }
 }
 
-/// One unit of an arena's cleanup (`Storage::reclaim_step`,
-/// `reclaim_copy_step`, or a newest element popped from a settled arena),
-/// from `before` to `after`, over its execution observation
-/// ([`StoragePosition`]), each transition naming every field it changes and
-/// every other held equal (`becomes`):
+/// One unit of the cleanup of an arena that holds no payload
+/// (`Storage::reclaim_step`, `reclaim_copy_step`, or a newest element popped
+/// from a settled arena), from `before` to `after`, over its execution
+/// observation ([`StoragePosition`]), each transition naming every field it
+/// changes and every other held equal (`becomes`). An arena of payload
+/// erases it in windows first and is not related here: its clearing at once
+/// would be a skipped erasure.
 ///
-/// - a settled element drained, or plain data cleared at once;
+/// - a settled element drained, or, only when the arena is of `plain` data
+///   nothing owns, every element cleared at once;
 /// - an empty settled arena's allocation and permit released, which
 ///   `Owned::release` does exactly when the arena holds a tracked capacity
 ///   or a permit, leaving `Owned::new()`;
@@ -918,7 +1023,7 @@ pub fn storage_build(before: &StoragePosition, after: &StoragePosition) -> bool 
 ///
 /// A growth's held admissions settled at the cleanup's entry are its
 /// acquisition custody's settlement, which no position shows.
-pub fn storage_clean(before: &StoragePosition, after: &StoragePosition) -> bool {
+pub fn storage_clean(before: &StoragePosition, after: &StoragePosition, plain: bool) -> bool {
     use StorageStage::{Ready, Relocated, Relocating, Retired, Settled, Staged};
     let from = before;
     let released = |p: &mut StoragePosition| {
@@ -929,7 +1034,8 @@ pub fn storage_clean(before: &StoragePosition, after: &StoragePosition) -> bool 
     match (before.stage, after.stage) {
         (Settled, Settled) => {
             let drained = from.initialized > 0 && becomes(before, after, |p| p.initialized -= 1);
-            let cleared = from.initialized > 1 && becomes(before, after, |p| p.initialized = 0);
+            let cleared =
+                plain && from.initialized > 1 && becomes(before, after, |p| p.initialized = 0);
             let emptied = from.initialized == 0
                 && (from.reserved_capacity != 0 || from.has_current_permit)
                 && becomes(before, after, released);
@@ -987,13 +1093,33 @@ pub fn sequence<E: Copy + PartialEq + 'static>(
     child: Legality<E>,
     inline: bool,
 ) -> Legality<SequenceObservation<E>> {
+    let first = child.initial;
+    let starts: Starts<E> = Rc::new(move |part, element| part == 0 && initial(&first, element));
+    parts_sequence(child, inline, 1, starts)
+}
+
+/// Whether a record's observation is the initial one of part `part`.
+pub type Starts<E> = Rc<dyn Fn(usize, &E) -> bool>;
+
+/// A sequence of elements of `parts` parts each, the parts' records `child`
+/// ([`sequence`] for one part, [`map`] for two): records pushed in part
+/// order, record `i` part `i % parts` of element `i / parts`, each started
+/// as `starts` names its part; a part's commit moves past its subtree and,
+/// for the last part, commits the element; cleanup pops parts newest first,
+/// the element leaving the prefix with its first part.
+pub fn parts_sequence<E: Copy + PartialEq + 'static>(
+    child: Legality<E>,
+    inline: bool,
+    parts: usize,
+    starts: Starts<E>,
+) -> Legality<SequenceObservation<E>> {
     use SequenceObservation::{Held, Unallocated};
     use SequencePhase::{
         AllocatePayload, BufferFreed, Child, Commit, Complete, Empty, Initialized, Initializing,
         Next, Reclaim, ReleasePayload,
     };
     let Legality {
-        initial: first,
+        initial: _,
         build: grow,
         clean: shrink,
         remaining: rest,
@@ -1001,6 +1127,14 @@ pub fn sequence<E: Copy + PartialEq + 'static>(
         physical: allocations,
     } = child;
     let units = Rc::clone(&rest);
+    // The parts of the element after the prefix that have records.
+    let begun = move |held: &SequenceCustody<E>| {
+        held.records
+            .checked_sub(held.committed * parts)
+            .filter(|&begun| begun < parts)
+    };
+    // Whether record `index`'s element is in a prefix of `committed`.
+    let within = move |index: usize, committed: usize| index / parts < committed;
     let at = |phase, held: SequenceCustody<E>| SequenceCustody { phase, ..held };
     // The record block of the first element follows the metadata block and,
     // for a vector, the payload.
@@ -1044,16 +1178,20 @@ pub fn sequence<E: Copy + PartialEq + 'static>(
                                 ..held
                             }
                 }
-                (Next, Complete) => held.records == held.committed && next == at(Complete, held),
+                (Next, Complete) => {
+                    held.records == held.committed * parts && next == at(Complete, held)
+                }
                 // The record granted, its acquisition ended.
-                (Next, Child) => match next.newest {
-                    Some(ElementObservation {
-                        committed: false,
-                        element,
-                    }) => {
-                        held.records == held.committed
-                            && next.records == held.records + 1
-                            && initial(&first, &element)
+                (Next, Child) => match (begun(&held), next.newest) {
+                    (
+                        Some(part),
+                        Some(ElementObservation {
+                            committed: false,
+                            element,
+                        }),
+                    ) => {
+                        next.records == held.records + 1
+                            && starts(part, &element)
                             && next
                                 == SequenceCustody {
                                     phase: Child,
@@ -1085,6 +1223,8 @@ pub fn sequence<E: Copy + PartialEq + 'static>(
                     }
                     _ => false,
                 },
+                // The part's commit: past its subtree, and, for the last
+                // part, the element into the prefix.
                 (Commit, Next) => match (held.newest, next.newest) {
                     (
                         Some(ElementObservation {
@@ -1092,12 +1232,14 @@ pub fn sequence<E: Copy + PartialEq + 'static>(
                             element,
                         }),
                         Some(ElementObservation {
-                            committed: true,
+                            committed,
                             element: kept,
                         }),
                     ) => {
+                        let last = held.records == (held.committed + 1) * parts;
                         kept == element
-                            && next.committed == held.committed + 1
+                            && committed == last
+                            && next.committed == held.committed + usize::from(last)
                             && next.position > held.position
                             && next
                                 == SequenceCustody {
@@ -1141,12 +1283,19 @@ pub fn sequence<E: Copy + PartialEq + 'static>(
                         None => false,
                     },
                     // Its last: the record freed, the element leaving the
-                    // prefix if committed, an older committed record newest.
+                    // prefix with its first part if committed, the record
+                    // below newest.
                     Some(newest) if next.records + 1 == held.records => {
+                        let first = next.records % parts == 0;
                         not_last(&units, &newest.element, false)
-                            && next.committed + usize::from(newest.committed) == held.committed
+                            && next.committed + usize::from(newest.committed && first)
+                                == held.committed
                             && match next.newest {
-                                Some(older) => older.committed && next.records > 0,
+                                Some(older) => {
+                                    next.records > 0
+                                        && older.committed
+                                            == within(next.records - 1, next.committed)
+                                }
                                 None => next.records == 0,
                             }
                             && next

@@ -3,32 +3,71 @@ use super::super::*;
 mod enumeration;
 mod named;
 
-fn dispatch_depth(schema: &Schema<'_>, allocator: &Ident) -> TokenStream2 {
-    let fields: Vec<_> = match &schema.input.data {
-        Data::Struct(data) => data.fields.iter().collect(),
+/// Which of a binding's composed constants a generator composes: its own
+/// (`COST`, `DISPATCH_DEPTH`, `WIRE`), or one level's (`LEVEL_COST`,
+/// `LEVEL_DEPTH`, `LEVEL_WIRE`), each from its parts' constant of the same
+/// kind. One generator per constant, read for both.
+#[derive(Clone, Copy)]
+pub(super) enum Composed {
+    Whole,
+    Level,
+}
+
+impl Composed {
+    pub(super) fn depth(self) -> TokenStream2 {
+        match self {
+            Self::Whole => quote!(DISPATCH_DEPTH),
+            Self::Level => quote!(LEVEL_DEPTH),
+        }
+    }
+
+    pub(super) fn wire(self) -> TokenStream2 {
+        match self {
+            Self::Whole => quote!(WIRE),
+            Self::Level => quote!(LEVEL_WIRE),
+        }
+    }
+
+    pub(super) fn cost(self) -> TokenStream2 {
+        match self {
+            Self::Whole => quote!(COST),
+            Self::Level => quote!(LEVEL_COST),
+        }
+    }
+}
+
+/// The dispatch depth of the schema's type: its own level over the deepest
+/// of the parts the engine dispatches, its fields', or the `()` a unit struct
+/// is built as. The generated callbacks, the tagged, enum and field engines
+/// between two dispatches enter no level. A type of no parts is its own level
+/// alone.
+fn dispatch_depth(schema: &Schema<'_>, allocator: &Ident, composed: Composed) -> TokenStream2 {
+    let constant = composed.depth();
+    let unit: Type = syn::parse_quote!(());
+    let parts: Vec<&Type> = match &schema.input.data {
+        Data::Struct(data) if matches!(data.fields, Fields::Unit) => vec![&unit],
+        Data::Struct(data) => data.fields.iter().map(|field| &field.ty).collect(),
         Data::Enum(data) => data
             .variants
             .iter()
             .flat_map(|variant| variant.fields.iter())
+            .map(|field| &field.ty)
             .collect(),
         Data::Union(_) => unreachable!("validated schema excludes unions"),
     };
-    if fields.is_empty() {
-        return quote!(6usize);
+    if parts.is_empty() {
+        return quote!(1usize);
     }
-    let bounds = fields.iter().map(|field| {
-        let ty = &field.ty;
+    let bounds = parts.iter().map(|ty| {
         quote! {
-            let child = <#ty as dcbor::bounded::decode::construction::reclamation::Reclaim<#allocator>>::DISPATCH_DEPTH;
+            let child = <#ty as dcbor::bounded::decode::construction::reclamation::Reclaim<#allocator>>::#constant;
             if child > maximum { maximum = child; }
         }
     });
-    // Covers the generated method, shared engine, variant/payload callback,
-    // field engine and field callback, including present-option delegation.
     quote!({
         let mut maximum = 0usize;
         #(#bounds)*
-        maximum.saturating_add(6)
+        maximum.saturating_add(1)
     })
 }
 
@@ -42,9 +81,10 @@ fn dispatch_depth(schema: &Schema<'_>, allocator: &Ident) -> TokenStream2 {
 /// level over its discriminant and its fields, a named variant an array
 /// around a map, open or closed as the enum is; a tagged type is one level
 /// over its untagged value's.
-fn wire(schema: &Schema<'_>, allocator: &Ident) -> TokenStream2 {
+fn wire(schema: &Schema<'_>, allocator: &Ident, composed: Composed) -> TokenStream2 {
     let options = quote!(dcbor::bounded::decode::Options);
-    let of = |ty: &Type| quote!(<#ty as dcbor::bounded::decode::construction::in_place::InPlace<#allocator>>::WIRE);
+    let constant = composed.wire();
+    let of = |ty: &Type| quote!(<#ty as dcbor::bounded::decode::construction::in_place::InPlace<#allocator>>::#constant);
     // A map of `fields`: unrestricted when open; when closed, its keys and
     // its fields' values, one level deeper.
     let map = |fields: &Fields| {
@@ -253,21 +293,28 @@ pub(super) fn expand(schema: &Schema<'_>) -> TokenStream2 {
             return quote!();
         }
     }
-    let field = match &data.fields {
+    let declared = match &data.fields {
         Fields::Named(fields) => return named::expand(schema, fields),
         Fields::Unit => None,
-        Fields::Unnamed(fields) if fields.unnamed.len() == 1 => Some(&fields.unnamed[0].ty),
+        Fields::Unnamed(fields) if fields.unnamed.len() == 1 => Some(&fields.unnamed[0]),
         _ => return quote!(),
     };
+    let field = declared.map(|field| &field.ty);
     let name = schema.name();
     let a = schema.fresh("__DcborInPlaceAllocator");
-    let depth = dispatch_depth(schema, &a);
-    let wire = wire(schema, &a);
+    let depth = dispatch_depth(schema, &a, Composed::Whole);
+    let level_depth = dispatch_depth(schema, &a, Composed::Level);
+    let whole_wire = wire(schema, &a, Composed::Whole);
+    let level_wire = wire(schema, &a, Composed::Level);
     let mut generics = schema.input.generics.clone();
     generics
         .params
         .push(syn::parse_quote!(#a: dcbor::bounded::Allocator));
-    if let Some(ty) = field {
+    // Bound unless the field declares `#[cbor(omit_bounds)]` (`omits_bounds`).
+    if let Some(ty) = declared
+        .filter(|field| !omits_bounds(field))
+        .map(|field| &field.ty)
+    {
         generics
             .make_where_clause()
             .predicates
@@ -429,15 +476,20 @@ pub(super) fn expand(schema: &Schema<'_>) -> TokenStream2 {
     // newtype is its field's construction in the same bytes. Every composed
     // cost is checked and unwrapped by `const_cost!`, so one that does not
     // fit in `u64` fails to compile where the type is first used.
-    let payload_cost =
-        quote!(<#ty as dcbor::bounded::decode::construction::in_place::InPlace<#a>>::COST);
-    let cost = if schema.tag.is_some() {
-        quote!(
-            dcbor::const_cost!(dcbor::bounded::decode::construction::in_place::tagged::cost::<#untagged, <#a as dcbor::bounded::Releasing>::Permit>(#payload_cost))
-        )
-    } else {
-        payload_cost
+    let composed_cost = |composed: Composed| {
+        let constant = composed.cost();
+        let payload_cost =
+            quote!(<#ty as dcbor::bounded::decode::construction::in_place::InPlace<#a>>::#constant);
+        if schema.tag.is_some() {
+            quote!(
+                dcbor::const_cost!(dcbor::bounded::decode::construction::in_place::tagged::cost::<#untagged, <#a as dcbor::bounded::Releasing>::Permit>(#payload_cost))
+            )
+        } else {
+            payload_cost
+        }
     };
+    let cost = composed_cost(Composed::Whole);
+    let level_cost = composed_cost(Composed::Level);
     let (building, reclaim, remaining, permits, state, initial) = if schema.tag.is_some() {
         (
             quote!(__i::tagged::build::<Self, #a>(__dcbor_ctx, allocator)),
@@ -477,7 +529,9 @@ pub(super) fn expand(schema: &Schema<'_>) -> TokenStream2 {
         // composition over either.
         unsafe impl #ig dcbor::bounded::decode::construction::in_place::InPlace<#a> for #name #tg #wc {
             const COST: dcbor::bounded::decode::construction::in_place::ConstructionCost = #cost;
-            const WIRE: dcbor::bounded::decode::Options = #wire;
+            const WIRE: dcbor::bounded::decode::Options = #whole_wire;
+            const LEVEL_COST: dcbor::bounded::decode::construction::in_place::ConstructionCost = #level_cost;
+            const LEVEL_WIRE: dcbor::bounded::decode::Options = #level_wire;
 
             fn build_step<'__dcbor_brand>(
                 __dcbor_ctx: dcbor::bounded::decode::construction::in_place::BindingContext<'__dcbor_brand, '_, '_, '_, Self, #a>,
@@ -496,11 +550,12 @@ pub(super) fn expand(schema: &Schema<'_>) -> TokenStream2 {
         // guard rejects user-defined Drop, and field cleanup is mandatory,
         // allocating nothing and never unwinding. done: `Done` exactly when
         // the field's cleanup is. order: the field's own methods at its
-        // place, sound in any order as they are. depth: the field's plus the
-        // generated frames' levels (`depth`), the census recording the
-        // margin. count: the field's remaining, or a unit's one step.
+        // place, sound in any order as they are. depth: one level over the
+        // field's, or the () binding's. count: the field's remaining, or a
+        // unit's one step.
         unsafe impl #ig dcbor::bounded::decode::construction::reclamation::Reclaim<#a> for #name #tg #wc {
             const DISPATCH_DEPTH: usize = #depth;
+            const LEVEL_DEPTH: usize = #level_depth;
             type State = #state;
             const INITIAL: Self::State = #initial;
             fn reclaim_step(

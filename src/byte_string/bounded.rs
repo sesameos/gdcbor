@@ -1,24 +1,24 @@
 //! In-place byte buffers beside their private native representation.
 extern crate alloc;
 use super::ByteString;
+use crate::bounded::decode::ConstructResult;
 use crate::bounded::decode::construction::{
     in_place::{
-        BindingContext, Building, Built, ConstructionCost, InPlace, rejected, reported,
+        BindingContext, Building, Built, ConstructionCost, InPlace,
         text::{
-            Buffer, BufferState, buffer_cost, buffer_permits, buffer_remaining, copy_buffer,
-            reclaim_buffer,
+            Buffer, BufferState, Content, buffer_cost, buffer_permits, buffer_remaining,
+            build_buffer, copy_buffer, reclaim_buffer,
         },
     },
     reclamation::{Cleanup, PeekSlot, Reclaim, Reclaimed, Slot},
     stable::Pending,
 };
-use crate::bounded::decode::{ConstructResult, Kind};
 use crate::bounded::{Allocator, BoundedResult, CustodySink, PermitsObserved};
 use alloc::vec::Vec;
 
-// SAFETY: an empty byte string owns no allocation; its vector is its own,
-// and dropping it frees only that vector; any bytes are a valid byte string,
-// so every position is a boundary.
+// SAFETY: empty: an empty byte string owns no allocation. storage: its
+// vector's pointer and capacity are read together. drop: dropping it frees
+// only that vector. length: any bytes are a valid byte string.
 unsafe impl Buffer for ByteString {
     type Source = [u8];
 
@@ -26,16 +26,17 @@ unsafe impl Buffer for ByteString {
         Self(Vec::new())
     }
 
-    fn source(source: &[u8]) -> &[u8] {
-        source
+    fn acquire(&mut self, bytes: usize) -> bool {
+        self.0.try_reserve_exact(bytes).is_ok()
     }
 
-    fn boundary(_: &[u8], _: usize) -> bool {
-        true
+    fn storage(&mut self) -> (*mut u8, usize) {
+        (self.0.as_mut_ptr(), self.0.capacity())
     }
 
-    unsafe fn bytes(&mut self) -> &mut Vec<u8> {
-        &mut self.0
+    unsafe fn set_len(&mut self, len: usize) {
+        // SAFETY: forwarded from the caller: the bytes are initialized.
+        unsafe { self.0.set_len(len) }
     }
 }
 
@@ -54,21 +55,13 @@ unsafe impl Buffer for ByteString {
 // engine's own.
 unsafe impl<A: Allocator> InPlace<A> for ByteString {
     const COST: ConstructionCost = crate::const_cost!(buffer_cost::<Self, A::Permit>());
-    const WIRE: crate::bounded::decode::Options = crate::bounded::decode::Options::SCALAR;
+    const WIRE: crate::bounded::decode::Options = <[u8] as Content>::WIRE;
 
     fn build_step<'b>(
         ctx: BindingContext<'b, '_, '_, '_, Self, A>,
         a: &mut A,
     ) -> ConstructResult<Building<'b, Self>, A> {
-        let Some(Kind::Bytes(bytes)) = ctx.node().map(|n| n.kind()) else {
-            return rejected(a);
-        };
-        let assembly = ctx.assembly();
-        let (slot, pending) = ctx.into_acquiring();
-        let built = Self::copy_step(bytes, slot, pending, a)?;
-        // SAFETY: the buffer engine reports `Done` only once every byte is
-        // copied into the header it wrote, its phase `Complete`.
-        Ok(unsafe { reported(built, assembly) })
+        build_buffer::<Self, A>(ctx, a)
     }
 }
 
@@ -92,13 +85,16 @@ impl ByteString {
 // state: the buffer state records the installed header, the payload's
 // permit and its phase. admission: each cleanup unit of the shared engine
 // (`reclaim_buffer`) is admitted before it runs, a refusal changing nothing.
-// cleanup: the native buffer contains bytes only; its allocation is released
+// cleanup: the native buffer contains bytes only; they are erased by
+// volatile writes in admitted windows of at most a quantum, newest first,
+// the header emptied in the same step; then its allocation is released
 // before either permit, no element destructor runs, nothing is allocated and
-// nothing unwinds. done: `Done` once the buffer and both permits are
-// released. order: a step after `Done` reports `Done`; the count and the
-// observation read the state alone. depth: a leaf, the default 1. count:
-// `buffer_remaining` counts the units left.
+// nothing unwinds. done: `Done` once every byte copied is erased and the
+// buffer and both permits are released. order: a step after `Done` reports
+// `Done`; the count and the observation read the state alone. depth: a leaf.
+// count: `buffer_remaining` counts the units left.
 unsafe impl<A: Allocator> Reclaim<A> for ByteString {
+    const DISPATCH_DEPTH: usize = 1;
     type State = BufferState<A::Permit>;
     const INITIAL: Self::State = BufferState::INITIAL;
 

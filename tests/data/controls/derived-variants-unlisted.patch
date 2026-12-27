@@ -1,6 +1,6 @@
 --- tests/unsafe_census.rs
 +++ tests/unsafe_census.rs
-@@ -2141,7 +2141,7 @@
+@@ -2489,7 +2489,7 @@
      (NAMED, "Fields", "expand_fields"),
      (NAMED, "InPlace", "expand_fields"),
      (NAMED, "Reclaim", "expand_fields"),
@@ -8,4 +8,4 @@
 +    // Planted: the derive's generated `Variants` impl unlisted.
      (VARIANTS, "InPlace", "expand"),
      (VARIANTS, "Reclaim", "expand"),
- ];
+     (CHECKED, "CheckedText", "StabilizedText"),

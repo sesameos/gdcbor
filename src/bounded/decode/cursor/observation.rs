@@ -1,5 +1,6 @@
-use super::super::storage::StoragePosition;
 use super::*;
+use crate::bounded::decode::initialization::InitSteps;
+use crate::bounded::decode::storage::StoragePosition;
 
 /// Read-only resource custody at the parser boundary. No allocation or traversal
 /// is performed, including during staged normalizer initialization.
@@ -21,15 +22,9 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
         Resources {
             entries: self.entries.position(),
             stack: self.stack.position(),
-            normalizer_initialized: self.normalizer_init,
+            normalizer_initialized: self.normalizer.initialized(),
             normalizer_initialization_steps: TextContinuation::<(), P, O>::INIT_STEPS,
-            normalizer: if self.normalizer_init == TextContinuation::<(), P, O>::INIT_STEPS {
-                // SAFETY: the retained prefix proves every field is initialized.
-                // An incomplete prefix is never dereferenced by observation.
-                Some(unsafe { self.normalizer.assume_init_ref() }.position())
-            } else {
-                None
-            },
+            normalizer: self.normalizer.get().map(TextContinuation::position),
             normalized_output: self.normalized.is_some(),
             normalized_bytes: self
                 .normalized

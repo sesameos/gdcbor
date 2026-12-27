@@ -12,33 +12,33 @@
 104	104	measured	observed	published	-	copy: Record retained
 3	3	measured	observed	published	-	copy: Record values
 205	205	measured	observed	published	-	copy: Task allocated
-285	261	measured	observed	published	-	copy: Task bytes
+442	261	measured	observed	published	-	copy: Task bytes
 205	205	measured	observed	published	-	copy: Task peak
 205	205	measured	observed	published	-	copy: Task retained
-13	8	measured	observed	published	-	copy: Task values
+17	8	measured	observed	published	-	copy: Task values
 309	309	joint	observed	published	-	copy: total allocated
-405	357	joint	observed	published	-	copy: total bytes
+562	357	joint	observed	published	-	copy: total bytes
 309	309	joint	observed	published	-	copy: total peak
 309	309	joint	observed	published	-	copy: total retained
-17	11	joint	observed	published	-	copy: total values
-1827521	1648133	joint	observed	published	-	owned preparation of 16 texts of 400 pairs: public bytes
-455220	401837	joint	observed	published	-	owned preparation of 16 texts of 400 pairs: public values
-145325	124701	joint	observed	published	-	owned preparation of 4 texts of 100 pairs: public bytes
-29491	25693	joint	observed	published	-	owned preparation of 4 texts of 100 pairs: public values
-18756	13924	joint	observed	published	-	owned preparation of 4000 empty strings: public allocated
-11369	10920	joint	observed	published	-	owned preparation of 4000 empty strings: public peak
-11369	8808	joint	observed	published	-	owned preparation of 4000 empty strings: public retained
-7896	6564	joint	observed	published	-	owned preparation of 500 empty strings: public allocated
-5993	5544	joint	observed	published	-	owned preparation of 500 empty strings: public peak
-5993	5224	joint	observed	published	-	owned preparation of 500 empty strings: public retained
+21	11	joint	observed	published	-	copy: total values
+2123257	1966132	joint	observed	published	-	owned preparation of 16 texts of 400 pairs: public bytes
+457425	404370	joint	observed	published	-	owned preparation of 16 texts of 400 pairs: public values
+164917	145004	joint	observed	published	-	owned preparation of 4 texts of 100 pairs: public bytes
+29666	25898	joint	observed	published	-	owned preparation of 4 texts of 100 pairs: public values
+19172	14247	joint	observed	published	-	owned preparation of 4000 empty strings: public allocated
+11785	11243	joint	observed	published	-	owned preparation of 4000 empty strings: public peak
+11785	9131	joint	observed	published	-	owned preparation of 4000 empty strings: public retained
+8312	6971	joint	observed	published	-	owned preparation of 500 empty strings: public allocated
+6409	5951	joint	observed	published	-	owned preparation of 500 empty strings: public peak
+6409	5631	joint	observed	published	-	owned preparation of 500 empty strings: public retained
 1	1	measured	observed	exact	-	retired copy: Release values
-39451070	1703199	joint	observed	published	-	typed decode chain of 16 texts of 400 pairs: public bytes
-2489287	382633	joint	observed	published	-	typed decode chain of 16 texts of 400 pairs: public values
-2497478	124287	joint	observed	published	-	typed decode chain of 4 texts of 100 pairs: public bytes
-157015	24457	joint	observed	published	-	typed decode chain of 4 texts of 100 pairs: public values
-1604364	848403	joint	observed	published	-	typed decode chain of 4000 empty strings: public allocated
-659369	651027	joint	observed	published	-	typed decode chain of 4000 empty strings: public peak
-659369	651027	joint	observed	published	-	typed decode chain of 4000 empty strings: public retained
-204584	108647	joint	observed	published	-	typed decode chain of 500 empty strings: public allocated
-84837	83495	joint	observed	published	-	typed decode chain of 500 empty strings: public peak
-84837	83495	joint	observed	published	-	typed decode chain of 500 empty strings: public retained
+40668294	1961959	joint	observed	published	-	typed decode chain of 16 texts of 400 pairs: public bytes
+2525917	384649	joint	observed	published	-	typed decode chain of 16 texts of 400 pairs: public values
+2573886	140407	joint	observed	published	-	typed decode chain of 4 texts of 100 pairs: public bytes
+159325	24581	joint	observed	published	-	typed decode chain of 4 texts of 100 pairs: public values
+1604372	848411	joint	observed	published	-	typed decode chain of 4000 empty strings: public allocated
+659377	651035	joint	observed	published	-	typed decode chain of 4000 empty strings: public peak
+659377	651035	joint	observed	published	-	typed decode chain of 4000 empty strings: public retained
+204592	108655	joint	observed	published	-	typed decode chain of 500 empty strings: public allocated
+84845	83503	joint	observed	published	-	typed decode chain of 500 empty strings: public peak
+84845	83503	joint	observed	published	-	typed decode chain of 500 empty strings: public retained

@@ -1,7 +1,8 @@
 //! Kani harness of the preparation's whole-operation bound (register item
 //! 4), written and unverified until the gate runs it: [`encode_bound`] of a
-//! source's shape ([`Shape::of`]) covers what [`encode`] (the shape walk,
-//! the preparation and publication in place) admits, requests, holds at once
+//! source's shape ([`Shape::of`]) covers what [`encode`] (the preparation's
+//! measurement pass, its plan pass over the same traversal arenas, its
+//! cleanup, and publication in place) admits, requests, holds at once
 //! and retains, unrefused and under a policy refusal at any one admission
 //! attempt or allocation request, for every source of the domain. Policy
 //! refusal at every attempt and request is covered; physical reservation
@@ -22,10 +23,11 @@
 //! `Map`, `Field`s and `End`, or an unordered map's `UnorderedMap`,
 //! `Entry`s and `End`. And one refusal at any one attempt and one at any
 //! one request (each index any `u64` or none, an index past the run's last
-//! refusing nothing). The encoding is synchronous and ends at its first
-//! refusal, which every step returns through `?` (`bounded.rs` `prepare`,
-//! :2494; `Prepared::publish`, writer.rs:145), so at most one of the two
-//! refuses in a run and no loop gains an iteration for a refusal. Granted
+//! refusing nothing). The encoding is synchronous and ends its engine loop
+//! at its first refusal (`bounded.rs` `prepare`; `Prepared::publish`,
+//! `writer.rs`), then reclaims under the same policy, so at most one of the
+//! two refuses in a run and no engine loop gains an iteration for a
+//! refusal. Granted
 //! bytes are checked against the bound's `allocated`, the sum of the
 //! requests an operation is granted (`ResourceBound::allocated`,
 //! `bounded.rs`:2151-2152); every attempted request's bytes, the refused
@@ -34,8 +36,8 @@
 //! single request exceeds the peak (`ResourceBound::peak`, :2153-2155).
 //!
 //! The general argument beyond the domain is the bound's own composition:
-//! the walk's work (`walk_work`), every place of the preparation
-//! (`PreparationTerms`), each a constant per instruction or a charge rule's
+//! every place of the preparation over both its passes (`PreparationTerms`,
+//! `Phases::BOTH`), each a constant per instruction or a charge rule's
 //! bytes, the arenas grown by the growth recurrence (`growth_proofs.rs`), a
 //! text's normalization by `text_cursor`'s bound, key comparison by
 //! `comparison_bound` (`decode/comparison/proofs.rs`), and publication by
@@ -49,56 +51,63 @@
 //! # Unwind
 //!
 //! The longest loop the domain reaches is the preparation's engine loop
-//! (`bounded.rs` `prepare`, `for _ in 0..steps`, :2493): it steps until the
-//! plan completes, one admitted unit or more per step, each unit of at least
-//! one value or a request whose release was admitted as a value
-//! (`ResourceBound::steps`, :2166-2172), so at most the preparation bound's
-//! values. The source of most values is an unordered map of [`WIDTH`]
-//! entries whose four leaves are texts of one two-byte scalar of three
-//! parts, two of them combining (U+01D5): each text's extent 6 (head and
-//! part bytes, `Shape::text`, encoding.rs:1880-1891), so 12 instructions,
-//! depth 2, one map, 2 entries, 2 merge levels, 4 merges, 24 key-merge and
-//! payload bytes, 48 payload probes, extent 25, appended 34
-//! (`Shape::walk`, :1929-2108; `Shape::merged`, :1895-1905). A byte
-//! string's extent is 3, an integer's at most 9; a text adds its
-//! normalization, so four such texts give the most. `PreparationTerms::of`
-//! (encoding.rs:2644-3005) values, every unit of one value but ordering's
-//! `MARK` (3, `text_cursor/ordering.rs`:31-35) and `COMPOSE` (2,
-//! `text_cursor.rs`:397-401):
+//! (`bounded.rs` `prepare`): it steps until the plan completes, one
+//! admitted unit or more per step, each unit of at least one value or a
+//! request whose release was admitted as a value (`ResourceBound::steps`),
+//! so at most the preparation bound's values over both passes. The source
+//! of most values is an unordered map of [`WIDTH`] entries whose four
+//! leaves are texts of one two-byte scalar of three parts, two of them
+//! combining (U+01D5): each text's extent 6 (head and part bytes, the
+//! measurement's text scan, `MeasuredText`), so 12 instructions, depth 2,
+//! one map, 2 entries, 2 merge levels, 4 merges, 24 key-merge and payload
+//! bytes, 48 payload probes, extent 25, appended 34 (the measurement's
+//! counts, `Preparation::advance` and `dynamic_step`). A byte string's
+//! extent is 3, an integer's at most 9; a text adds its normalization, so
+//! four such texts give the most. `PreparationTerms::of` values over
+//! `Phases::BOTH`, every unit of one value but ordering's `MARK` (3,
+//! `text_cursor/ordering.rs`) and `COMPOSE` (2, `text_cursor.rs`):
 //!
-//! - Instructions 12 (`INDEXED`, :2739); Pushes 15 (`PUSH`, :2768);
+//! - Instructions 24 and Pushes 30 (`INDEXED`, `PUSH`: 12 and 15 per pass);
 //! - the arenas, each relocated elements plus six per growth (four writes,
 //!   `storage.rs` `GROWTH_WRITES` :209, and two releases): frames,
 //!   gaps, open maps, cursors, windows, descriptors, scratch one growth each
 //!   (6 each, 42), the plan of 35 bytes five growths and 60 relocated (90);
-//! - Appends 20 (`APPEND.covering(34, 12 + 7)`, :2799);
-//! - Texts 544: 4 check windows, the continuation's 38 initialization
+//! - Appends 20 (`APPEND.covering(34, 12 + 7)`);
+//! - Texts 548: 4 measurement scan windows, 4 check windows, the
+//!   continuation's 38 initialization
 //!   steps per text (`text_cursor/initialization.rs`:9-10; `Storage`
 //!   `INIT_STEPS` 6, `storage.rs`:266; `PENDING_UNITS` 4, `stable.rs`:418)
 //!   152, the normalizations 380 (95 per text, `TextTerms::of`,
 //!   `text_cursor.rs`:572-656: reading 2, appending 9, copying 9, ordering
 //!   46, two releases 6 each, composing 8, measuring 4, header 1, emitting
 //!   4), publication 4 and output releases 4;
-//! - Compaction 23, Merging 32, Comparisons 7, Check 3, Permutation 111,
-//!   Visited 26, Completion 4, Cleanup 77 (:2843-3005).
+//! - Compaction 27 (23 and the measurement's 4 key and value marks),
+//!   Merging 32, Comparisons 7, Check 3, Permutation 111, Visited 26,
+//!   Completion 7 (4 and the measurement's truncation, completion and
+//!   end), Cleanup 77;
+//! - erasure 9: the four copied encodings 5 (one window each and one more
+//!   for their bytes, within Texts), a compaction's cut tail 1 (within
+//!   Compaction), and cleanup's plan bytes, copied encoding and interrupted
+//!   output, one window each (within Cleanup).
 //!
-//! Together 1006. The other loops reached are shorter: the shape walk's
-//! (per source, at most four instructions, :1952); `Owned::reserve`'s
-//! growth loop and `owned_growth`'s (at most six growths at 35 elements,
-//! `bounded.rs`:1799, :1977); the merge and permutation at two entries; the
-//! normalization's ordering tables of sixteen counters
-//! (`text_cursor/ordering.rs`:51); publication's segment loop, at most
-//! `emit_bound(34)`'s 70 values (`writer.rs`:143); the places' folds over
-//! at most 21 places (`bounded.rs` `additive`, :669). A text leaf runs no
-//! UTF-8 validation: it is a range of [`TEXTS`], validated at compile time.
-//! No bucket loop is compiled: the harness builds without `hashbrown` and
-//! `custom-std-collections` (`tests/gate/src/proofs.rs` `arguments`).
-//! `kani::unwind(1007)`: the engine loop's 1006 iterations and its exit.
-//! Compiled only under `cfg(kani)`.
+//! Together 1053. The other loops reached are shorter: [`Shape::of`]'s
+//! measurement loop (its measurement's values alone) and every cleanup
+//! loop (at most Cleanup's 80 values); one erasure window's bytes, at most
+//! 64 (`decode/storage/element.rs` `overwrite`); `Owned::reserve`'s growth loop and
+//! `owned_growth`'s (at most six growths at 35 elements, `bounded.rs`); the
+//! merge and permutation at two entries; the normalization's ordering
+//! tables of sixteen counters (`text_cursor/ordering.rs`); publication's
+//! segment loop, at most `emit_bound(34)`'s 70 values (`writer.rs`); the
+//! places' folds over at most 21 places (`bounded.rs` `additive`). A text
+//! leaf runs no UTF-8 validation: it is a range of [`TEXTS`], validated at
+//! compile time. No bucket loop is compiled: the harness builds without
+//! `hashbrown` and `custom-std-collections` (`tests/gate/src/proofs.rs`
+//! `arguments`). `kani::unwind(1054)`: the engine loop's 1053 iterations
+//! and its exit. Compiled only under `cfg(kani)`.
 
-use super::super::proof_budget::{Counting, Permit};
-use super::{Argument, Instruction, MajorType, Schema, Shape, encode_bound};
-use crate::bounded::{BoundedError, encode};
+use super::{Instruction, Schema, Shape, encode_bound};
+use crate::bounded::proof_budget::{Counting, Permit};
+use crate::bounded::{Argument, BoundedError, MajorType, encode};
 
 /// The most children, fields or entries of the root.
 const WIDTH: usize = 2;
@@ -167,7 +176,7 @@ const TEXT_TABLE: [u8; TEXT_BYTES] = text_bytes();
 /// library's own validation, so the harness reads its texts by slicing
 /// alone: a run-time validation walks its slice by pointer, and over a
 /// symbolic length its loops unroll to the harness's whole `kani::unwind`
-/// (1006 iterations of the preparation engine's bound).
+/// (1053 iterations of the preparation engine's bound).
 const TEXTS: &str = match core::str::from_utf8(&TEXT_TABLE) {
     Ok(texts) => texts,
     Err(_) => panic!("TEXTS is UTF-8 by construction"),
@@ -290,10 +299,10 @@ fn any_index() -> Option<u64> {
 /// requested and the most held at once, each at most the bound's, and what
 /// the encoding retains at most the bound's; a refused encoding returns its
 /// refusal and retains nothing; nothing is held once the result drops. A
-/// source whose walk fails has no shape and no bound: its encoding fails
-/// too.
+/// source whose measurement fails has no shape and no bound: its encoding
+/// fails too.
 #[kani::proof]
-#[kani::unwind(1007)]
+#[kani::unwind(1054)]
 fn the_encoding_bound_covers_every_source() {
     let count: usize = kani::any();
     kani::assume(count <= WIDTH);
@@ -320,7 +329,10 @@ fn the_encoding_bound_covers_every_source() {
         assert!(retained == 0, "a refused encoding retains nothing");
     }
     match shape {
-        Err(_) => assert!(!encoded_ok, "a source whose walk fails is not encoded"),
+        Err(_) => assert!(
+            !encoded_ok,
+            "a source whose measurement fails is not encoded"
+        ),
         Ok(shape) => {
             let bound = encode_bound::<Permit, (), ()>(shape).expect("the domain's bound fits");
             assert!(

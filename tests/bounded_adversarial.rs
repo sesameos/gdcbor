@@ -79,7 +79,7 @@ fn every_preparation_admission_can_refuse_without_leaking() {
         if at == 0 {
             assert_eq!(heap.calls, 0);
         }
-        let error = result.err().expect("refusal must propagate");
+        let error = result.expect_err("refusal must propagate");
         assert_eq!(error, BoundedError::Refused(LimitRefusal::Scheduled(at)));
         assert_eq!(
             policy.attempts(),
@@ -296,12 +296,26 @@ impl Schema for Endless {
     }
 }
 
-/// Unbounded nesting is refused by the shape walk, before anything is
-/// requested.
+/// Unbounded nesting is refused by the preparation's measurement at the
+/// depth limit: nothing is requested beyond the measurement's traversal
+/// arenas at that depth, so no plan byte, and every frame is released.
 #[test]
-fn an_endless_source_is_refused_before_any_allocation() {
+fn an_endless_source_is_refused_in_its_measurement() {
+    use dcbor::bounded::encoding::{Shape, measure_bound};
     let policy = refused_as(&Endless, BoundedError::DepthLimit);
-    assert_eq!(policy.requests(), 0, "the walk requested storage");
+    let traversal =
+        measure_bound::<dcbor::bounded::Reservation, dcbor::bounded::Family, ()>(Shape {
+            depth: dcbor::bounded::SYMBOLIC_DEPTH as u64,
+            ..Shape::default()
+        })
+        .expect("the bound of a source at the depth limit fits in u64");
+    assert!(policy.requests() > 0, "the measurement held no frame");
+    assert!(
+        policy.requested_bytes() <= traversal.allocated,
+        "requested {} bytes beyond the measurement's traversal arenas, {}",
+        policy.requested_bytes(),
+        traversal.allocated
+    );
 }
 
 #[derive(CBORBoundedEncodable)]

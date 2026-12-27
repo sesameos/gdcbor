@@ -102,6 +102,7 @@ unsafe impl<A: Allocator, const D: usize> InPlace<A> for Declared<D> {
     // One build unit and one cleanup unit.
     const COST: ConstructionCost =
         ConstructionCost::fixed(dcbor::const_cost!(unit(0).checked_mul(2)));
+    const WIRE: dcbor::bounded::decode::Options = dcbor::bounded::decode::Options::SCALAR;
 
     /// A third-party binding admits its own construction through the one
     /// route ([`admit`]), as `InPlace` documents.

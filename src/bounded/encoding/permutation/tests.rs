@@ -1,4 +1,9 @@
+import_stdlib!();
+
 use super::*;
+use crate::bounded::encoding::bounds::{Phases, PreparationTerms};
+use crate::bounded::encoding::shape::{Shape, levels};
+use crate::bounded::{Limits, Places};
 
 #[test]
 fn unequal_intervals_permute_bytes_with_refusal_at_every_step() {
@@ -83,6 +88,7 @@ fn check(lengths: [usize; 4], order: [usize; 4]) {
                     unordered_depth: 1,
                     ..Shape::default()
                 },
+                Phases::PLAN,
             )
             .unwrap();
         let bound = terms

@@ -9,13 +9,19 @@ use super::support::{
     self, Fault, Finding, PolicyId, RecordedRun, Retirement, Stopped, allowed, physical_matrix,
     pipeline::Unwitnessed, refusal_matrix, rigor::rigor,
 };
+#[cfg(feature = "hashbrown")]
+use dcbor::bounded::Forfeit;
+use dcbor::bounded::boundary::Boundary;
 use dcbor::bounded::decode::DecodeError;
 use dcbor::bounded::decode::construction::{
     DecodeOwner,
     in_place::{StableOption, Transferable},
 };
+#[cfg(feature = "hashbrown")]
+use dcbor::bounded::encoding::buckets::{BucketEnumeration, BucketStep, bucket_bound};
 use dcbor::bounded::{
-    BoundedError, Credits, Custodial, Failure, Family, Reservation, Step, WriteWork,
+    Allocator, BoundedError, Credits, Custodial, Effect, Failure, Family, Hold, Identity, Owner,
+    Performer, PublishedArena, Releasing, Reservation, Step, WriteWork,
 };
 
 /// After cleanup: no physical request since `calls`, nothing observed live,
@@ -386,7 +392,6 @@ struct TextOracle {
 /// stop detached it into, as its evidence.
 #[test]
 fn every_real_normalization_and_output_allocation_can_fail_without_leaking() {
-    use dcbor::bounded::Call;
     let source = format!("q{}", "\u{301}\u{316}".repeat(64));
     let expected = text_wire(&format!(
         "q{}{}",
@@ -524,24 +529,18 @@ fn every_real_normalization_and_output_allocation_can_fail_without_leaking() {
 
 #[test]
 fn physical_growth_failure_preserves_old_bytes_and_their_reservation() {
-    use dcbor::bounded::Owned;
     suite(|run, policy| {
         // The custody holding the vector: its growths are its acquisitions.
         let owner = run.with_policy(policy, |m| m.owner().expect("a recorded owner"));
         let observer = Observation::begin(None);
         observer.stop();
         run.holding(
-            PublishedArena {
-                storage: Owned::new(),
-                owner: Some(owner.id()),
-            },
+            PublishedArena::<u8, Reservation>::default(),
             support::Retirement::Released,
             &observer,
             |bytes| {
                 bytes.with_policy(policy, |bytes, m| {
-                    observer
-                        .window(|| bytes.storage.push(7u8, m, &owner))
-                        .unwrap();
+                    observer.window(|| bytes.push(7u8, m, &owner)).unwrap();
                 });
                 let old = observer.snapshot().live;
                 let held = bytes.with_policy(policy, |_, m| m.live_bytes());
@@ -550,11 +549,12 @@ fn physical_growth_failure_preserves_old_bytes_and_their_reservation() {
                 observer.fail_next();
                 observer.stop();
                 let result = bytes.with_policy(policy, |bytes, m| {
-                    observer.window(|| bytes.storage.reserve(4096, m, &owner))
+                    observer.window(|| bytes.reserve(4096, m, &owner))
                 });
                 assert!(matches!(result, Err(BoundedError::Allocation { .. })));
                 assert_eq!(observer.snapshot().denied, 1);
-                assert_eq!(bytes.value().storage.as_slice(), &[7]);
+                assert_eq!(bytes.value().as_slice(), &[7]);
+                assert_eq!(bytes.value().owner(), Some(owner.id()));
                 assert_eq!(observer.snapshot().live, old);
                 bytes.with_policy(policy, |_, m| assert_eq!(m.live_bytes(), held));
             },
@@ -575,10 +575,6 @@ fn physical_growth_failure_preserves_old_bytes_and_their_reservation() {
 /// first fails the permit's own check.
 #[test]
 fn a_dropped_owned_frees_its_buffer_before_releasing_its_permit() {
-    use dcbor::bounded::boundary::Boundary;
-    use dcbor::bounded::{
-        Allocator, Budget, Effect, Hold, Identity, Owned, Owner, Performer, Releasing,
-    };
     /// A view of this thread's observer that is never dropped, so reading it
     /// never disarms the observation in progress, as dropping an
     /// `Observation` does.
@@ -669,21 +665,17 @@ fn a_dropped_owned_frees_its_buffer_before_releasing_its_permit() {
             })
         }
     }
-    struct CheckedCustody {
-        storage: Owned<u64, Checked>,
-        owner: Identity,
-    }
+    /// The arena of [`Checked`] permits, its custody reported to the run's
+    /// sink through each permit's reservation: the arena's one traversal,
+    /// projected ([`PublishedArena::observe_custody_as`]).
+    struct CheckedCustody(PublishedArena<u64, Checked>);
     impl Custodial<Reservation> for CheckedCustody {
         fn observe_custody(
             &mut self,
             sink: &mut dyn dcbor::bounded::CustodySink<Reservation>,
         ) -> dcbor::bounded::PermitsObserved {
-            sink.begin(Some(self.owner));
-            if let Some(permit) = self.storage.permit() {
-                sink.permit(&permit._reservation, None);
-            }
-            sink.end();
-            dcbor::bounded::PermitsObserved::Complete
+            self.0
+                .observe_custody_as(sink, |permit| &permit._reservation)
         }
     }
     suite(|run, policy| {
@@ -691,10 +683,7 @@ fn a_dropped_owned_frees_its_buffer_before_releasing_its_permit() {
         let observer = Observation::begin(None);
         observer.stop();
         run.holding(
-            CheckedCustody {
-                storage: Owned::new(),
-                owner: owner.id(),
-            },
+            CheckedCustody(PublishedArena::default()),
             support::Retirement::Released,
             &observer,
             |owned| {
@@ -702,10 +691,10 @@ fn a_dropped_owned_frees_its_buffer_before_releasing_its_permit() {
                     let mut policy = Policy(m);
                     for element in 0..3 {
                         observer
-                            .window(|| owned.storage.push(element, &mut policy, &owner))
+                            .window(|| owned.0.push(element, &mut policy, &owner))
                             .unwrap();
                     }
-                    assert_eq!(owned.storage.as_slice(), [0, 1, 2]);
+                    assert_eq!(owned.0.as_slice(), [0, 1, 2]);
                 });
             },
         );
@@ -1055,14 +1044,15 @@ fn text_encoding_credit_is_conserved_across_fresh_and_shared_policies() {
 #[cfg(feature = "hashbrown")]
 #[test]
 fn bucket_credit_is_conserved_at_every_call_and_settled_at_its_end() {
-    use dcbor::bounded::Forfeit;
-    use dcbor::bounded::encoding::buckets::{BucketCursor, BucketPosition, BucketStep};
     let hash = |pair: &(u64, u64)| pair.0;
     let mut table = dcbor::hashbrown::HashTable::with_capacity(200);
     for key in [0u64, 70, 199] {
         table.insert_unique(key, (key, key), hash);
     }
-    let bound = 4 * table.num_buckets() + 16;
+    // The enumeration's own bound of steps.
+    let steps = bucket_bound::<()>(table.num_buckets() as u64, table.len() as u64)
+        .and_then(|bound| bound.steps::<()>())
+        .expect("the table's bound fits in u64");
     // Each enumeration a recorded run of its own, the owner of the windows'
     // acquisitions minted in its session, every admission refused once and
     // each call a fresh turn, its refusal cleared.
@@ -1073,40 +1063,37 @@ fn bucket_credit_is_conserved_at_every_call_and_settled_at_its_end() {
                 m.fail_each();
                 m.owner().expect("a recorded owner")
             });
-            // The cursor's position, window and acquisition held by the run
-            // with their owner, observed at every checkpoint and retired
-            // once the body exits.
+            // The enumeration held by the run, observed at every checkpoint
+            // and retired once the body exits.
             let (calls, discrepancy) = run.holding(
-                EnumerationCustody {
-                    enumeration: (BucketPosition::new(), None, None),
-                    owner,
-                },
+                BucketEnumeration::new(owner),
                 Retirement::Released,
                 &Unwitnessed,
                 |enumeration| {
                     enumeration.with_policy(policy, |enumeration, m| {
-                        let EnumerationCustody {
-                            enumeration: (position, window, acquisition),
-                            owner,
-                        } = enumeration;
-                        let mut cursor = BucketCursor::new(position, window, acquisition);
+                        // Every admission refused once: the policy's own
+                        // allowance of the bound's steps.
+                        let bound = m.allowed::<()>(steps).expect("the allowance fits in u64");
                         let mut calls = 0;
                         let mut discrepancy = None;
                         loop {
-                            assert!(calls < bound, "the enumeration exceeded {bound} calls");
+                            assert!(
+                                (calls as u64) < bound,
+                                "the enumeration exceeded its {bound} allowed steps"
+                            );
                             if cancel == Some(calls) {
-                                cursor.end(m.performer(), Forfeit::Cancelled);
+                                enumeration.end(m.performer(), Forfeit::Cancelled);
                                 break;
                             }
                             calls += 1;
                             m.turn();
-                            let result = cursor
-                                .step(&table, owner, m)
+                            let result = enumeration
+                                .step(&table, m)
                                 .map(|step| matches!(step, BucketStep::Complete));
                             if discrepancy.is_none() {
                                 discrepancy = unconserved(
                                     m.credits(),
-                                    cursor.held_credit(),
+                                    enumeration.held_credit(),
                                     &format!("call {calls}"),
                                 );
                             }
@@ -1122,7 +1109,7 @@ fn bucket_credit_is_conserved_at_every_call_and_settled_at_its_end() {
                         if discrepancy.is_none() {
                             discrepancy = unsettled(
                                 m.credits(),
-                                cursor.held_credit(),
+                                enumeration.held_credit(),
                                 &format!("cancelled at {cancel:?}"),
                             );
                         }
@@ -1160,47 +1147,44 @@ fn bucket_credit_is_conserved_at_every_call_and_settled_at_its_end() {
 #[cfg(feature = "hashbrown")]
 #[test]
 fn two_operations_on_one_policy_are_checked_by_their_deltas() {
-    use dcbor::bounded::encoding::buckets::{BucketCursor, BucketPosition, BucketStep};
     let hash = |pair: &(u64, u64)| pair.0;
     let mut table = dcbor::hashbrown::HashTable::with_capacity(200);
     for key in [3u64, 150] {
         table.insert_unique(key, (key, key), hash);
     }
+    // The enumeration's own bound of steps, nothing refused.
+    let steps = bucket_bound::<()>(table.num_buckets() as u64, table.len() as u64)
+        .and_then(|bound| bound.steps::<()>())
+        .expect("the table's bound fits in u64");
     let source = credit_text();
     support::recorded_run(|run| {
         let policy = run.observed_policy(POOL);
         let owner = run.with_policy(policy, |m| m.owner().expect("a recorded owner"));
-        // The enumeration, held with its owner; its delta read before its
-        // custody retires.
+        // The enumeration, held; its delta read before its custody retires.
         let (between, mut discrepancy) = run.holding(
-            EnumerationCustody {
-                enumeration: (BucketPosition::new(), None, None),
-                owner,
-            },
+            BucketEnumeration::new(owner),
             Retirement::Released,
             &Unwitnessed,
             |enumeration| {
                 enumeration.with_policy(policy, |enumeration, m| {
-                    let EnumerationCustody {
-                        enumeration: (position, window, acquisition),
-                        owner,
-                    } = enumeration;
                     let start = m.credits();
-                    let mut cursor = BucketCursor::new(position, window, acquisition);
-                    for _ in 0..4 * table.num_buckets() + 16 {
+                    let mut completed = false;
+                    for _ in 0..steps {
                         m.turn();
-                        if let BucketStep::Complete = cursor
-                            .step(&table, owner, m)
+                        if let BucketStep::Complete = enumeration
+                            .step(&table, m)
                             .expect("a policy of the suite's pool")
                         {
+                            completed = true;
                             break;
                         }
                     }
+                    assert!(completed, "the enumeration exceeded its {steps} steps");
                     let between = m.credits();
                     let first = between.checked_sub(start).expect("a later snapshot");
                     (
                         between,
-                        unsettled(first, cursor.held_credit(), "the enumeration's delta"),
+                        unsettled(first, enumeration.held_credit(), "the enumeration's delta"),
                     )
                 })
             },

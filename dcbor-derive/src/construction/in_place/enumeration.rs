@@ -36,7 +36,8 @@ pub(super) fn expand(schema: &Schema<'_>, data: &syn::DataEnum) -> TokenStream2 
     }
     let name = schema.name();
     let a = schema.fresh("__DcborEnumAllocator");
-    let depth = super::dispatch_depth(schema, &a);
+    let depth = super::dispatch_depth(schema, &a, super::Composed::Whole);
+    let level_depth = super::dispatch_depth(schema, &a, super::Composed::Level);
     let tag_name = schema.fresh("__DcborNativeTag");
     let union_name = schema.fresh("__DcborPayloadUnion");
     let root_name = schema.fresh("__DcborEnumLayout");
@@ -47,8 +48,11 @@ pub(super) fn expand(schema: &Schema<'_>, data: &syn::DataEnum) -> TokenStream2 
     generics
         .params
         .push(syn::parse_quote!(#a: dcbor::bounded::Allocator));
+    // Every field type is bound but one declaring `#[cbor(omit_bounds)]`
+    // (`omits_bounds`): a governed box of this enum's bound would require the
+    // impl being proven; the generated body checks it.
     for variant in &data.variants {
-        for field in &variant.fields {
+        for field in variant.fields.iter().filter(|field| !omits_bounds(field)) {
             let ty = &field.ty;
             generics
                 .make_where_clause()
@@ -75,6 +79,7 @@ pub(super) fn expand(schema: &Schema<'_>, data: &syn::DataEnum) -> TokenStream2 
     let mut observes = Vec::new();
     let mut commits = Vec::new();
     let mut costs = Vec::new();
+    let mut level_costs = Vec::new();
     let mut payloads = Vec::new();
     let mut observed = Vec::new();
     let mut starts = Vec::new();
@@ -108,7 +113,14 @@ pub(super) fn expand(schema: &Schema<'_>, data: &syn::DataEnum) -> TokenStream2 
                     proc_macro2::Span::mixed_site(),
                 ));
                 let key = index as u64;
-                field.attrs = vec![syn::parse_quote!(#[cbor(n = #key)])];
+                // The positional key replaces the field's attributes; its
+                // `omit_bounds` is carried over, or the variant helper's
+                // field engine would bound a recursive field again.
+                field.attrs = if omits_bounds(&field) {
+                    vec![syn::parse_quote!(#[cbor(n = #key, omit_bounds)])]
+                } else {
+                    vec![syn::parse_quote!(#[cbor(n = #key)])]
+                };
             }
             fields.named.push(field);
         }
@@ -131,8 +143,9 @@ pub(super) fn expand(schema: &Schema<'_>, data: &syn::DataEnum) -> TokenStream2 
             .named
             .iter()
             .map(|field| {
-                let key = parse_n(&field.attrs)
+                let key = parse_field(&field.attrs)
                     .expect("validated field attribute")
+                    .0
                     .expect("required field key")
                     .0;
                 (key, &field.ty)
@@ -141,7 +154,20 @@ pub(super) fn expand(schema: &Schema<'_>, data: &syn::DataEnum) -> TokenStream2 
         keyed.sort_by_key(|(key, _)| *key);
         let types: Vec<_> = keyed.into_iter().map(|(_, ty)| ty).collect();
         let field = super::named::field_state(&quote!(#helper #tg), &a);
-        costs.push(super::named::cost(&types, positional, &field, &a));
+        costs.push(super::named::cost(
+            &types,
+            positional,
+            &field,
+            &a,
+            super::Composed::Whole,
+        ));
+        level_costs.push(super::named::cost(
+            &types,
+            positional,
+            &field,
+            &a,
+            super::Composed::Level,
+        ));
         // The variant's payload state: the field engine's over the variant's
         // payload fields.
         payloads.push(quote! {
@@ -274,7 +300,23 @@ pub(super) fn expand(schema: &Schema<'_>, data: &syn::DataEnum) -> TokenStream2 
         &observed,
     );
     let constructors = super::constructors(schema);
-    let wire = super::wire(schema, &a);
+    let level_wire = super::wire(schema, &a, super::Composed::Level);
+    let wire = super::wire(schema, &a, super::Composed::Whole);
+    // The enum engine's cost over the tag's bytes and each variant's payload
+    // cost: one expression for its `COST` and its `LEVEL_COST`.
+    let enum_cost = |payloads: &[TokenStream2]| {
+        quote! {
+            dcbor::const_cost!(dcbor::bounded::decode::construction::in_place::enumeration::cost::<
+                <Self as dcbor::bounded::decode::construction::in_place::enumeration::Variants<#a>>::Payload,
+                #permit,
+            >(
+                core::mem::size_of::<#tag_name>(),
+                &[#(#payloads),*],
+            ))
+        }
+    };
+    let cost = enum_cost(&costs);
+    let level_cost = enum_cost(&level_costs);
     let c_layout = if c {
         quote! {
             #[repr(C)]
@@ -387,15 +429,10 @@ pub(super) fn expand(schema: &Schema<'_>, data: &syn::DataEnum) -> TokenStream2 
             // `enumeration::cost` over the tag's bytes and each variant's
             // payload cost.
             unsafe impl #ig dcbor::bounded::decode::construction::in_place::InPlace<#a> for #name #tg #wc {
-                const COST: dcbor::bounded::decode::construction::in_place::ConstructionCost =
-                    dcbor::const_cost!(dcbor::bounded::decode::construction::in_place::enumeration::cost::<
-                        <Self as dcbor::bounded::decode::construction::in_place::enumeration::Variants<#a>>::Payload,
-                        #permit,
-                    >(
-                        core::mem::size_of::<#tag_name>(),
-                        &[#(#costs),*],
-                    ));
+                const COST: dcbor::bounded::decode::construction::in_place::ConstructionCost = #cost;
                 const WIRE: dcbor::bounded::decode::Options = #wire;
+                const LEVEL_COST: dcbor::bounded::decode::construction::in_place::ConstructionCost = #level_cost;
+                const LEVEL_WIRE: dcbor::bounded::decode::Options = #level_wire;
 
                 fn build_step<'__dcbor_brand>(
                     __dcbor_ctx: dcbor::bounded::decode::construction::in_place::BindingContext<'__dcbor_brand, '_, '_, '_, Self, #a>,
@@ -414,11 +451,11 @@ pub(super) fn expand(schema: &Schema<'_>, data: &syn::DataEnum) -> TokenStream2 
             // runs, nothing is allocated and nothing unwinds. done: `Done`
             // once the payload is reclaimed and the metadata released. order:
             // a step after `Done` reports `Done`; the count and observation
-            // read only the selected payload's state. depth: the deepest
-            // variant's plus the generated frames' levels (`depth`), the
-            // census recording the margin. count: `enumeration::remaining`.
+            // read only the selected payload's state. depth: one level over
+            // the deepest variant field's. count: `enumeration::remaining`.
             unsafe impl #ig dcbor::bounded::decode::construction::reclamation::Reclaim<#a> for #name #tg #wc {
                 const DISPATCH_DEPTH: usize = #depth;
+                const LEVEL_DEPTH: usize = #level_depth;
                 type State = dcbor::bounded::decode::construction::in_place::enumeration::State<
                     <Self as dcbor::bounded::decode::construction::in_place::enumeration::Variants<#a>>::Payload,
                     #permit,

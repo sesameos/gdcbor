@@ -95,6 +95,23 @@ pub enum Error {
     /// U+0080. The parameter is the first such code point.
     #[error("code point U+{0:04X} is not ASCII")]
     NonAsciiText(u32),
+
+    /// A ruled text ([`crate::RuledText`]) holds a code point its rule
+    /// ([`crate::TextRule`]) does not permit. The parameter is the first such
+    /// code point.
+    #[error("code point U+{0:04X} is not permitted by the text's rule")]
+    TextOutsideRule(u32),
+
+    /// A ruled text ([`crate::RuledText`]) has a length, in bytes, outside its
+    /// rule's bounds ([`crate::TextRule`]). `length` is the text's, `min` and
+    /// `max` the rule's.
+    #[error("a text of {length} bytes is outside its rule's {min} to {max} bytes")]
+    TextLength {
+        length: usize,
+        min: usize,
+        max: usize,
+    },
+
     /// Text exceeds its inline storage capacity.
     #[error(transparent)]
     TextCapacity(#[from] crate::TextCapacityError),

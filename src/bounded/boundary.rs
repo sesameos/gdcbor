@@ -105,6 +105,11 @@ named! {
         /// reached: which field's place the next unit projects, present or
         /// omitted.
         Field = "field",
+        /// A bounded operation's steps left against the one more step it
+        /// takes, its count declared from its bound before the first: a
+        /// step admitted, the last one ([`Valuation::At`]) included, or one
+        /// past the bound refused as a plan mismatch ([`Valuation::Below`]).
+        Steps = "steps",
         /// A map key's canonical bytes against its immediate predecessor's,
         /// after numeric reduction, where the source claims canonical order
         /// (the ordered-entries check, `dynamic.rs` `Verify`):

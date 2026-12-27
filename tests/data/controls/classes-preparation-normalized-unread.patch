@@ -1,0 +1,11 @@
+--- src/bounded/encoding/position.rs
++++ src/bounded/encoding/position.rs
+@@ -125,7 +125,7 @@
+                 .normalization
+                 .filter(|text| text.phase != text_cursor::Phase::Finished)
+                 .map(|text| text.class()),
+-            normalized: self.normalized_output,
++            normalized: self.normalized_output.filter(|_| false),
+             frames: self.frames.class(Discarded),
+             maps: self.maps.class(Discarded),
+             bytes: self.bytes.class(Erased),

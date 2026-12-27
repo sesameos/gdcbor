@@ -1,0 +1,11 @@
+--- src/bounded/decode/construction/in_place/protected.rs
++++ src/bounded/decode/construction/in_place/protected.rs
+@@ -115,7 +115,7 @@
+         if bytes == 0 {
+             return true;
+         }
+-        self.storage = S::reserve(bytes).filter(|storage| storage.as_ref().len() == bytes);
++        self.storage = S::reserve(bytes); // Planted: storage of any length is taken.
+         self.storage.is_some()
+     }
+

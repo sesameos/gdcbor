@@ -1,18 +1,29 @@
 //! The census of this crate's unsafe trust boundaries: every module whose
-//! own code holds `unsafe`, and every module a private item of one is
-//! visible in. The soundness of unsafe code rests on state the safe code
+//! own code holds `unsafe`, and every module that can write state such code
+//! relies on. The soundness of unsafe code rests on state the safe code
 //! within its privacy boundary maintains (a length, a capacity, a phase, an
-//! offset), so the unit of trust is the module and its descendants, not the
-//! `unsafe fn` body: a mutant of safe code there can set up what the unsafe
-//! code relies on. The mutation campaign's Miri layer (`mutation-evidence.sh`)
-//! judges every native survivor inside such a module under Miri.
+//! offset, which variant pairs a slot with its source), so the unit of trust
+//! is that privacy boundary, not the `unsafe fn` body: a mutant of safe code
+//! anywhere in it can set up what the unsafe code relies on. The mutation
+//! campaign's Miri layer (`mutation-evidence.sh`) judges every native
+//! survivor inside such a module under Miri, and every comparison there goes
+//! through the boundary seam ([`boundary_violations`]).
 //!
 //! A module's own code is its items outside its nested inline modules. It
 //! holds `unsafe` when its tokens contain the keyword (a block, a function,
 //! an impl, a trait, or a macro's tokens), or when it invokes a macro of this
 //! crate whose definition contains it: the expansion is the invoking module's
 //! code and reaches its private items. Doc text is a literal, never a
-//! keyword. A module is tainted when it or an ancestor holds `unsafe`.
+//! keyword.
+//!
+//! A module is tainted when it lies in the trust boundary of a shipped module
+//! holding `unsafe`: that module and its descendants, which see its private
+//! items, and every scope a field or an enum it declares is exposed to by a
+//! restricted visibility (`pub(crate)`, `pub(super)`, `pub(in path)`), whose
+//! code can construct or write that state ([`Module::exposures`]). A `pub`
+//! field or enum extends no boundary: code outside the crate reaches it too,
+//! so the unsafe code may not rely on it, and its module's API must be sound
+//! against any value of it.
 //!
 //! A module is test code when it or an ancestor is compiled only under
 //! `cfg(test)` (`source_tree::test_only`): it is never mutated (cargo-mutants
@@ -63,6 +74,9 @@ struct Module {
     parent: Option<usize>,
     /// Its own declaration compiles it only under `cfg(test)`.
     test_only: bool,
+    /// Its own declaration compiles it only under `cfg(kani)`: a
+    /// verification harness, compiled only by `cargo kani`, never shipped.
+    verification_only: bool,
     /// The line spans of its own items compiled only under `cfg(test)`,
     /// and of such items of its impls and traits.
     test_items: Vec<(usize, usize)>,
@@ -104,6 +118,30 @@ struct Module {
     /// code writes outside its test-only items, a macro's transcribers
     /// included ([`UnsafeImpls`]).
     unsafe_impls: Vec<UnsafeImpl>,
+    /// The scopes its own code's state is writable in beyond itself: each
+    /// struct or union field, and each enum (its variants constructible
+    /// wherever it is visible), declared outside its test-only items with a
+    /// restricted visibility, by the absolute path of the module that
+    /// visibility names (`crate` for `pub(crate)`) and the declaration's
+    /// line ([`exposures`]).
+    exposures: Vec<(String, usize)>,
+}
+
+/// Why a module lies in an unsafe trust boundary ([`Census::taints`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Taint {
+    /// It or the ancestor at this index holds `unsafe`: it sees that
+    /// module's private items.
+    Holder(usize),
+    /// The shipped module at `holder`, holding `unsafe`, declares a field or
+    /// an enum at `line` of its file with a restricted visibility naming
+    /// `scope`, which contains it: its code can construct or write that
+    /// state.
+    Exposure {
+        holder: usize,
+        scope: String,
+        line: usize,
+    },
 }
 
 /// One `unsafe impl` of a governed trait ([`UNSAFE_TRAITS`]) in a module's
@@ -119,9 +157,9 @@ struct UnsafeImpl {
 
 /// One comparison or bound call the boundary rule governs: the function or
 /// constant it lies in (the outermost named one, a method as
-/// `Owner::method`), its line, what it is
-/// (`<`, `min`, `checked_add`, ...), and whether an operand extracts a
-/// bound's raw limit (`raw_limit`), a bypass of the seam.
+/// `Owner::method`, a macro's definition as `macro_rules! name`), its line,
+/// what it is (`<`, `min`, `checked_add`, `+`, ...), and whether an operand
+/// extracts a bound's raw limit (`raw_limit`), a bypass of the seam.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BoundarySite {
     function: String,
@@ -131,18 +169,66 @@ struct BoundarySite {
 }
 
 /// Whether a method or function of this name is one the boundary rule
-/// governs: a limit taken (`min`, `max`, `clamp`) or a checked or saturating
-/// operation.
+/// governs: a limit taken (`min`, `max`, `clamp`), an ordering (`cmp`,
+/// `partial_cmp`), or arithmetic whose overflow it handles (`checked_`,
+/// `saturating_`, `wrapping_`, `overflowing_`).
 fn governed(name: &str) -> bool {
-    matches!(name, "min" | "max" | "clamp")
-        || name.starts_with("checked_")
-        || name.starts_with("saturating_")
+    matches!(name, "min" | "max" | "clamp" | "cmp" | "partial_cmp")
+        || ["checked_", "saturating_", "wrapping_", "overflowing_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
-/// The comparisons and bound calls of the visited items that do not go
-/// through the seam: every `<`, `<=`, `>`, `>=`, and every call of a
-/// [`governed`] name, except `clamp` on a bound (`Bound::new(..)` or a local
-/// bound from one), which is the seam's own. A macro's arguments are code
+/// The operator the boundary rule governs in `expr`, if any: an ordering;
+/// plain arithmetic, `+`, `-` or `*`, assigning or not, whose overflow
+/// nothing handles; or an equality one side of which is a measure
+/// ([`measures`]), a length tested against a limit. Any other equality is
+/// not governed: its tokens do not tell a count held in a variable from a
+/// phase, a flag or a tag, so an equality of two such counts is not found.
+fn governed_operator(expr: &syn::ExprBinary) -> Option<&'static str> {
+    use syn::BinOp;
+    Some(match expr.op {
+        BinOp::Lt(_) => "<",
+        BinOp::Le(_) => "<=",
+        BinOp::Gt(_) => ">",
+        BinOp::Ge(_) => ">=",
+        BinOp::Add(_) => "+",
+        BinOp::Sub(_) => "-",
+        BinOp::Mul(_) => "*",
+        BinOp::AddAssign(_) => "+=",
+        BinOp::SubAssign(_) => "-=",
+        BinOp::MulAssign(_) => "*=",
+        BinOp::Eq(_) if measures(&expr.left) || measures(&expr.right) => "==",
+        BinOp::Ne(_) if measures(&expr.left) || measures(&expr.right) => "!=",
+        _ => return None,
+    })
+}
+
+/// Whether `expr` is a measure: a call of `len` or `capacity`, through
+/// references, parentheses, casts and the operands of arithmetic
+/// (`parts.len() + 1`).
+fn measures(expr: &syn::Expr) -> bool {
+    use syn::BinOp;
+    match expr {
+        syn::Expr::MethodCall(call) => call.method == "len" || call.method == "capacity",
+        syn::Expr::Binary(binary) => {
+            matches!(
+                binary.op,
+                BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_) | BinOp::Div(_) | BinOp::Rem(_)
+            ) && (measures(&binary.left) || measures(&binary.right))
+        }
+        syn::Expr::Reference(reference) => measures(&reference.expr),
+        syn::Expr::Paren(paren) => measures(&paren.expr),
+        syn::Expr::Cast(cast) => measures(&cast.expr),
+        _ => false,
+    }
+}
+
+/// The comparisons, arithmetic and bound calls of the visited items that do
+/// not go through the seam: every operator [`governed_operator`] names, and
+/// every call of a [`governed`] name, except `clamp` on a bound
+/// (`Bound::new(..)` or a local bound from one), which is the seam's own. A
+/// macro's arguments are code
 /// too: they are visited as expressions (`cost!(..)`, `assert!(..)`; for
 /// `matches!`, its scrutinee and guard), except a `boundary!` invocation's,
 /// the seam's own comparison; a macro whose arguments are not expressions is
@@ -291,6 +377,18 @@ impl<'ast> Visit<'ast> for BoundarySites {
         });
     }
 
+    // A definition's sites are its own, by the macro's name, whatever
+    // function its transcribers write them in: one exemption names one
+    // definition, never every one of its module.
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        match &item.ident {
+            Some(name) => self.within(format!("macro_rules! {name}"), |this| {
+                syn::visit::visit_item_macro(this, item)
+            }),
+            None => syn::visit::visit_item_macro(self, item),
+        }
+    }
+
     // A constant, and a `const` block, is evaluated at compile time from
     // types and constants alone: no comparison in it depends on data, and a
     // failed assertion in it is a compile error (E0080). Its sites are not
@@ -313,14 +411,7 @@ impl<'ast> Visit<'ast> for BoundarySites {
     }
 
     fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
-        let what = match expr.op {
-            syn::BinOp::Lt(_) => Some("<"),
-            syn::BinOp::Le(_) => Some("<="),
-            syn::BinOp::Gt(_) => Some(">"),
-            syn::BinOp::Ge(_) => Some(">="),
-            _ => None,
-        };
-        if let Some(what) = what {
+        if let Some(what) = governed_operator(expr) {
             let raw = extracts(&expr.left) || extracts(&expr.right);
             self.record(expr.op.span().start().line, what.to_string(), raw);
         }
@@ -941,6 +1032,7 @@ impl Census {
             end,
             parent,
             test_only,
+            verification_only: false,
             test_items: Vec::new(),
             unsafe_tokens: false,
             invoked: BTreeSet::new(),
@@ -953,8 +1045,10 @@ impl Census {
             boundary_sites: Vec::new(),
             binding_calls: Vec::new(),
             unsafe_impls: Vec::new(),
+            exposures: Vec::new(),
         });
         let mut calls = Vec::new();
+        let mut exposed = Vec::new();
         let mut impls = UnsafeImpls::default();
         let mut own = Scanned::default();
         let mut sync = StdPaths::new(&["sync"]);
@@ -978,6 +1072,11 @@ impl Census {
                 }
                 other => {
                     own.scan(other.to_token_stream());
+                    if let Err(fault) = exposures(&module_path, other, &mut exposed) {
+                        self.tree
+                            .faults
+                            .push(format!("{file}: {module_path}: {fault}"));
+                    }
                     binding_calls(other, &mut calls);
                     impls.visit_item(other);
                     sync.visit_item(other);
@@ -1004,6 +1103,7 @@ impl Census {
         let thread_paths = shipped(threads.found);
         let tag_routes = shipped(own.tag_routes);
         let bucket_reads = shipped(own.bucket_reads);
+        let exposures = shipped(exposed);
         let allocators = shipped(
             own.allocators
                 .into_iter()
@@ -1052,6 +1152,7 @@ impl Census {
         record.thread_paths = thread_paths;
         record.tag_routes = tag_routes;
         record.bucket_reads = bucket_reads;
+        record.exposures = exposures;
         record.allocators = allocators;
         record.boundary_sites = boundary_sites;
         for module in nested {
@@ -1066,6 +1167,15 @@ impl Census {
                     continue;
                 }
             };
+            // `#[cfg(kani)]` exactly: compiled only by `cargo kani`.
+            let verification_only = module.attrs.iter().any(|attr| {
+                attr.path().is_ident("cfg")
+                    && attr
+                        .parse_args::<syn::Path>()
+                        .is_ok_and(|predicate| predicate.is_ident("kani"))
+            });
+            // The child is the next module recorded, if its file loads.
+            let child = self.modules.len();
             match &module.content {
                 Some((_, items)) => {
                     let span = module.span();
@@ -1087,6 +1197,9 @@ impl Census {
                         self.module_file(&path, child_path, Some(index), test_only);
                     }
                 }
+            }
+            if let Some(recorded) = self.modules.get_mut(child) {
+                recorded.verification_only = verification_only;
             }
         }
     }
@@ -1147,16 +1260,62 @@ impl Census {
                 .any(|name| self.unsafe_macros.contains(name))
     }
 
-    /// Whether module `index` or an ancestor holds `unsafe`.
-    fn tainted(&self, index: usize) -> bool {
+    /// Every reason module `index` lies in the trust boundary of a shipped
+    /// module holding `unsafe` ([`Taint`]), in walk order: the nearest of it
+    /// and its ancestors that holds it, then each field or enum such a module
+    /// declares that is exposed to a scope containing it
+    /// ([`Module::exposures`]). Empty when it lies in none.
+    fn taints(&self, index: usize) -> Vec<Taint> {
+        let mut taints = Vec::new();
         let mut at = Some(index);
-        while let Some(index) = at {
-            if self.holds_unsafe(index) {
-                return true;
+        while let Some(module) = at {
+            if self.holds_unsafe(module) {
+                taints.push(Taint::Holder(module));
+                break;
             }
-            at = self.modules[index].parent;
+            at = self.modules[module].parent;
         }
-        false
+        let path = &self.modules[index].path;
+        for (holder, module) in self.modules.iter().enumerate() {
+            if !self.holds_unsafe(holder) || self.test(holder) {
+                continue;
+            }
+            for (scope, line) in &module.exposures {
+                if within(path, scope) {
+                    taints.push(Taint::Exposure {
+                        holder,
+                        scope: scope.clone(),
+                        line: *line,
+                    });
+                }
+            }
+        }
+        taints
+    }
+
+    /// Whether module `index` lies in the trust boundary of a shipped module
+    /// holding `unsafe` ([`Self::taints`]).
+    fn tainted(&self, index: usize) -> bool {
+        !self.taints(index).is_empty()
+    }
+
+    /// A taint as a reader traces it to its source: the holding module, or
+    /// the exposing declaration's file, line, module and scope.
+    fn shown(&self, taint: &Taint) -> String {
+        match taint {
+            Taint::Holder(holder) => format!("holds unsafe: {}", self.modules[*holder].path),
+            Taint::Exposure {
+                holder,
+                scope,
+                line,
+            } => {
+                let holder = &self.modules[*holder];
+                format!(
+                    "{}:{line}: {} exposes its state to `{scope}`",
+                    holder.file, holder.path
+                )
+            }
+        }
     }
 
     /// Whether module `index` or an ancestor is compiled only under
@@ -1170,6 +1329,21 @@ impl Census {
             at = self.modules[index].parent;
         }
         false
+    }
+
+    /// Whether module `index` is shipped: neither it nor an ancestor is
+    /// compiled only under `cfg(test)` ([`Self::test`]) or only under
+    /// `cfg(kani)`, a verification harness `cargo kani` alone compiles.
+    fn shipped(&self, index: usize) -> bool {
+        let mut at = Some(index);
+        while let Some(index) = at {
+            let module = &self.modules[index];
+            if module.test_only || module.verification_only {
+                return false;
+            }
+            at = module.parent;
+        }
+        true
     }
 
     /// The census's rows (`dcbor_census`), one per module.
@@ -1189,6 +1363,94 @@ impl Census {
             })
             .collect()
     }
+}
+
+/// The absolute path of the module a restricted visibility of an item of
+/// `module` names: `crate` for `pub(crate)`, `module`'s parent for
+/// `pub(super)`, `module` itself for `pub(self)`, the path for
+/// `pub(in path)`, its `self` and `super` segments resolved against
+/// `module`. `None` for no visibility or `pub`, which extend no trust
+/// boundary. A path naming no module the walk can resolve is an error.
+fn restricted_scope(module: &str, visibility: &syn::Visibility) -> Result<Option<String>, String> {
+    let syn::Visibility::Restricted(restricted) = visibility else {
+        return Ok(None);
+    };
+    let shown = || {
+        let path = restricted.path.to_token_stream().to_string();
+        match restricted.in_token {
+            Some(_) => format!("in {path}"),
+            None => path,
+        }
+    };
+    let mut scope: Vec<String> = module.split("::").map(str::to_string).collect();
+    let up = |scope: &mut Vec<String>| {
+        if scope.len() < 2 {
+            return Err(format!("`pub({})` reaches above the crate", shown()));
+        }
+        scope.pop();
+        Ok(())
+    };
+    let mut segments = restricted
+        .path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string());
+    match segments.next().as_deref() {
+        Some("crate") => scope = vec!["crate".to_string()],
+        Some("self") => {}
+        Some("super") => up(&mut scope)?,
+        _ => return Err(format!("`pub({})` names no module of the crate", shown())),
+    }
+    for segment in segments {
+        match segment.as_str() {
+            "super" => up(&mut scope)?,
+            "self" => {}
+            _ => scope.push(segment),
+        }
+    }
+    Ok(Some(scope.join("::")))
+}
+
+/// What `item`, an item of `module`'s own code, exposes beyond the module
+/// ([`Module::exposures`]): each struct or union field, and the enum itself,
+/// declared with a restricted visibility ([`restricted_scope`]), by the
+/// scope it names and the declaration's line, into `found`. An enum exposes
+/// the values of its variants, so one of no variants, which has no value (a
+/// type-level marker, `enum Core {}`), exposes nothing: no code anywhere can
+/// construct or write one.
+fn exposures(module: &str, item: &Item, found: &mut Vec<(String, usize)>) -> Result<(), String> {
+    let mut expose = |visibility: &syn::Visibility, line: usize| -> Result<(), String> {
+        if let Some(scope) = restricted_scope(module, visibility)? {
+            found.push((scope, line));
+        }
+        Ok(())
+    };
+    match item {
+        Item::Struct(item) => {
+            for field in &item.fields {
+                expose(&field.vis, field.span().start().line)?;
+            }
+        }
+        Item::Union(item) => {
+            for field in &item.fields.named {
+                expose(&field.vis, field.span().start().line)?;
+            }
+        }
+        Item::Enum(item) if !item.variants.is_empty() => {
+            expose(&item.vis, item.ident.span().start().line)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Whether the module at `path` lies in `scope`: the scope's own module or
+/// one of its descendants.
+fn within(path: &str, scope: &str) -> bool {
+    path == scope
+        || path
+            .strip_prefix(scope)
+            .is_some_and(|rest| rest.starts_with("::"))
 }
 
 /// An item's own attributes. Unparsed tokens (`Verbatim`), and any form a
@@ -1277,14 +1539,17 @@ fn every_unsafe_trust_boundary_of_this_crate_is_found() {
     ] {
         assert!(census.holds_unsafe(find(path)), "{path} holds unsafe");
     }
+    for name in ["init_field", "init_parts", "in_place"] {
+        assert!(
+            census.unsafe_macros.contains(name),
+            "the initialization macro `{name}!`'s unsafe is found: {:?}",
+            census.unsafe_macros
+        );
+    }
+    let ordering = find("crate::bounded::text_cursor::ordering");
     assert!(
-        census.unsafe_macros.contains("init_field") && census.unsafe_macros.contains("init_part"),
-        "the initialization macros' unsafe is found: {:?}",
-        census.unsafe_macros
-    );
-    assert!(
-        census.tainted(find("crate::bounded::text_cursor::ordering")),
-        "a module initializing through `init_part!` is tainted"
+        census.modules[ordering].invoked.contains("in_place") && census.holds_unsafe(ordering),
+        "a module declaring its construction through `in_place!` holds its expansion's unsafe"
     );
     assert!(
         census.test(find("crate::bounded::places")),
@@ -1884,14 +2149,12 @@ fn the_dispatch_check_finds_every_binding_call_outside_the_engine_and_nothing_el
     );
 }
 
-/// Every public `unsafe` trait an implementation outside the engine upholds
-/// for the engine, each with the obligations the `// SAFETY:` comment on
+/// Every `unsafe` trait an implementation upholds for the engine, public or
+/// crate-private, each with the obligations the `// SAFETY:` comment on
 /// every implementation names, each as `label:`: the labels of the trait's
 /// `# Safety` section, and for `Entries` its resource obligation, `moves`,
 /// too (not memory safety, but the trusted domain the resource bounds hold
-/// under, `tests/resumable/CONTRACT.md`). The crate-private `unsafe` traits
-/// (`in_place::text::Buffer`, `in_place::vector::Sequence`) have no
-/// implementer outside the crate and are not listed.
+/// under, `tests/resumable/CONTRACT.md`).
 const UNSAFE_TRAITS: &[(&str, &[&str])] = &[
     (
         "TransferableSchema",
@@ -1901,7 +2164,7 @@ const UNSAFE_TRAITS: &[(&str, &[&str])] = &[
         "Entries",
         &["cursor type", "self-reference", "transfer", "moves"],
     ),
-    // `src/bounded.rs`.
+    // `src/bounded/terminal.rs`.
     (
         "TerminalAllocator",
         &["terminal", "traverse", "allocate", "borrow"],
@@ -1958,7 +2221,20 @@ const UNSAFE_TRAITS: &[(&str, &[&str])] = &[
         "Fields",
         &["keys", "count", "layout", "start", "delegation", "order"],
     ),
+    // `src/bounded/decode/construction/in_place/checked.rs`.
+    ("CheckedText", &["layout", "checks"]),
+    // `src/bounded/decode/construction/in_place/text.rs`.
+    ("Buffer", &["empty", "storage", "drop", "length"]),
+    // `src/bounded/decode/construction/in_place/vector.rs`.
+    ("Sequence", &["elements", "length", "release"]),
+    ("Element", &["parts", "count", "delegation", "cost"]),
 ];
+
+const POLICY: &str = "crate::bounded::policy";
+
+const GOVERNANCE: &str = "crate::bounded::governance";
+
+const CHECKED: &str = "crate::bounded::decode::construction::in_place::checked";
 
 const INPUT: &str = "crate::bounded::decode::construction::input";
 
@@ -1972,7 +2248,11 @@ const BTREE: &str = "crate::bounded::decode::construction::in_place::btree";
 
 const VECTOR: &str = "crate::bounded::decode::construction::in_place::vector";
 
+const ENTRIES: &str = "crate::bounded::decode::construction::in_place::entries";
+
 const TEXT: &str = "crate::bounded::decode::construction::in_place::text";
+
+const PROTECTED: &str = "crate::bounded::decode::construction::in_place::protected";
 
 const BYTES: &str = "crate::byte_string::bounded";
 
@@ -1982,9 +2262,17 @@ const VARIANTS: &str = "dcbor-derive/src/construction/in_place/enumeration.rs";
 
 const RECORDS: &str = "dcbor-derive/src/construction/in_place.rs";
 
-const ENCODING: &str = "crate::bounded::encoding";
+const SCHEMA: &str = "crate::bounded::encoding::schema";
+
+const OWNED: &str = "crate::bounded::encoding::owned";
 
 const VALUES: &str = "crate::bounded::encoding::values";
+
+const PREPARATION: &str = "crate::bounded::encoding::preparation";
+
+const DYNAMIC: &str = "crate::bounded::encoding::preparation::dynamic";
+
+const SHAPE: &str = "crate::bounded::encoding::shape";
 
 /// Every shipped `unsafe impl` of a governed trait ([`UNSAFE_TRAITS`]), by
 /// where it is written, the trait and the site: in the library, a module
@@ -1996,13 +2284,13 @@ const VALUES: &str = "crate::bounded::encoding::values";
 /// matches is stale.
 const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
     (
-        ENCODING,
+        SCHEMA,
         "TransferableSchema",
         "macro_rules! transferable_scalars",
     ),
-    (ENCODING, "TransferableSchema", "Vec < T >"),
-    (ENCODING, "TransferableSchema", "[T ; N]"),
-    (ENCODING, "TransferableSchema", "Box < T >"),
+    (SCHEMA, "TransferableSchema", "Vec < T >"),
+    (SCHEMA, "TransferableSchema", "[T ; N]"),
+    (SCHEMA, "TransferableSchema", "Box < T >"),
     (VALUES, "Entries", "BTreeMap < K , V >"),
     (VALUES, "TransferableSchema", "[T]"),
     (VALUES, "TransferableSchema", "Option < T >"),
@@ -2010,11 +2298,8 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
     (VALUES, "TransferableSchema", "Arc < T >"),
     (VALUES, "TransferableSchema", "Tagged < T >"),
     (VALUES, "TransferableSchema", "BTreeMap < K , V >"),
-    (
-        VALUES,
-        "TransferableSchema",
-        "decode :: construction :: in_place :: StableOption < T , A >",
-    ),
+    (VALUES, "TransferableSchema", "StableOption < T , A >"),
+    (VALUES, "TransferableSchema", "StableBox < T , LEVELS >"),
     (
         VALUES,
         "TransferableSchema",
@@ -2052,6 +2337,11 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
         "AsciiText",
     ),
     (
+        "crate::bounded::decode::construction::in_place::checked",
+        "TransferableSchema",
+        "RuledText < R >",
+    ),
+    (
         "crate::fixed_bytes",
         "TransferableSchema",
         "FixedBytes < N >",
@@ -2073,8 +2363,12 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
         "TerminalAllocator",
         "OperationBudget",
     ),
-    (ENCODING, "Reclaim", "Planned < 's , I , T , A >"),
-    (ENCODING, "Task", "Prepare < 's , I , T , A >"),
+    (OWNED, "Reclaim", "Planned < 's , I , T , A >"),
+    (
+        "crate::bounded::encoding::owned::task",
+        "Task",
+        "Prepare < 's , I , T , A >",
+    ),
     (INPUT, "DecodeInput", "ByteString"),
     (INPUT, "Reclaim", "Borrowed < '_ >"),
     (INPUT, "DecodeInput", "Borrowed < '_ >"),
@@ -2100,8 +2394,6 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
         "Task",
         "Construct < 's , I , T , A >",
     ),
-    (IN_PLACE, "Reclaim", "macro_rules! integers"),
-    (IN_PLACE, "InPlace", "macro_rules! integers"),
     (SCALARS, "Reclaim", "macro_rules! scalar"),
     (SCALARS, "InPlace", "macro_rules! scalar"),
     (OPTIONAL, "Reclaim", "Option < T >"),
@@ -2117,6 +2409,16 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
         "StableOption < T , A >",
     ),
     (
+        "crate::bounded::decode::construction::in_place::stable_option",
+        "InPlace",
+        "StableBox < T , LEVELS >",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::stable_option",
+        "Reclaim",
+        "StableBox < T , LEVELS >",
+    ),
+    (
         "crate::bounded::decode::construction::in_place::minimal_bigint",
         "Reclaim",
         "MinimalBigInt",
@@ -2145,12 +2447,23 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
         "crate::bounded::decode::construction::in_place::checked",
         "InPlace",
         "AsciiText",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::checked",
+        "Reclaim",
+        "RuledText < R >",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::checked",
+        "InPlace",
+        "RuledText < R >",
     ),
     (FIXED, "Reclaim", "FixedBytes < N >"),
     (FIXED, "InPlace", "FixedBytes < N >"),
     (BTREE, "InPlace", "BTreeMap < K , V >"),
     (BTREE, "Reclaim", "BTreeMap < K , V >"),
     (BTREE, "TreeKey", "String"),
+    (BTREE, "TreeKey", "crate :: RuledText < R >"),
     (BTREE, "TreeKey", "crate :: ByteString"),
     (BTREE, "TreeKey", "macro_rules! integer_keys"),
     (BTREE, "TreeKey", "bool"),
@@ -2158,10 +2471,16 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
     (VECTOR, "Reclaim", "Vec < T >"),
     (VECTOR, "InPlace", "[T ; N]"),
     (VECTOR, "Reclaim", "[T ; N]"),
+    (ENTRIES, "InPlace", "CanonicalMap < K , V >"),
+    (ENTRIES, "Reclaim", "CanonicalMap < K , V >"),
+    (ENTRIES, "TransferableSchema", "CanonicalMap < K , V >"),
     (TEXT, "Reclaim", "String"),
     (TEXT, "InPlace", "String"),
     (TEXT, "Reclaim", "crate :: InlineText < N >"),
     (TEXT, "InPlace", "crate :: InlineText < N >"),
+    (PROTECTED, "Reclaim", "Protected < S , T >"),
+    (PROTECTED, "InPlace", "Protected < S , T >"),
+    (PROTECTED, "TransferableSchema", "Protected < S , T >"),
     (BYTES, "InPlace", "ByteString"),
     (BYTES, "Reclaim", "ByteString"),
     (RECORDS, "Payload", "expand"),
@@ -2173,6 +2492,17 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
     (VARIANTS, "Variants", "expand"),
     (VARIANTS, "InPlace", "expand"),
     (VARIANTS, "Reclaim", "expand"),
+    (CHECKED, "CheckedText", "StabilizedText"),
+    (CHECKED, "CheckedText", "AsciiText"),
+    (CHECKED, "CheckedText", "RuledText < R >"),
+    (TEXT, "Buffer", "String"),
+    (BYTES, "Buffer", "ByteString"),
+    (PROTECTED, "Buffer", "Protected < S , T >"),
+    (VECTOR, "Sequence", "Vec < T >"),
+    (VECTOR, "Sequence", "[T ; N]"),
+    (ENTRIES, "Sequence", "CanonicalMap < K , V >"),
+    (VECTOR, "Element", "One < T >"),
+    (ENTRIES, "Element", "Pair < K , V >"),
 ];
 
 /// The `unsafe impl`s of the governed traits ([`UNSAFE_TRAITS`]) among the
@@ -2712,14 +3042,15 @@ fn the_allocator_check_finds_every_allocator_past_the_global_one_and_nothing_els
     );
 }
 
-/// Every function, of a module whose own code holds `unsafe`, whose
-/// comparisons and bound calls stay outside the seam, by module, function
-/// (a method as `Owner::method`, its `impl` block's type or its trait, so
-/// one entry names one function; `*` for the whole module) and why: none of them derives a pointer, an
-/// offset, a length or a capacity that unsafe code relies on, or each is
-/// checked at compile time. Everything else in such a module goes through
-/// the seam (`bounded::boundary`). An exemption whose function has no such
-/// site is stale.
+/// Every function, of a shipped module within an unsafe trust boundary
+/// ([`Census::tainted`]), whose comparisons, arithmetic and bound calls stay
+/// outside the seam, by module, function (a method as `Owner::method`, its
+/// `impl` block's type or its trait) and why: none of them derives a
+/// pointer, an offset, a length or a capacity that unsafe code relies on,
+/// or each is checked at compile time or by what the reason names. One entry
+/// names one function, never a module. Everything else in such a module goes
+/// through the seam (`bounded::boundary`). An exemption whose function has
+/// no such site is stale.
 const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     (
         "crate::bounded::decode::construction::construct",
@@ -2738,7 +3069,7 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "crate::bounded::decode::cursor::publication",
-        "DocumentArena::observe_prefix",
+        "PublishedArena::observe_prefix",
         "read-only custody traversal re-checks recorded transfer and release prefixes, no policy",
     ),
     (
@@ -2763,6 +3094,11 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "crate::bounded::decode::construction::reclamation",
+        "recounted",
+        "a count of cleanup calls against the count before the call, no pointer and no policy",
+    ),
+    (
+        "crate::bounded::decode::construction::reclamation",
         "admitted_depth",
         "const evaluation of the root's declared dispatch depth before admission (E0080)",
     ),
@@ -2777,9 +3113,39 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "bound composition of the production record's fixed-size writes, overflow refused",
     ),
     (
+        "crate::bounded::decode::construction::reclamation",
+        "Depth::ascend",
+        "the dispatch level left, called only by Cleanup::descend after the level it entered, so never below zero; no pointer",
+    ),
+    (
+        "crate::bounded::decode::construction::reclamation",
+        "Prefix::initialized",
+        "the niche encoding undone: one less than a nonzero stored count, never below zero",
+    ),
+    (
+        "crate::bounded::decode::construction::reclamation",
+        "Prefix::advance",
+        "one more unit initialized, recorded after its write, which its task refuses past INIT_STEPS; the stored count is checked in Prefix::set",
+    ),
+    (
+        "crate::bounded::decode::construction::reclamation",
+        "Reclaimer::step",
+        "a record's cleanup calls left, refused as PlanMismatch at zero before one is taken, no pointer",
+    ),
+    (
+        "crate::bounded::decode::construction::reclamation",
+        "Reclaimer::queue_position",
+        "observation without a policy: the queued records counted as the walk visits them, at most one per live block",
+    ),
+    (
         "crate::bounded::decode::construction::reclamation::owned",
         "defer",
         "deferred reference counter overflow guard, no pointer derived and no policy",
+    ),
+    (
+        "crate::bounded::decode::construction::reclamation::owned",
+        "process",
+        "the deferred releases performed, one less than the count read, in the match arm of a count of two or more; the one kept holds the block allocated",
     ),
     (
         "crate::bounded::decode::construction::reclamation::owned",
@@ -2799,168 +3165,203 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     (
         "crate::bounded::policy::record",
         "Session::boundary",
-        "clamps the verified prefix to the claimed count before a checked `get` range, no policy",
+        "clamps the verified prefix to the claimed count before a checked `get` range, and names an unpublished slot by its place in that range, no policy",
     ),
     (
-        "crate::bounded",
-        "write_extent",
-        "const evaluation: a write extent checked at compile time (E0080)",
+        "crate::bounded::policy::record",
+        "Session::finish",
+        "the holders besides the reader, reported: one less than a strong count the refused unwrap's own reference keeps above zero, no pointer",
     ),
     (
-        "crate::bounded",
-        "permit_bytes",
-        "const evaluation: a permit's size checked at compile time (E0080)",
+        "crate::bounded::policy::record",
+        "Recording::join",
+        "a family's number, one past a count claimed below u64::MAX, no pointer",
     ),
     (
-        "crate::bounded",
-        "Capped::covering",
-        "bound arithmetic: units covering a count, no pointer",
+        "crate::bounded::policy::record",
+        "Recording::mint",
+        "an identity's sequence, one past a count claimed below u64::MAX, no pointer",
     ),
     (
-        "crate::bounded",
-        "owned_growth",
-        "bound arithmetic: the doubling policy over counts, no pointer",
+        "crate::bounded::policy::record",
+        "Recording::policy",
+        "a policy's number, one past a count claimed below u64::MAX, no pointer",
     ),
     (
-        "crate::bounded",
-        "next_rise",
-        "bound arithmetic: a binary search over a monotone bound's sizes",
+        POLICY,
+        "Ceilings::foreground_after",
+        "the lifetime work ceiling over a checked sum, refused as Work",
     ),
     (
-        "crate::bounded",
-        "ResourceBound::checked_then",
-        "bound composition (sequence): a peak as max(P_a, R_a + P_b), overflow None",
+        POLICY,
+        "Ceilings::requested_after",
+        "a request against the live and requested ceilings, refused as TooLarge or Requested",
     ),
     (
-        "crate::bounded",
-        "WriteWork::checked_then",
-        "work composition (sequence), overflow None",
+        POLICY,
+        "Authority::plan_reclaim",
+        "cleanup's account, saturating: never refused for its arithmetic",
     ),
     (
-        "crate::bounded",
-        "ResourceBound::checked_followed_by",
-        "bound composition (sequence after release): overflow None",
+        POLICY,
+        "Authority::turn_after",
+        "the turn's allowance over a checked sum, refused as Turn",
     ),
     (
-        "crate::bounded",
-        "ResourceBound::checked_repeated",
-        "bound composition (repeat): overflow None",
+        POLICY,
+        "Authority::used",
+        "two accounts summed for reporting, saturating",
     ),
     (
-        "crate::bounded",
-        "ResourceBound::checked_repeated_retained",
-        "bound composition (repeat, retained): (n-1)R + P, overflow None",
+        POLICY,
+        "Authority::begin_turn",
+        "a turn's allowance capped at the quantum",
     ),
     (
-        "crate::bounded",
-        "WriteWork::checked_sequence",
-        "work composition over a sequence, overflow None",
+        POLICY,
+        "Authority::remaining",
+        "the work still admissible, reported, never read by an admission",
     ),
     (
-        "crate::bounded",
-        "WriteWork::checked_times",
-        "work composition over a count, overflow None",
+        POLICY,
+        "saturating_then",
+        "two accounts summed for reporting, saturating",
     ),
     (
-        "crate::bounded",
-        "ResourceBound::checked_add",
-        "bound composition: overflow is None",
+        POLICY,
+        "Count::add",
+        "whether a wait-free addition fit, its overflow a sticky flag",
     ),
     (
-        "crate::bounded",
-        "ResourceBound::checked_mul",
-        "bound composition: overflow is None",
+        POLICY,
+        "Storage::reserve",
+        "live capacity against its ceiling, refused as Storage",
     ),
     (
-        "crate::bounded",
-        "larger_of",
-        "bound composition: the larger of two quantities, in constants",
+        POLICY,
+        "Storage::release",
+        "a release of bytes not held, a defect that panics",
     ),
     (
-        "crate::bounded",
-        "additive",
-        "Places fold: summed terms, overflow None",
+        POLICY,
+        "Reservation::split",
+        "a permit's bytes divided, refused as Insufficient",
     ),
     (
-        "crate::bounded",
-        "concurrent_peak",
-        "Places fold: summed peaks, overflow None",
+        POLICY,
+        "Reservation::merge",
+        "two permits' bytes summed, refused as Overflow",
+    ),
+    (POLICY, "less", "a ledger difference, None below zero"),
+    (
+        POLICY,
+        "Credits::checked_add",
+        "two families' ledgers summed, None on overflow",
     ),
     (
-        "crate::bounded",
-        "Unit::times",
-        "a charge rule's work over a count, refused as Overflow",
+        POLICY,
+        "Credits::conserved_with",
+        "consumed, forfeited and held credit summed, None on overflow",
     ),
     (
-        "crate::bounded",
-        "Capped::times",
-        "a capped charge rule's work over a count, refused as Overflow",
+        POLICY,
+        "AdmissionTrace::last",
+        "the last admission's index, read through a bounds-checked slice index",
     ),
     (
-        "crate::bounded",
-        "Rate::held",
-        "a charge rule's held part over a count, refused as Overflow",
+        POLICY,
+        "AdmissionTrace::recent",
+        "the first admission kept, read through bounds-checked slice indexes",
     ),
     (
-        "crate::bounded",
-        "Rate::of",
-        "a charge rule's work over a count, refused as Overflow",
+        POLICY,
+        "AdmissionTrace::assert_calls",
+        "a diagnostic's windows, read through bounds-checked slice ranges",
     ),
     (
-        "crate::bounded",
-        "Rate::over",
-        "a charge rule's work over a count, refused as Overflow",
+        POLICY,
+        "Limits::share_within",
+        "a share's live ceiling, at most its family's",
     ),
     (
-        "crate::bounded",
-        "Growth::one_growing",
-        "growth bound composition: arenas held at once, one relocating",
+        POLICY,
+        "Limits::requesting_at_most",
+        "the requested ceiling, only ever lowered",
     ),
     (
-        "crate::bounded",
-        "storage_growth",
-        "growth bound composition over a retained arena",
+        POLICY,
+        "HistoryCounts::of",
+        "a recorded history's answers counted, each at most the history's length, no pointer",
     ),
     (
-        "crate::bounded",
-        "ResourceBound::covers",
-        "a run within its bound: a check of evidence, no pointer",
+        POLICY,
+        "AdmissionTrace::record",
+        "the admissions traced, one more per call; its place in the fixed storage is the remainder by that storage's length, read through a bounds-checked index",
     ),
     (
-        "crate::bounded",
-        "WriteWork::covers",
-        "a run's work within its bound: a check of evidence, no pointer",
+        POLICY,
+        "Limits::measure",
+        "the calls a report skips: this policy's slots of one preallocated store, whose length is a usize, no pointer",
     ),
     (
-        "crate::bounded",
-        "add",
-        "checked addition refused as Overflow",
+        POLICY,
+        "Limits::admit_traced",
+        "the instrument's refusals counted, and the call's index, one less than the attempts admit has just raised; a terminal policy returns before either",
     ),
     (
-        "crate::bounded",
-        "mul",
-        "checked multiplication refused as Overflow",
-    ),
-    ("crate::bounded", "integer", "an integer's sign"),
-    (
-        "crate::bounded",
-        "Owned::reserve",
-        "checked growth refused as Overflow",
+        POLICY,
+        "Limits::admit",
+        "the admission clock against its simulated expiry, the attempts and requests counted, and the scheduled refusals left, one fewer only when some are; no terminal policy reaches it, no pointer",
     ),
     (
-        "crate::bounded::policy",
-        "*",
-        "the policy's accounting totals and limits, no pointer derived",
+        POLICY,
+        "Limits::assert_units",
+        "a test instrument's assertion over recorded units",
     ),
     (
-        "crate::bounded::governance",
-        "*",
-        "the group's and its operations' accounting totals and limits, no pointer derived",
+        GOVERNANCE,
+        "Governor::operation",
+        "an operation's live ceiling, at most its group's",
+    ),
+    (
+        GOVERNANCE,
+        "Governor::used",
+        "two accounts summed for reporting, saturating",
+    ),
+    (
+        GOVERNANCE,
+        "Governor::remaining",
+        "the work still admissible, reported, never read by an admission",
+    ),
+    (
+        GOVERNANCE,
+        "OperationBudget::tighten_deadline",
+        "the earlier of two instants",
+    ),
+    (
+        GOVERNANCE,
+        "OperationBudget::standing",
+        "the monotonic clock against the deadline, refused as Deadline",
+    ),
+    (
+        GOVERNANCE,
+        "OperationBudget::with_terminal",
+        "two accounts summed for reporting, saturating",
     ),
     (
         "crate::bounded::decode::storage",
         "Storage::reclaim_remaining",
         "a count of cleanup calls",
+    ),
+    (
+        "crate::bounded::decode::storage",
+        "Storage::reclaim_copy_remaining",
+        "a count of cleanup calls",
+    ),
+    (
+        "crate::bounded::decode::storage::element",
+        "erase_newest",
+        "the elements past those kept, underflow refused as PlanMismatch; the window is clamped through the seam and erased through a bounds-checked slice",
     ),
     (
         "crate::bounded::decode::storage",
@@ -2976,11 +3377,6 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "crate::bounded::decode::storage",
         "Spare::push_pair",
         "the free slots against the two a pair takes, checked before Vec::push within reserved capacity, no pointer",
-    ),
-    (
-        "crate::bounded",
-        "grown_capacity",
-        "the one growth rule: doubling checked, None on overflow",
     ),
     (
         "crate::bounded::decode::cursor",
@@ -3000,7 +3396,52 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     (
         "crate::bounded::decode::cursor",
         "ParserContinuation::advance",
-        "the numeric profile (an argument above i64::MAX), checked lengths refused as Overflow, and the phase chosen by children remaining",
+        "checked lengths refused as Overflow, and the phase chosen by children remaining; the input position advances only over bytes a head or a checked payload read, and every slice at it is bounds-checked, no pointer",
+    ),
+    (
+        "crate::bounded::decode::storage",
+        "Spare::room",
+        "the free slots: an arena's tracked capacity less its elements, which only a push into a free slot adds, never past it",
+    ),
+    (
+        "crate::bounded::decode::storage",
+        "Storage::len",
+        "the elements of two allocations counted together, no pointer",
+    ),
+    (
+        "crate::bounded::decode::storage",
+        "Storage::is_empty",
+        "an arena's elements tested for none, no pointer",
+    ),
+    (
+        "crate::bounded::decode::storage",
+        "Storage::reclaim_under",
+        "the drained element's place among those held, recorded as an observation alone: a relocating arena holds at least one, and the element is taken through safe vector and iterator calls",
+    ),
+    (
+        "crate::bounded::decode::storage",
+        "Storage::transfer_step",
+        "the parts transferred, refused past the last through the seam, advanced by one after the part's write",
+    ),
+    (
+        "crate::bounded::decode::storage",
+        "Storage::truncate_copy_step",
+        "an arena's length against the length it is truncated to, no pointer",
+    ),
+    (
+        "crate::bounded::decode::storage",
+        "Storage::initialize_step",
+        "the units written, refused past the last through the seam, the pending custody's the units past the first two, advanced by one after the write",
+    ),
+    (
+        "crate::bounded::decode",
+        "StoredKind::retain",
+        "a payload's start, its end less its length, None for a payload longer than its end, which the parser refuses as PlanMismatch: the range the unchecked conversion reads never wraps, and the parser passes the validated slice with that slice's own end",
+    ),
+    (
+        "crate::bounded::decode",
+        "Node::children",
+        "the first child's index, one past a node's own, read only through a bounds-checked slice",
     ),
     (
         "crate::bounded::decode",
@@ -3024,7 +3465,7 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "crate::bounded::decode",
-        "decode_typed_bound",
+        "scoped_decode_bound",
         "bound composition of the one-call typed decode, overflow refused",
     ),
     (
@@ -3041,6 +3482,111 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "crate::bounded::decode",
         "shut_down",
         "a count of driver steps within the bound, no pointer",
+    ),
+    (
+        "crate::bounded::decode::project",
+        "__field",
+        "a field key against the canonical order of a checked map's keys, no policy and no pointer",
+    ),
+    (
+        TEXT,
+        "inline",
+        "a carrier's capacity against a text's length, no policy and no pointer: the copy compares them again through the seam",
+    ),
+    (
+        TEXT,
+        "copy_inline",
+        "a window's ends: its start and its source refused past the capacity through the seam before the start is subtracted, its end clamped through it to what remains, and the copied part's length taken only where the seam finds its end past the start",
+    ),
+    (
+        TEXT,
+        "wipe_window",
+        "an erasure window's start, its end less a width clamped to that end through the seam, never below zero",
+    ),
+    (
+        TEXT,
+        "copy_buffer",
+        "a copy window's ends: its start refused past the source through the seam before it is subtracted, its end clamped through it to what remains, backed off to a boundary only while past the start, and refused past the storage's capacity through it before a byte is written",
+    ),
+    (
+        TEXT,
+        "scalar_window",
+        "a window's least bytes, its cap less a scalar's three continuation bytes, evaluated in a constant by every caller",
+    ),
+    (
+        CHECKED,
+        "Windows::check",
+        "a check window's ends: its start refused past the text through the seam before it is subtracted, its end clamped through it to what remains and backed off to a boundary only while past the start; the window is read through a bounds-checked slice, no pointer",
+    ),
+    (
+        CHECKED,
+        "build_checked",
+        "the bytes checked against the text's length, choosing another window or the copy, no pointer",
+    ),
+    (
+        PROTECTED,
+        "Protected::new",
+        "supplied storage's length against the content's, refused when they differ before the bounds-checked copy",
+    ),
+    (
+        PROTECTED,
+        "Protected::acquire",
+        "supplied storage's length against the bytes asked for, refused when they differ; the copy compares each window with the storage's own answer again through the seam",
+    ),
+    (
+        "crate::bounded::decode::project",
+        "MapView::get_encoded",
+        "a sought key's encoding against the canonical order of a checked map's keys, no pointer",
+    ),
+    (
+        ENTRIES,
+        "[u8]::canonical_cmp",
+        "two keys' canonical order, no pointer",
+    ),
+    (
+        ENTRIES,
+        "macro_rules! integer_keys",
+        "two integer keys' canonical order, no pointer",
+    ),
+    (
+        ENTRIES,
+        "CanonicalMap::instruction",
+        "an entry's index, one less than an instruction index past the head's, read through a bounds-checked get",
+    ),
+    (
+        "crate::bounded::decode::project",
+        "project",
+        "a count of check steps within its bound, no pointer",
+    ),
+    (
+        "crate::bounded::decode::project::check",
+        "Fields::new",
+        "a schema's key order and required counts, asserted in a constant",
+    ),
+    (
+        "crate::bounded::decode::project::check",
+        "check_bound",
+        "bound composition of a schema check, overflow refused",
+    ),
+    (
+        "crate::bounded::decode::project::check",
+        "Check::visit",
+        "a text's checked bytes against its length, choosing whether another window follows; the window's own start is refused past the text through the seam",
+    ),
+    (
+        "crate::bounded::decode::project::check",
+        "Check::advance",
+        "a record's required fields found, one more at most per field of the schema, whose own count of them is a u32; compared with that count, no pointer",
+    ),
+    (
+        "crate::bounded::decode::project::check",
+        "payload",
+        "the governed boxes on a path, one more only below the box's declared levels, compared through the seam first; no pointer",
+    ),
+    (
+        "crate::bounded::decode::project::check",
+        "read",
+        "a node's first child, one past its own index within the arena, read only through node_at's checked index; and an enum array's length against its variant's part count, no pointer",
     ),
     (
         "crate::bounded::decode::construction",
@@ -3068,19 +3614,39 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "a count of cleanup calls, observed without a policy",
     ),
     (
-        "crate::bounded",
-        "total_held",
-        "held credit observed without a policy, overflow None",
-    ),
-    (
         "crate::bounded::decode::construction::in_place::vector",
         "build_sequence",
-        "checked lengths refused as Overflow",
+        "checked lengths refused as Overflow, the committed count set_len records among them, and the parts begun of the element in progress checked against its part count before a record is pushed or committed",
     ),
     (
         "crate::bounded::decode::construction::in_place::vector",
         "remaining_sequence",
-        "a count of cleanup calls, observed without a policy",
+        "a count of cleanup calls, observed without a policy; a record's slot from its checked place in the count, none computed for a record past it",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::vector",
+        "permits_sequence",
+        "custody observed without a policy: a record's slot from its checked place in the count, none computed for a record past it",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::vector",
+        "State::observe",
+        "observation without a policy: the newest record's commitment read from the records past the committed elements' parts, checked arithmetic, no pointer",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::vector",
+        "reclaim_sequence",
+        "the newest record's place, one less than the records held, none when there are none, and the records past the committed elements' parts, checked arithmetic read as committed on overflow; the slot's prefix comparison goes through the seam",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::fixed_bytes",
+        "inline_passes",
+        "the construction cost algebra",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place",
+        "deeper",
+        "a declared dispatch depth, the deeper of two constants, evaluated in a constant",
     ),
     (
         "crate::bounded::decode::construction::in_place::btree",
@@ -3128,23 +3694,33 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "bound composition of an owned record, overflow refused",
     ),
     (
-        "crate::bounded",
-        "less",
-        "credit accounting subtraction, underflow None, no pointer",
-    ),
-    (
         "crate::bounded::decode::construction::stable",
         "Pending::bind",
         "acquisition ticket counter, overflow refused before minting, no pointer",
     ),
     (
+        "crate::bounded::decode::construction::stable",
+        "Contract::of",
+        "a header's size and its permit's summed, evaluated in a constant by every shipped caller, where a sum past a quantum fails to compile",
+    ),
+    (
+        "crate::bounded::decode::construction::stable",
+        "Stack::push",
+        "the records in the chain, one more once the new record is its head: at most one per live block, and a walk over the count stops at the chain's end too",
+    ),
+    (
+        "crate::bounded::decode::construction::stable",
+        "Stack::pop",
+        "the records in the chain, one fewer once its head, present, is unlinked: each was counted by its push, so never below zero",
+    ),
+    (
         "crate::bounded::decode::cursor::publication",
-        "DocumentArena::transfer_work",
+        "PublishedArena::transfer_work",
         "work composition of a publication's field transfers, overflow refused",
     ),
     (
         "crate::bounded::decode::cursor::publication",
-        "DocumentArena::release_work",
+        "PublishedArena::release_work",
         "work composition of a publication's releases, overflow refused",
     ),
     (
@@ -3158,34 +3734,29 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "work composition of a cleanup, overflow refused",
     ),
     (
-        "crate::bounded::encoding",
+        OWNED,
         "Planned::observe_permits",
         "read-only custody traversal re-checks the prefix recorded by initialization, no policy",
     ),
     (
-        "crate::bounded::encoding",
-        "Shape::text",
-        "a text's walk bound, overflow refused",
+        PREPARATION,
+        "Preparation::prepare_step",
+        "a count of plan-pass steps within the measured shape's bound, underflow refused as PlanMismatch, no pointer",
     ),
     (
-        "crate::bounded::encoding",
-        "walk_work",
-        "the walk's work from a shape's counts, overflow refused",
+        SHAPE,
+        "walked_counts",
+        "bound arithmetic: declared counts summed, overflow refused, the depth capped at the symbolic limit, no pointer",
     ),
     (
-        "crate::bounded::encoding",
-        "encode_bound",
-        "bound composition of an encoding, overflow refused",
+        "crate::bounded::governance::codec",
+        "Decoder::advance",
+        "a count of continuation steps within the typed decode's bound, underflow refused as PlanMismatch, no pointer",
     ),
     (
-        "crate::bounded::encoding",
-        "owned_prepare_terms",
-        "bound composition of an owned preparation, overflow refused",
-    ),
-    (
-        "crate::bounded::encoding",
-        "Preparation::initialize_step",
-        "checked subtraction of the already recorded prefix base, refused as PlanMismatch",
+        "crate::bounded::governance::codec",
+        "Inspecting::left",
+        "a count of continuation steps within the parse's and the check's bound, underflow refused as PlanMismatch, no pointer",
     ),
     (
         "crate::bounded::decode::construction::reclamation::owned",
@@ -3195,6 +3766,16 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     (
         "crate::bounded::decode::construction::parse",
         "Parsed::custody",
+        "a re-check of a prefix the calling step records",
+    ),
+    (
+        "crate::bounded::decode::construction::parse",
+        "Parsed::parser_cell",
+        "a re-check of a prefix the calling step records",
+    ),
+    (
+        OWNED,
+        "Planned::preparation_cell",
         "a re-check of a prefix the calling step records",
     ),
     (
@@ -3243,9 +3824,34 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "the construction cost algebra",
     ),
     (
+        "crate::bounded::decode::construction::in_place",
+        "both_children",
+        "the construction cost algebra, overflow None",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::stable_option",
+        "box_cost",
+        "the construction cost algebra, overflow None",
+    ),
+    (
+        "crate::bounded::decode::construction::reclamation",
+        "Depth::enter_box",
+        "a count of governed boxes on a path, overflow refused; its bound is compared through the seam, no pointer",
+    ),
+    (
         "crate::bounded::decode::construction::in_place::text",
         "buffer_cost",
         "the construction cost algebra",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::text",
+        "buffer_cleanup",
+        "the construction cost algebra, overflow None",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::text",
+        "buffer_remaining",
+        "a count of cleanup calls, observed without a policy",
     ),
     (
         "crate::bounded::decode::construction::in_place::text",
@@ -3275,7 +3881,7 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     (
         "crate::bounded::decode::construction::in_place::fields",
         "build",
-        "checked lengths refused as Overflow",
+        "checked lengths refused as Overflow, and the key search's bounds, narrowed only while the seam finds the low below the high: its middle lies between them, and the field it finds is started by an index the schema refuses past its last",
     ),
     (
         "crate::bounded::decode::construction::in_place::enumeration",
@@ -3290,7 +3896,7 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     (
         "crate::bounded::decode::construction::in_place::enumeration",
         "build",
-        "checked lengths refused as Overflow, and the array form's nonempty check",
+        "checked lengths refused as Overflow, the array form's nonempty check, and the variant compared next, one more only below the variant count through the seam",
     ),
     (
         "crate::bounded::decode::construction::in_place::tagged",
@@ -3321,6 +3927,11 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "crate::bounded::decode::construction::in_place::minimal_bigint",
         "read",
         "a tag's child index, checked and refused as Overflow",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::minimal_bigint",
+        "MinimalBigInt::remaining",
+        "a count of cleanup calls, observed without a policy",
     ),
     (
         "crate::bounded::decode::construction::in_place::btree",
@@ -3360,7 +3971,17 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     (
         "crate::bounded::decode::construction::in_place::btree",
         "build",
-        "checked lengths refused as Overflow, and run widths before their clamp records them",
+        "checked lengths refused as Overflow, and run widths before their clamp records them; the merge's positions and the entries' ranks index bounds-checked slices; a node's slot is projected only below its keys, an edge linked only as the plan's seam comparison with them admitted it, and the last node read only where the seam finds more than one",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::btree",
+        "initialize",
+        "the metadata's units: past the first by its own branch, within the arenas' or past them through the seam, and refused past the last by the match before the count advances by one",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::btree::cost",
+        "allocate_write",
+        "a node allocation's written bytes, three type sizes summed, evaluated in a constant by the engine, where a sum past a quantum fails to compile",
     ),
     (
         "crate::bounded::decode::construction::in_place::btree",
@@ -3378,42 +3999,203 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "symbolic key order, no offset",
     ),
     (
-        "crate::bounded::encoding",
-        "PreparationTerms::of",
-        "bound arithmetic of a preparation",
+        "crate::map",
+        "MapKey::partial_cmp",
+        "two keys' canonical order, no pointer",
     ),
     (
-        "crate::bounded::encoding",
-        "Shape::walk",
-        "the shape walk's counts, admitted and refused as Overflow",
+        "crate::map",
+        "MapKey::cmp",
+        "two keys' canonical order, no pointer",
     ),
+    (SHAPE, "levels", "bound arithmetic: merge levels of a count"),
     (
-        "crate::bounded::encoding",
-        "Shape::merged",
-        "the shape walk's counts",
-    ),
-    (
-        "crate::bounded::encoding",
-        "levels",
-        "bound arithmetic: merge levels of a count",
-    ),
-    (
-        "crate::bounded::encoding",
+        VALUES,
         "tree_height",
         "bound arithmetic: a tree's height for a count",
     ),
     (
-        "crate::bounded::encoding",
-        "Preparation::advance",
-        "an entry cursor's admitted node moves against those it states (a count, admitted in units), the instruction index, a map payload's start, the omitted gap bytes and the window part count (two per cursor), each checked and refused as Overflow, and the window arena's free parts against the pair it publishes, refused as PlanMismatch",
+        VALUES,
+        "tree_moves",
+        "bound arithmetic: twice a tree's height, at most a few dozen",
     ),
     (
-        "crate::bounded::encoding",
-        "window_pair",
-        "a cursor's two window part indices, checked and refused as Overflow before a safe slice range, no pointer",
+        VALUES,
+        "[T]::instruction",
+        "an element's index, one less than an instruction index past the head's, read through a bounds-checked get",
     ),
     (
-        "crate::bounded::encoding::values",
+        SHAPE,
+        "Measurement::frames",
+        "the measured depth, the larger of two counts",
+    ),
+    (
+        SHAPE,
+        "Measurement::open_map",
+        "bound arithmetic: the measured unordered nesting, the larger of two counts",
+    ),
+    (
+        SHAPE,
+        "Measurement::close_map",
+        "bound arithmetic: a closed map's measured counts, underflow refused as PlanMismatch",
+    ),
+    (
+        SHAPE,
+        "Measurement::text",
+        "bound composition of a measured text's normalization, overflow refused",
+    ),
+    (
+        "crate::bounded::encoding::preparation::dispatch",
+        "Preparation::dispatch",
+        "checked counts refused as Overflow, a window pair's room checked before its infallible push and refused as PlanMismatch, an inspection's nonzero count, no pointer",
+    ),
+    (
+        "crate::bounded::encoding::preparation::dispatch",
+        "Preparation::complete",
+        "the published length less the omitted gap bytes, underflow refused as PlanMismatch",
+    ),
+    (
+        "crate::bounded::encoding::preparation::dispatch",
+        "end_map",
+        "a map's yielded entries and its omitted gap bytes, checked and refused; a head's place in its gap, a widest head less the head written, compared with the plan's bytes through the seam and written through a bounds-checked slice",
+    ),
+    (
+        "crate::bounded::encoding::preparation::traversal",
+        "Preparation::drain_step",
+        "the normalized text's bytes copied, advanced by what a clamped append took, and an inspection's values left past the clamped count; no pointer",
+    ),
+    (
+        PREPARATION,
+        "Preparation::position",
+        "observation without a policy: the pending bytes, a staged quantum's and one slice's",
+    ),
+    (
+        "crate::bounded::encoding::owned::task",
+        "Prepare::initialize",
+        "the record's prefix: its own units and those the preparation's cell counts, overflow refused; the sum at their most is INIT_STEPS, past which the seam refuses another unit",
+    ),
+    (
+        "crate::bounded::encoding::owned::task",
+        "OwnedPrepared::is_empty",
+        "a published plan's length tested for none, no pointer",
+    ),
+    (
+        "crate::bounded::decode::comparison",
+        "KeyComparison::next_work",
+        "the next turn's admission bound, a count, no pointer; none for a position past the shorter key, where compare_step refuses the turn",
+    ),
+    (
+        "crate::bounded::decode::comparison",
+        "compare_step",
+        "two bytes' and two lengths' order, the comparison's result; the position is refused past the shorter key through the seam before it is subtracted, advances within the clamped window, and indexes slices bounds-checked",
+    ),
+    (
+        "crate::bounded::decode::comparison",
+        "comparison_bound",
+        "bound arithmetic of a key comparison",
+    ),
+    (
+        "crate::bounded::decode::initialization",
+        "macro_rules! init_parts",
+        "a part's end, overflow refused, and its units, the parent's less the part's start, underflow refused as PlanMismatch before the part's place is built in; both compared through the seam, and the parent's new count is at most the checked end",
+    ),
+    (
+        "crate::bounded::decode::initialization",
+        "macro_rules! in_place",
+        "the units past the parts, a count short of them refused as PlanMismatch before a field is chosen; the count left falls by one only when it is not zero, and the count written rises by one after its unit's write, below INIT_STEPS",
+    ),
+    (
+        "crate::bounded::decode::utf8",
+        "Utf8::step",
+        "the validated prefix the unchecked conversion relies on: one past the payload refused as PlanMismatch, its window clamped through the seam to what remains and its end's overflow refused, advanced only over a slice from_utf8 accepted",
+    ),
+    (
+        "crate::bounded::decode::string_cursor",
+        "StringDecoder::advance",
+        "a copy's window, clamped through the seam to what remains of the source and shortened to a scalar's boundary, never below its start; read through a bounds-checked slice, no pointer",
+    ),
+    (
+        "crate::bounded::decode::cursor::publication",
+        "ParserContinuation::publish_arena_step",
+        "the parts transferred, refused past the last through the seam, advanced by one after the part's write",
+    ),
+    (
+        "crate::bounded::decode::cursor::publication",
+        "PublishedArena::release_parts_step",
+        "the parts released, matched before the part is dropped and refused past the last, advanced by one after it",
+    ),
+    (
+        "crate::bounded::decode::construction::parse",
+        "Parse::initialize",
+        "the record's prefix: its own units and those the parser's cell counts, overflow refused; the sum at their most is INIT_STEPS, past which the seam refuses another unit",
+    ),
+    (
+        "crate::bounded::decode::header",
+        "HeaderCursor::step",
+        "a head's acquired bytes against its input's end, choosing the place charged; no pointer",
+    ),
+    (
+        "crate::bounded::decode::header",
+        "HeaderState::step",
+        "a head's acquired bytes, complete at the input's end or the bytes needed, advanced by one after a bounds-checked read; no pointer",
+    ),
+    (
+        "crate::bounded::decode::header",
+        "header_bound",
+        "bound composition of one head, at most ten values and eighteen bytes",
+    ),
+    (
+        "crate::bounded::decode::header",
+        "HeaderTerms::of",
+        "bound arithmetic: a head's bytes capped at its most",
+    ),
+    (
+        "crate::bounded::decode::header",
+        "heads_work",
+        "work composition of an input's heads, overflow refused",
+    ),
+    (
+        "crate::bounded::decode::string_cursor",
+        "StringTerms::of",
+        "bound composition of a string decode, overflow refused",
+    ),
+    (
+        "crate::bounded::decode::string_cursor",
+        "StringTerms::peak",
+        "bound composition of a string decode's peak, overflow refused",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::btree::cost",
+        "arena",
+        "the construction cost algebra, overflow None",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::btree::cost",
+        "cost",
+        "the construction cost algebra, overflow None",
+    ),
+    (
+        "crate::bounded::policy::record::codec",
+        "decode",
+        "a recorded word stream's codes checked, a malformed record refused as None; an identity's second word and the first unused one, each one past a fixed place in the slot's words, read through bounds-checked indexes, no pointer",
+    ),
+    (
+        "crate::bounded::policy::record::codec",
+        "encode",
+        "a refused answer's code, three more than a refusal's own, at most eleven, no pointer",
+    ),
+    (
+        "crate::bounded::encoding::preparation::fetch",
+        "fetch",
+        "an entry cursor's admitted node moves against those it states (a count, admitted in units), and the top cursor's index, checked and refused as PlanMismatch before the safe pair accessor",
+    ),
+    (
+        "crate::bounded::encoding::preparation::fetch",
+        "close_cursor",
+        "the top cursor's index, checked and refused as PlanMismatch before the safe pair accessor",
+    ),
+    (
+        VALUES,
         "CBOR::instruction",
         "the numeric profile: a negative argument above i64::MAX is out of range, no offset",
     ),
@@ -3453,74 +4235,79 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "a count of cleanup calls, observed without a policy",
     ),
     (
-        "crate::bounded::encoding",
-        "counted_complete",
-        "a counted map's declared count against its entries",
-    ),
-    (
-        "crate::bounded::encoding",
+        PREPARATION,
         "Preparation::plan_len",
         "a plan's length, checked",
     ),
     (
-        "crate::bounded::encoding",
-        "admit_stepped",
-        "an admission over a count",
-    ),
-    (
-        "crate::bounded::encoding",
+        OWNED,
         "Planned::custody",
         "a re-check of a prefix the calling step records",
     ),
     (
-        "crate::bounded::encoding",
+        OWNED,
         "Planned::remaining",
         "a count of cleanup calls, observed without a policy",
     ),
     (
-        "crate::bounded::encoding",
+        OWNED,
         "Planned::detail",
         "observation without a policy: the one plan observation its task and an owned writer read",
     ),
     (
-        "crate::bounded::encoding::dynamic",
+        DYNAMIC,
         "Dynamic::reclaim_remaining",
         "a count of cleanup calls",
     ),
     (
-        "crate::bounded::encoding::dynamic",
+        DYNAMIC,
         "Preparation::compact_child",
-        "the omitted gap bytes' checked subtraction, refused as PlanMismatch",
+        "the omitted gap bytes' checked subtraction, refused as PlanMismatch; the source and destination advance within the payload's end, compared through the seam, and move bytes through a bounds-checked slice",
+    ),
+    (
+        DYNAMIC,
+        "Preparation::dynamic_step",
+        "a measured key's length, underflow refused as PlanMismatch, and the gaps' start, overflow refused: read only through bounds-checked slices and get, and through the ArenaLength bound before truncation",
+    ),
+    (
+        DYNAMIC,
+        "Preparation::sort_map",
+        "the current and the previous key's index, each read only through a bounds-checked get",
     ),
     (
         "crate::bounded::encoding::permutation",
         "Permutation::step",
-        "the payload's length past its base and the output offsets, checked and refused",
+        "the payload's length past its base and the output offsets, checked and refused; cycle, probe and bitmap positions index the payload, the entries and the bitmap through bounds-checked slices, no pointer",
+    ),
+    (
+        "crate::bounded::text_cursor::ordering",
+        "Ordering::step",
+        "a run's positions and its digits' counters, each at most the run's parts, which fit u32 or are refused as Overflow; they index the characters and the scratch through bounds-checked slices, no pointer",
     ),
     (
         "crate::bounded::encoding::maps::order",
         "Order::step",
-        "the run width's checked doubling refused as Overflow",
+        "the run width's checked doubling refused as Overflow; a run's bounds are clamped through the seam to the entries that remain, and merge positions index the entries and the scratch through bounds-checked slices, no pointer",
     ),
 ];
 
 /// Every violation of the boundary rule in the crate at `census` under
-/// `exemptions`: a governed site of a shipped module whose own code holds
-/// `unsafe` that is outside the seam and not exempted, as `module:
-/// function:line: what`; any such site comparing a bound's raw limit, even
-/// exempted; an exemption with no reason; and an exemption whose module or
-/// function holds no such site (stale).
+/// `exemptions`: a governed site of a shipped module within an unsafe trust
+/// boundary ([`Census::tainted`]) that is outside the seam and not
+/// exempted, as `module: function:line: what`; any such site comparing a
+/// bound's raw limit, even exempted; an exemption with no reason; and an
+/// exemption whose module or function holds no such site (stale).
 fn boundary_violations(census: &Census, exemptions: &[(&str, &str, &str)]) -> Vec<String> {
     let mut violations = Vec::new();
     let mut used = vec![false; exemptions.len()];
     for (index, module) in census.modules.iter().enumerate() {
-        if census.test(index) || !census.holds_unsafe(index) {
+        if !census.shipped(index) || !census.tainted(index) {
             continue;
         }
         for site in &module.boundary_sites {
-            let exempt = exemptions.iter().position(|&(path, function, _)| {
-                path == module.path && (function == "*" || function == site.function)
-            });
+            let exempt = exemptions
+                .iter()
+                .position(|&(path, function, _)| path == module.path && function == site.function);
             if site.raw {
                 // An exemption covering the function has a site; it cannot
                 // excuse a bypass of the seam.
@@ -3552,17 +4339,48 @@ fn boundary_violations(census: &Census, exemptions: &[(&str, &str, &str)]) -> Ve
     violations
 }
 
-/// In every shipped module whose own code holds `unsafe`, each comparison
+/// In every shipped module within an unsafe trust boundary, each comparison
 /// and bound call goes through the seam or lies in a function exempted by
 /// name with its reason; no raw limit is compared; no exemption is stale
 /// ([`boundary_violations`]). P2: pointer arithmetic depends on data only
-/// through the boundary predicates the seam records.
+/// through the boundary predicates the seam records, wherever that data is
+/// written: the boundary is the privacy scope of the state the unsafe code
+/// relies on, not the files holding the keyword.
 #[test]
-fn every_boundary_in_an_unsafe_module_goes_through_the_seam() {
+fn every_boundary_in_an_unsafe_trust_boundary_goes_through_the_seam() {
     let census = census(Path::new(env!("CARGO_MANIFEST_DIR")));
     assert!(census.tree.faults.is_empty(), "{:#?}", census.tree.faults);
     let violations = boundary_violations(&census, BOUNDARY_EXEMPTIONS);
-    assert!(violations.is_empty(), "{violations:#?}");
+    assert!(
+        violations.is_empty(),
+        "{violations:#?}\nwhy each flagged module is in a trust boundary:\n{:#?}",
+        boundary_provenance(&census, &violations)
+    );
+}
+
+/// Each module some of `violations` name, with every reason it lies in an
+/// unsafe trust boundary ([`Census::taints`]): what the boundary rule's
+/// failure traces each site back to.
+fn boundary_provenance(census: &Census, violations: &[String]) -> BTreeMap<String, Vec<String>> {
+    census
+        .modules
+        .iter()
+        .enumerate()
+        .filter(|(_, module)| {
+            let prefix = format!("{}: ", module.path);
+            violations
+                .iter()
+                .any(|violation| violation.starts_with(&prefix))
+        })
+        .map(|(index, module)| {
+            let reasons = census
+                .taints(index)
+                .iter()
+                .map(|taint| census.shown(taint))
+                .collect();
+            (module.path.clone(), reasons)
+        })
+        .collect()
 }
 
 /// The boundary rule's pass and fail scenarios: in a module holding
@@ -3577,7 +4395,14 @@ fn every_boundary_in_an_unsafe_module_goes_through_the_seam() {
 /// naming no module fail; a `boundary!` comparison, in code or in a
 /// definition's body, a comparison in a constant or a `const` block, a clamp
 /// on a bound and on a local bound, an exempted call and a test-only
-/// comparison pass; a module holding no `unsafe` is out of scope.
+/// comparison pass. Plain arithmetic, assigning or not, and a length tested
+/// for equality, alone or within arithmetic, fail; an equality of a phase
+/// passes. Beyond the modules holding `unsafe`: a sibling module in the
+/// scope of a holder's `pub(super)` field is in its trust boundary, and its
+/// unwrapped comparison fails; a module holding no `unsafe` and in no such
+/// scope is out of scope. A holder's child compiled only under `cfg(kani)`,
+/// a verification harness, is not shipped and is out of scope; one gated on
+/// an ordinary feature is shipped, and its comparison fails.
 #[test]
 fn the_boundary_check_finds_every_unwrapped_site_and_nothing_else() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("boundary_census_tree");
@@ -3586,8 +4411,10 @@ fn the_boundary_check_finds_every_unwrapped_site_and_nothing_else() {
     }
     let src = root.join("src");
     fs::create_dir_all(&src).expect("the fixture tree is writable");
+    fs::create_dir_all(src.join("grouped")).expect("the fixture tree is writable");
+    fs::create_dir_all(src.join("engine")).expect("the fixture tree is writable");
     for (name, source) in [
-        ("lib.rs", "mod engine;\nmod safe;\n"),
+        ("lib.rs", "mod engine;\nmod safe;\nmod grouped;\n"),
         (
             "engine.rs",
             "pub unsafe fn raw() {}\n\
@@ -3611,9 +4438,38 @@ fn the_boundary_check_finds_every_unwrapped_site_and_nothing_else() {
              pub const fn runs(a: usize) -> usize { a.saturating_sub(1) }\n\
              pub struct S;\n\
              impl S { pub fn exempted(a: usize) -> usize { a.max(4) } }\n\
-             impl S { pub fn owned(a: usize) -> usize { a.max(2) } }\n",
+             impl S { pub fn owned(a: usize) -> usize { a.max(2) } }\n\
+             pub fn whole(a: &[u8], b: usize) -> bool { a.len() == b }\n\
+             pub fn spent(a: usize) -> usize { let mut a = a; a -= 1; a * 2 }\n\
+             pub fn phase(a: Phase) -> bool { a == Phase::Done }\n\
+             pub fn headed(a: &[u8], b: usize) -> bool { b == a.len() as usize + 1 }\n\
+             #[cfg(kani)]\n\
+             mod proofs;\n\
+             #[cfg(feature = \"gated\")]\n\
+             mod gated;\n",
+        ),
+        // A verification harness `cargo kani` alone compiles is not shipped;
+        // a module gated on an ordinary feature is.
+        (
+            "engine/proofs.rs",
+            "pub fn holds(a: usize) -> bool { a < 2 }\n",
+        ),
+        (
+            "engine/gated.rs",
+            "pub fn fits(a: usize) -> bool { a < 2 }\n",
         ),
         ("safe.rs", "pub fn ignored(a: usize) -> bool { a < 2 }\n"),
+        // A holder whose field its parent's other children can write, a
+        // sibling comparing what that state could hold, and the parent.
+        ("grouped.rs", "mod core;\nmod window;\n"),
+        (
+            "grouped/core.rs",
+            "pub unsafe fn raw() {}\npub(super) struct Pair { pub(super) len: usize }\n",
+        ),
+        (
+            "grouped/window.rs",
+            "pub fn fits(a: usize) -> bool { a < 4 }\n",
+        ),
     ] {
         fs::write(src.join(name), source).expect("the fixture tree is writable");
     }
@@ -3642,13 +4498,21 @@ fn the_boundary_check_finds_every_unwrapped_site_and_nothing_else() {
         vec![
             "crate::engine: compared:2: <".to_string(),
             "crate::engine: bypass:5: a raw limit compared (<)".to_string(),
+            "crate::engine: clamped:9: +".to_string(),
             "crate::engine: macroed:13: checked_add".to_string(),
             "crate::engine: guarded:14: <".to_string(),
             "crate::engine: opaque:15: places!: arguments not expressions".to_string(),
-            "crate::engine: <item>:16: >".to_string(),
-            "crate::engine: <item>:16: saturating_sub".to_string(),
+            "crate::engine: macro_rules! step:16: >".to_string(),
+            "crate::engine: macro_rules! step:16: saturating_sub".to_string(),
             "crate::engine: runs:19: saturating_sub".to_string(),
             "crate::engine: S::exempted:21: max".to_string(),
+            "crate::engine: whole:23: ==".to_string(),
+            "crate::engine: spent:24: -=".to_string(),
+            "crate::engine: spent:24: *".to_string(),
+            "crate::engine: headed:26: ==".to_string(),
+            "crate::engine: headed:26: +".to_string(),
+            "crate::engine::gated: fits:1: <".to_string(),
+            "crate::grouped::window: fits:1: <".to_string(),
             "crate::engine: reasonless: an exemption without a reason".to_string(),
             "crate::engine: gone: a stale exemption, no site".to_string(),
             "crate::other: anything: a stale exemption, no site".to_string(),
@@ -4189,9 +5053,12 @@ const PANICKING: &[&str] = &[
     "panic",
     "assert",
     "assert_eq",
+    "assert_ne",
     "unwrap",
     "expect",
     "unreachable",
+    "todo",
+    "unimplemented",
 ];
 
 /// Every function of the construction cost algebra under `root`
@@ -4746,14 +5613,41 @@ fn the_checker_check_finds_every_checker_cfg_and_nothing_else() {
     ));
 }
 
-/// The files the window-custody rules read, relative to the crate root: the
-/// obligation and acquisition capabilities, the preparation and its window
-/// arena, the bucket traversal, and the storage engine.
-const WINDOW_FILES: [&str; 4] = [
-    "src/bounded.rs",
-    "src/bounded/encoding.rs",
-    "src/bounded/encoding/buckets.rs",
-    "src/bounded/decode/storage.rs",
+/// What a file read by the window-custody rules holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowRole {
+    /// The obligation and acquisition capabilities: `Retained`'s rules.
+    Capabilities,
+    /// The window custody: the window arena, the preparation that owns it,
+    /// and every module of the preparation that names a part or reaches the
+    /// arena. Its rules hold jointly over these files.
+    Custody,
+    /// Code that must not name a window part: the bucket traversal and the
+    /// storage engine.
+    Foreign,
+}
+
+/// The files the window-custody rules read, relative to the crate root, each
+/// with its role.
+const WINDOW_FILES: [(&str, WindowRole); 9] = [
+    ("src/bounded.rs", WindowRole::Capabilities),
+    ("src/bounded/encoding/window.rs", WindowRole::Custody),
+    ("src/bounded/encoding/preparation.rs", WindowRole::Custody),
+    (
+        "src/bounded/encoding/preparation/cleanup.rs",
+        WindowRole::Custody,
+    ),
+    (
+        "src/bounded/encoding/preparation/dispatch.rs",
+        WindowRole::Custody,
+    ),
+    (
+        "src/bounded/encoding/preparation/fetch.rs",
+        WindowRole::Custody,
+    ),
+    ("src/bounded/encoding/bounds/terms.rs", WindowRole::Custody),
+    ("src/bounded/encoding/buckets.rs", WindowRole::Foreign),
+    ("src/bounded/decode/storage.rs", WindowRole::Foreign),
 ];
 
 /// The names of the removed parallel acquisition arena and its position.
@@ -4931,24 +5825,23 @@ impl<'ast> Visit<'ast> for WindowSites<'_> {
 /// ([`WINDOW_FILES`], test-only items excluded), sorted, as `file: what`:
 ///
 /// - the preparation holds exactly one window arena (one `Preparation`
-///   field whose type names `WindowPart`), and no shipped item names the
-///   removed parallel acquisition arena ([`WINDOW_ARENA_REMOVED`]);
+///   field whose type names `WindowPart`), defined in exactly one custody
+///   file, and no shipped item names the removed parallel acquisition arena
+///   ([`WINDOW_ARENA_REMOVED`]);
 /// - `Retained` holds no acquisition and has no acquisition-end authority:
 ///   no field naming `Acquisition`, none of [`RETAINED_END_METHODS`], no
 ///   method naming `end` or `Acquisition`;
 /// - a window part moves only as a whole typed element: no shipped function
-///   of the preparation naming `WindowPart` names a raw move
+///   of the custody naming `WindowPart` names a raw move
 ///   ([`WINDOW_RAW_MOVES`]), no `unsafe` block reaches the window arena, and
-///   neither the bucket traversal nor the storage engine names `WindowPart`;
-/// - `BucketWalk` stores no `WindowPart`: its acquisition and credit are its
-///   own fields;
-/// - one pair-indexing implementation: [`WINDOW_PAIR`] is the one function
-///   naming `WindowPart` that splits a slice, and no other function indexes
-///   the window arena ([`WindowSites`]).
+///   no foreign file names `WindowPart`;
+/// - one pair-indexing implementation across the custody: [`WINDOW_PAIR`] is
+///   the one function naming `WindowPart` that splits a slice, and no other
+///   function indexes the window arena ([`WindowSites`]).
 fn window_custody_violations(root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     let mut parsed = Vec::new();
-    for shown in WINDOW_FILES {
+    for (shown, role) in WINDOW_FILES {
         let source = match fs::read_to_string(root.join(shown)) {
             Ok(source) => source,
             Err(error) => {
@@ -4957,11 +5850,12 @@ fn window_custody_violations(root: &Path) -> Vec<String> {
             }
         };
         match syn::parse_file(&source) {
-            Ok(syntax) => parsed.push((shown, syntax)),
+            Ok(syntax) => parsed.push((shown, role, syntax)),
             Err(error) => violations.push(format!("{shown}: does not parse: {error}")),
         }
     }
-    for (shown, syntax) in &parsed {
+    let mut custody = CustodyFacts::default();
+    for (shown, role, syntax) in &parsed {
         let items = shipped_items(&syntax.items);
         for item in &items {
             for name in WINDOW_ARENA_REMOVED {
@@ -4973,12 +5867,12 @@ fn window_custody_violations(root: &Path) -> Vec<String> {
                 }
             }
         }
-        match *shown {
-            "src/bounded.rs" => retained_violations(shown, &items, &mut violations),
-            "src/bounded/encoding.rs" => {
-                preparation_violations(shown, &syntax.items, &items, &mut violations);
+        match role {
+            WindowRole::Capabilities => retained_violations(shown, &items, &mut violations),
+            WindowRole::Custody => {
+                custody_violations(shown, &syntax.items, &items, &mut custody, &mut violations);
             }
-            _ => {
+            WindowRole::Foreign => {
                 for item in &items {
                     if names(item.to_token_stream(), "WindowPart") {
                         violations.push(format!(
@@ -4990,8 +5884,37 @@ fn window_custody_violations(root: &Path) -> Vec<String> {
             }
         }
     }
+    if custody.preparations.len() != 1 {
+        violations.push(format!(
+            "window custody: Preparation defined in {:?}, not one file",
+            custody.preparations
+        ));
+    }
+    let splitting: Vec<&str> = custody
+        .splitting
+        .iter()
+        .map(|(_, name)| name.as_str())
+        .collect();
+    if splitting != [WINDOW_PAIR] {
+        let shown: Vec<String> = custody
+            .splitting
+            .iter()
+            .map(|(file, name)| format!("{file}: {name}"))
+            .collect();
+        violations.push(format!(
+            "window custody: window pair indexing in {shown:?}, not {WINDOW_PAIR} alone"
+        ));
+    }
     violations.sort();
     violations
+}
+
+/// What the custody files hold jointly: the files defining `Preparation`,
+/// and every function naming `WindowPart` that splits a slice, by file.
+#[derive(Default)]
+struct CustodyFacts {
+    preparations: Vec<String>,
+    splitting: Vec<(String, String)>,
 }
 
 /// The `Retained` rules of [`window_custody_violations`].
@@ -5046,58 +5969,40 @@ fn retained_violations(shown: &str, items: &[&Item], violations: &mut Vec<String
     }
 }
 
-/// The preparation rules of [`window_custody_violations`].
-fn preparation_violations(
+/// The custody rules of [`window_custody_violations`] over one custody file,
+/// `shown`; what holds jointly over the custody is gathered into `custody`.
+fn custody_violations(
     shown: &str,
     all: &[Item],
     items: &[&Item],
+    custody: &mut CustodyFacts,
     violations: &mut Vec<String>,
 ) {
-    match shipped_struct(items, "Preparation") {
-        Some(structure) => {
-            let arenas: Vec<_> = structure
-                .fields
-                .iter()
-                .filter(|field| names(field.ty.to_token_stream(), "WindowPart"))
-                .collect();
-            if arenas.len() != 1 {
-                violations.push(format!(
-                    "{shown}: Preparation: {} window arenas, not one",
-                    arenas.len()
-                ));
-            } else if arenas[0]
-                .ident
-                .as_ref()
-                .is_none_or(|name| name != "windows")
-                || arenas[0].ty.to_token_stream().to_string()
-                    != "Storage < WindowPart < O > , P , O >"
-            {
-                violations.push(format!(
-                    "{shown}: Preparation must own exactly windows: Storage<WindowPart<O>, P, O>"
-                ));
-            }
+    if let Some(structure) = shipped_struct(items, "Preparation") {
+        custody.preparations.push(shown.to_string());
+        let arenas: Vec<_> = structure
+            .fields
+            .iter()
+            .filter(|field| names(field.ty.to_token_stream(), "WindowPart"))
+            .collect();
+        if arenas.len() != 1 {
+            violations.push(format!(
+                "{shown}: Preparation: {} window arenas, not one",
+                arenas.len()
+            ));
+        } else if arenas[0]
+            .ident
+            .as_ref()
+            .is_none_or(|name| name != "windows")
+            || arenas[0].ty.to_token_stream().to_string() != "Storage < WindowPart < O > , P , O >"
+        {
+            violations.push(format!(
+                "{shown}: Preparation must own exactly windows: Storage<WindowPart<O>, P, O>"
+            ));
         }
-        None => violations.push(format!("{shown}: Preparation: not found")),
-    }
-    match shipped_struct(items, "BucketWalk") {
-        Some(structure) => {
-            for field in &structure.fields {
-                if names(field.ty.to_token_stream(), "WindowPart") {
-                    let field = field
-                        .ident
-                        .as_ref()
-                        .map_or_else(|| "<unnamed>".to_string(), ToString::to_string);
-                    violations.push(format!(
-                        "{shown}: BucketWalk: stores WindowPart in `{field}`"
-                    ));
-                }
-            }
-        }
-        None => violations.push(format!("{shown}: BucketWalk: not found")),
     }
     let mut fns = Vec::new();
     collect_fns(all, &mut fns);
-    let mut splitting = Vec::new();
     for (signature, block) in fns {
         let name = signature.ident.to_string();
         let tokens = quote::quote!(#signature #block);
@@ -5110,7 +6015,7 @@ fn preparation_violations(
                 violations.push(format!("{shown}: {name}: moves a window part by `{raw}`"));
             }
             if names(block.to_token_stream(), "split_at_mut") {
-                splitting.push(name.clone());
+                custody.splitting.push((shown.to_string(), name.clone()));
             }
         }
         if name == WINDOW_PAIR {
@@ -5128,11 +6033,6 @@ fn preparation_violations(
                 .map(|site| format!("{shown}: {site}")),
         );
     }
-    if splitting != [WINDOW_PAIR] {
-        violations.push(format!(
-            "{shown}: window pair indexing in {splitting:?}, not {WINDOW_PAIR} alone"
-        ));
-    }
 }
 
 /// The window custody's structure holds in this crate
@@ -5147,20 +6047,26 @@ fn window_custody_has_one_arena_one_pair_accessor_and_no_retained_end() {
 
 /// The window rules' pass and fail scenarios: a second window arena, the
 /// removed arena's name, an acquisition in `Retained`, a removed end method
-/// and an end call in its impl, a `WindowPart` in `BucketWalk`, in the
-/// bucket traversal and in the storage engine, a second slice-splitting pair
-/// accessor, arena indexing outside the accessor and an unsafe block
-/// reaching the arena, and a `MaybeUninit` part all fail; the arena's slice
-/// passed to the accessor, a plain obligation method, and test-only items
-/// pass.
+/// and an end call in its impl, a `WindowPart` in the bucket traversal and
+/// in the storage engine, a second slice-splitting pair accessor in another
+/// custody file, a `Preparation` defined in two custody files, arena
+/// indexing outside the accessor and an unsafe block reaching the arena,
+/// and a `MaybeUninit` part all fail; the arena's slice passed to the
+/// accessor, a plain obligation method, an empty custody file and test-only
+/// items pass.
 #[test]
 fn the_window_check_finds_every_structural_violation_and_nothing_else() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("window_census_tree");
     if root.exists() {
         fs::remove_dir_all(&root).expect("the previous fixture tree is removable");
     }
-    fs::create_dir_all(root.join("src/bounded/encoding")).expect("the fixture tree is writable");
-    fs::create_dir_all(root.join("src/bounded/decode")).expect("the fixture tree is writable");
+    for directory in [
+        "src/bounded/encoding/preparation",
+        "src/bounded/encoding/bounds",
+        "src/bounded/decode",
+    ] {
+        fs::create_dir_all(root.join(directory)).expect("the fixture tree is writable");
+    }
     for (name, source) in [
         (
             "src/bounded.rs",
@@ -5174,11 +6080,13 @@ fn the_window_check_finds_every_structural_violation_and_nothing_else() {
              mod checks { impl super::Retained<()> { fn end_settled(self) {} } }\n",
         ),
         (
-            "src/bounded/encoding.rs",
+            "src/bounded/encoding/window.rs",
             "enum WindowPart<O> { Acquisition(Option<O>), Credit(Option<O>) }\n\
-             pub struct Preparation<O> { windows: Storage<WindowPart<O>>, window_acquisitions: Storage<Option<O>>, spare: Storage<WindowPart<O>> }\n\
-             struct BucketWalk<O> { part: WindowPart<O> }\n\
-             fn window_pair<O>(parts: &mut [WindowPart<O>], cursor: usize) { let (a, b) = parts.split_at_mut(cursor); }\n\
+             fn window_pair<O>(parts: &mut [WindowPart<O>], cursor: usize) { let (a, b) = parts.split_at_mut(cursor); }\n",
+        ),
+        (
+            "src/bounded/encoding/preparation.rs",
+            "pub struct Preparation<O> { windows: Storage<WindowPart<O>>, window_acquisitions: Storage<Option<O>>, spare: Storage<WindowPart<O>> }\n\
              fn other_pair<O>(parts: &mut [WindowPart<O>]) { parts.split_at_mut(1); }\n\
              fn advance<O>(windows: &mut Spare<WindowPart<O>>) {\n\
              \x20   window_pair(windows.as_mut_slice(), 0);\n\
@@ -5190,6 +6098,13 @@ fn the_window_check_finds_every_structural_violation_and_nothing_else() {
              #[cfg(test)]\n\
              mod tests { fn probe(windows: &mut [u8]) { windows[0] = 1; } }\n",
         ),
+        (
+            "src/bounded/encoding/preparation/cleanup.rs",
+            "pub struct Preparation<O> { windows: Storage<WindowPart<O>, P, O> }\n",
+        ),
+        ("src/bounded/encoding/preparation/dispatch.rs", ""),
+        ("src/bounded/encoding/preparation/fetch.rs", ""),
+        ("src/bounded/encoding/bounds/terms.rs", ""),
         (
             "src/bounded/encoding/buckets.rs",
             "pub struct BucketCursor<'c, O> { part: &'c mut WindowPart<O> }\n",
@@ -5208,17 +6123,25 @@ fn the_window_check_finds_every_structural_violation_and_nothing_else() {
         "src/bounded.rs: Retained: holds an acquisition in `acquisition`".to_string(),
         "src/bounded.rs: Retained::absorbing: an acquisition-end method".to_string(),
         "src/bounded.rs: Retained::settle: ends an acquisition".to_string(),
-        "src/bounded/encoding.rs: Preparation: names the removed arena's `window_acquisitions`"
+        "src/bounded/encoding/preparation.rs: Preparation: names the removed arena's \
+         `window_acquisitions`"
             .to_string(),
-        "src/bounded/encoding.rs: Preparation: 2 window arenas, not one".to_string(),
-        "src/bounded/encoding.rs: BucketWalk: stores WindowPart in `part`".to_string(),
-        "src/bounded/encoding.rs: advance:8: indexes the window arena by `as_slice` outside window_pair"
+        "src/bounded/encoding/preparation.rs: Preparation: 2 window arenas, not one".to_string(),
+        "src/bounded/encoding/preparation.rs: advance:5: indexes the window arena by `as_slice` \
+         outside window_pair"
             .to_string(),
-        "src/bounded/encoding.rs: advance:9: indexes the window arena by `last_mut` outside window_pair"
+        "src/bounded/encoding/preparation.rs: advance:6: indexes the window arena by `last_mut` \
+         outside window_pair"
             .to_string(),
-        "src/bounded/encoding.rs: advance:10: an unsafe block reaches the window arena".to_string(),
-        "src/bounded/encoding.rs: moved: moves a window part by `MaybeUninit`".to_string(),
-        "src/bounded/encoding.rs: window pair indexing in [\"window_pair\", \"other_pair\"], not window_pair alone"
+        "src/bounded/encoding/preparation.rs: advance:7: an unsafe block reaches the window arena"
+            .to_string(),
+        "src/bounded/encoding/preparation.rs: moved: moves a window part by `MaybeUninit`"
+            .to_string(),
+        "window custody: Preparation defined in [\"src/bounded/encoding/preparation.rs\", \
+         \"src/bounded/encoding/preparation/cleanup.rs\"], not one file"
+            .to_string(),
+        "window custody: window pair indexing in [\"src/bounded/encoding/window.rs: window_pair\", \
+         \"src/bounded/encoding/preparation.rs: other_pair\"], not window_pair alone"
             .to_string(),
         "src/bounded/encoding/buckets.rs: BucketCursor: names WindowPart".to_string(),
         "src/bounded/decode/storage.rs: relocate_part: names WindowPart".to_string(),
@@ -5283,6 +6206,114 @@ fn only_ignoring_under_miri_is_not_a_divergence() {
             "cfg_attr(miri , allow (unused))".to_string(),
             "cfg!(miri)".to_string(),
         ])
+    );
+}
+
+/// The trust boundary follows the state a holder exposes: a `pub(super)`
+/// field and a `pub(in path)` enum of a module holding `unsafe` taint every
+/// module of the scope they name, its parent and its siblings, each taint
+/// traced to its declaration; a `pub` field, a test-only `pub(crate)` field,
+/// a field of no visibility and a `pub(crate)` enum of no variants, which
+/// has no value to construct, taint nothing beyond the holder, so the crate
+/// root and the module outside the scope are clean; and a visibility naming
+/// no module of the crate is a fault.
+#[test]
+fn the_trust_boundary_follows_restricted_exposures_and_nothing_else() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("exposure_census_tree");
+    if root.exists() {
+        fs::remove_dir_all(&root).expect("the previous fixture tree is removable");
+    }
+    let src = root.join("src");
+    fs::create_dir_all(src.join("engine")).expect("the fixture tree is writable");
+    for (name, source) in [
+        ("lib.rs", "mod engine;\nmod outside;\n"),
+        ("engine.rs", "mod core;\nmod window;\nmod cursor;\n"),
+        (
+            "engine/core.rs",
+            "pub fn read(p: *const u8) -> u8 { unsafe { *p } }\n\
+             pub(super) struct Pair { pub(super) len: usize, hidden: usize }\n\
+             pub struct Public { pub value: usize }\n\
+             #[cfg(test)]\n\
+             pub(crate) struct Probe { pub(crate) value: usize }\n\
+             pub(crate) enum Family {}\n",
+        ),
+        ("engine/window.rs", "pub fn pair() -> usize { 1 }\n"),
+        (
+            "engine/cursor.rs",
+            "pub fn read(p: *const u8) -> u8 { unsafe { *p } }\n\
+             pub(in crate::engine) enum Entry { Slot(usize) }\n",
+        ),
+        ("outside.rs", "pub fn apart() -> usize { 2 }\n"),
+    ] {
+        fs::write(src.join(name), source).expect("the fixture tree is writable");
+    }
+    let scanned = census(&root);
+    assert!(scanned.tree.faults.is_empty(), "{:#?}", scanned.tree.faults);
+    let tainted: Vec<(String, bool)> = scanned
+        .modules
+        .iter()
+        .enumerate()
+        .map(|(index, module)| (module.path.clone(), scanned.tainted(index)))
+        .collect();
+    assert_eq!(
+        tainted,
+        vec![
+            ("crate".to_string(), false),
+            ("crate::engine".to_string(), true),
+            ("crate::engine::core".to_string(), true),
+            ("crate::engine::window".to_string(), true),
+            ("crate::engine::cursor".to_string(), true),
+            ("crate::outside".to_string(), false),
+        ]
+    );
+    let exposed = |path: &str| {
+        scanned
+            .modules
+            .iter()
+            .find(|module| module.path == path)
+            .map(|module| module.exposures.clone())
+            .unwrap_or_else(|| panic!("the census has no module {path}"))
+    };
+    assert_eq!(
+        exposed("crate::engine::core"),
+        vec![("crate::engine".to_string(), 2)]
+    );
+    assert_eq!(
+        exposed("crate::engine::cursor"),
+        vec![("crate::engine".to_string(), 2)]
+    );
+    // A sibling of the holders is in their boundary for exactly the two
+    // declarations that expose state to its scope, each traced to its line.
+    let window = scanned
+        .modules
+        .iter()
+        .position(|module| module.path == "crate::engine::window")
+        .expect("the census has the window module");
+    assert_eq!(
+        scanned
+            .taints(window)
+            .iter()
+            .map(|taint| scanned.shown(taint))
+            .collect::<Vec<_>>(),
+        vec![
+            "src/engine/core.rs:2: crate::engine::core exposes its state to `crate::engine`"
+                .to_string(),
+            "src/engine/cursor.rs:2: crate::engine::cursor exposes its state to `crate::engine`"
+                .to_string(),
+        ]
+    );
+    // A visibility naming no module of the crate.
+    fs::write(
+        src.join("outside.rs"),
+        "pub fn apart() -> usize { 2 }\npub struct Lost { pub(in other::path) value: usize }\n",
+    )
+    .expect("the fixture tree is writable");
+    assert_eq!(
+        census(&root).tree.faults,
+        vec![
+            "src/outside.rs: crate::outside: `pub(in other :: path)` names no module of the crate"
+                .to_string()
+        ]
     );
 }
 

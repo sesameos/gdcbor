@@ -34,8 +34,15 @@
 //! - a text, and both edges of the ASCII range (U+007F, the last code point
 //!   an ASCII text holds, and U+0080, the first it refuses), so an ASCII
 //!   rule rendered one too narrow or one too wide admits an item its
-//!   decoder refuses, or the reverse; a byte string, an empty and a nonempty
-//!   array, an empty map;
+//!   decoder refuses, or the reverse; the edges of the ruled-text fixture's
+//!   rule (`RuledText`, `tests/correspondence.rs`'s `Handle`): each of its
+//!   ranges' edge code points (`-`, `0`, `9`, `a`, `z` through the texts
+//!   above and the hyphen) and the code point just past each edge, the empty
+//!   text below its least length, a text at its greatest length and one a
+//!   byte past it, so a class or a bound rendered one too narrow or one too
+//!   wide, or a metacharacter left unescaped, admits an item its decoder
+//!   refuses, or the reverse; a byte string, an empty and a nonempty array,
+//!   an empty map;
 //! - a tagged item under a tag no fixture names (`2`, a bignum's, around a
 //!   byte string) and under one (`1`, around an integer).
 //!
@@ -92,7 +99,9 @@
 //!     not with an independent oracle. Its own tests are the type's
 //!     (`tests/stabilized_text.rs`). An ASCII text (`AsciiText`) has a rule:
 //!     its class, U+0000 to U+007F, is the range's definition, not a table,
-//!     and the validator's regular-expression engine checks it.
+//!     and the validator's regular-expression engine checks it. So has a
+//!     ruled text (`RuledText`): its class is its rule's declared ranges,
+//!     its length bounds a `.size`, each the rule's definition.
 //! - Mutations more than one level below a sample: the domain stops at one
 //!   nested level ([`mutations`]). A rule is generated per type, independent
 //!   of where the type occurs: `Cddl::cddl` takes only the rules being
@@ -162,6 +171,16 @@ fn kinds() -> Vec<(&'static str, CBOR)> {
         ("a text", CBOR::from("t")),
         ("the last ASCII text", CBOR::from("\u{7F}")),
         ("the first non-ASCII text", CBOR::from("\u{80}")),
+        ("the empty text", CBOR::from("")),
+        ("a four-byte text", CBOR::from("a-9z")),
+        ("a five-byte text", CBOR::from("a-9za")),
+        ("a hyphen", CBOR::from("-")),
+        ("U+002C, below the hyphen", CBOR::from(",")),
+        ("U+002E, above the hyphen", CBOR::from(".")),
+        ("U+002F, below the digits", CBOR::from("/")),
+        ("U+003A, above the digits", CBOR::from(":")),
+        ("U+0060, below the lowercase letters", CBOR::from("`")),
+        ("U+007B, above the lowercase letters", CBOR::from("{")),
         ("a byte string", CBOR::to_byte_string([1u8])),
         ("an empty array", CBOR::from(Vec::<CBOR>::new())),
         ("an array", CBOR::from(vec![CBOR::from(0u64)])),

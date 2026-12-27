@@ -21,9 +21,13 @@
 //! deterministic. Cleanup ([`Releasing::reclaim`]) never takes the flag: it
 //! is never refused for either level's lifetime ceilings, and the group
 //! counts it apart, never refusing, each quantity one wait-free addition.
-//! Synchronous [`Serialization`] waits at this admission boundary instead of
-//! exposing contention to its caller. It never restarts the codec or replenishes
-//! lifetime authorization while waiting.
+//! The one-call [`Serialization::encode`] and [`Serialization::decode`] wait at
+//! this admission boundary instead of exposing contention to their caller. The
+//! retained [`Encoding`] and [`Decoding`] continuations report it as
+//! [`Progress::Suspended`] and retain the pending admission. Neither form
+//! restarts the codec or replenishes lifetime authorization: each resume grants
+//! only a fresh scheduler turn of the fixed quantum under the scope's unchanged
+//! ceilings, and a continuation may move to another thread between resumes.
 //! A terminal policy ([`super::TerminalAllocator`]) admits every
 //! unit as cleanup of its permit's operation and group, counted the same
 //! way, so a scope drained after its scheduler has gone is still counted.
@@ -53,7 +57,10 @@ use super::{
 use crate::sync::{AtomicBool, AtomicU64, Ordering};
 
 mod codec;
-pub use codec::{Decodable, Decoded, Encoded, Serialization, Usage};
+pub use codec::{
+    BorrowedDecoded, BorrowedDecoding, Decodable, Decoded, Decoding, Encoded, Encoding, Inspected,
+    Progress, Serialization, Usage,
+};
 
 /// The state every operation of a group shares: its ceilings, its committed
 /// foreground totals, its cleanup totals, and its live storage.
@@ -271,6 +278,20 @@ impl Governor {
         self.serialization(ceilings).decode(input)
     }
 
+    /// Decode without copying the caller's immutable frame. The result
+    /// owns its construction records and borrows the frame until release.
+    ///
+    /// # Errors
+    /// As for [`Self::decode`], with admission for the borrow record in
+    /// place of the input buffer and copy work.
+    pub fn decode_borrowed<'input, T: Decodable>(
+        &self,
+        input: &'input [u8],
+        ceilings: Ceilings,
+    ) -> Result<BorrowedDecoded<'input, T>, super::decode::DecodeError<LimitRefusal>> {
+        self.serialization(ceilings).decode_borrowed(input)
+    }
+
     /// A group under `ceilings`, nothing admitted. The one allocation of
     /// the group's shared state belongs to its setup.
     pub fn new(ceilings: Ceilings) -> Self {
@@ -485,6 +506,14 @@ impl OperationBudget {
     #[cfg(feature = "std")]
     pub fn deadline(&mut self, at: Option<std::time::Instant>) {
         self.deadline = at;
+    }
+
+    /// Move the foreground deadline to the earlier of the current one and
+    /// `at`: a serialization scope's deadline only tightens. Cleanup is never
+    /// refused for it.
+    #[cfg(feature = "std")]
+    pub(crate) fn tighten_deadline(&mut self, at: std::time::Instant) {
+        self.deadline = Some(self.deadline.map_or(at, |current| current.min(at)));
     }
 
     /// The authority to cancel this operation alone, from any thread.

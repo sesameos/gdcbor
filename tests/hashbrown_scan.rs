@@ -1,6 +1,6 @@
 #![cfg(feature = "hashbrown")]
 
-use dcbor::bounded::encoding::buckets::{BucketCursor, BucketPosition, BucketStep, Buckets};
+use dcbor::bounded::encoding::buckets::{BucketEnumeration, BucketStep, Buckets};
 use dcbor::bounded::*;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -37,7 +37,7 @@ fn last_occupied(map: &Colliding) -> usize {
 
 /// A map whose table keeps the controls of 1023 erased entries beside its
 /// one live entry, the last inserted. The engine's one bucket traversal
-/// ([`BucketCursor`]) inspects bucket controls in windows of
+/// ([`BucketEnumeration`]) inspects bucket controls in windows of
 /// [`encoding::BUCKET_WINDOW`], each admitted once before it is inspected,
 /// from the first bucket until the map's declared entries are yielded:
 /// every control before the live entry is charged, erased ones included,
@@ -97,25 +97,23 @@ fn erased_controls_before_the_last_entry_remain_in_the_scan_bound() {
     let table: &dyn Buckets = &map;
     let windows = last / controls + 1;
     let mut limits = Limits::unlimited();
-    let owner = limits.owner().expect("an ordinary owner");
-    let (mut position, mut window, mut acquisition) = (BucketPosition::new(), None, None);
-    let mut cursor = BucketCursor::new(&mut position, &mut window, &mut acquisition);
+    let mut enumeration = BucketEnumeration::new(limits.owner().expect("an ordinary owner"));
     for _ in 1..windows {
         assert!(matches!(
-            cursor.step(table, &owner, &mut limits),
+            enumeration.step(table, &mut limits),
             Ok(BucketStep::Vacant { .. })
         ));
     }
     assert!(matches!(
-        cursor.step(table, &owner, &mut limits),
+        enumeration.step(table, &mut limits),
         Ok(BucketStep::Entry { index, .. }) if index == last
     ));
     assert!(matches!(
-        cursor.step(table, &owner, &mut limits),
+        enumeration.step(table, &mut limits),
         Ok(BucketStep::Complete)
     ));
     assert_eq!(
-        cursor.position(),
+        enumeration.position().index(),
         last + 1,
         "the traversal scanned the tail"
     );
@@ -156,11 +154,9 @@ fn erased_controls_before_the_last_entry_remain_in_the_scan_bound() {
         (0, 0, 0)
     );
     let mut limits = Limits::unlimited();
-    let owner = limits.owner().expect("an ordinary owner");
-    let (mut position, mut window, mut acquisition) = (BucketPosition::new(), None, None);
-    let mut cursor = BucketCursor::new(&mut position, &mut window, &mut acquisition);
+    let mut enumeration = BucketEnumeration::new(limits.owner().expect("an ordinary owner"));
     assert!(matches!(
-        cursor.step(&empty as &dyn Buckets, &owner, &mut limits),
+        enumeration.step(&empty as &dyn Buckets, &mut limits),
         Ok(BucketStep::Complete)
     ));
     assert_eq!(

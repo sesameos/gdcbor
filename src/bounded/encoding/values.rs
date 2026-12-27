@@ -1,5 +1,43 @@
-use super::*;
-use crate::{CBOR, CBORCase, Date, Simple};
+//! The crate's own schemas: numbers, simple values, texts, byte strings,
+//! arrays, pointers, options, tags, trees, hash tables, symbolic values and
+//! dates, and the one tree cursor every tree an entry source walks shares.
+import_stdlib!();
+
+#[cfg(any(feature = "hashbrown", feature = "custom-std-collections"))]
+use super::buckets;
+use super::schema::{CursorSlot, Entries, EntryStep, Instruction, Schema, TransferableSchema};
+use crate::bounded::decode::construction::in_place::{StableBox, StableOption};
+use crate::bounded::{Allocator, Argument, MajorType, NULL, integer};
+use crate::float::{Numeric, convert_f16, convert_f32, convert_f64};
+use crate::{ByteString, CBOR, CBORCase, Date, Simple};
+use half::f16;
+#[cfg(feature = "custom-std-collections")]
+use std::collections::btree_map::SteppedCursorStep;
+
+/// The height of a standard-library B-tree of `len` entries, at most: every
+/// node but the root holds at least `B - 1 = 5` entries
+/// (`alloc::collections::btree::map::MIN_LEN`, a private constant of the
+/// standard library this bound restates, checked against the standard
+/// library's node layout in `bounded::tests`), so `h` levels hold at least
+/// `2 * 6^(h - 1) - 1` entries.
+pub const fn tree_height(len: usize) -> u64 {
+    let mut height = 1u64;
+    // The fewest entries a tree of `height + 1` levels holds.
+    let mut fewest = 11u128;
+    while fewest <= len as u128 {
+        height += 1;
+        fewest = (fewest + 1) * 6 - 1;
+    }
+    height
+}
+
+/// The node moves one step of a standard-library B-tree iterator makes at
+/// most over a tree of `len` entries: up to the first ancestor holding a
+/// next entry, then down to the leftmost leaf beneath it, each at most the
+/// height ([`tree_height`]).
+pub const fn tree_moves(len: usize) -> u64 {
+    2 * tree_height(len)
+}
 
 /// An explicit tag around a bounded value. This does not call the allocating
 /// `CBORTaggedEncodable` interface. Derived tagged types encode their
@@ -51,7 +89,7 @@ impl<K: Schema, V: Schema> Schema for hashbrown::HashTable<(K, V)> {
 /// move beyond it; elsewhere the tree's whole range, whose standard
 /// iterator compares no keys and moves at most [`tree_moves`] nodes per
 /// step. Either borrows the tree, owns nothing, has no destructor and never
-/// refers to itself, so a [`Slot`] holds it across the engine's relocations:
+/// refers to itself, so a [`CursorSlot`] holds it across the engine's relocations:
 /// the argument every tree's `Entries` implementation rests on.
 #[cfg(feature = "custom-std-collections")]
 type TreeCursor<'a, K, V> = std::collections::btree_map::SteppedCursor<'a, K, V>;
@@ -59,7 +97,7 @@ type TreeCursor<'a, K, V> = std::collections::btree_map::SteppedCursor<'a, K, V>
 type TreeCursor<'a, K, V> = BTreeMapRange<'a, K, V>;
 
 /// Store `tree`'s cursor ([`TreeCursor`]) in `slot`.
-pub(crate) fn tree_start<K: Ord, V>(tree: &BTreeMap<K, V>, slot: &mut Slot) {
+pub(crate) fn tree_start<K: Ord, V>(tree: &BTreeMap<K, V>, slot: &mut CursorSlot) {
     #[cfg(feature = "custom-std-collections")]
     slot.put::<TreeCursor<'_, K, V>>(tree.stepped_cursor());
     #[cfg(not(feature = "custom-std-collections"))]
@@ -89,14 +127,13 @@ pub(crate) fn tree_step_moves<K, V>(tree: &BTreeMap<K, V>) -> u64 {
 /// `slot` holds the cursor [`tree_start`] stored for a tree of keys `K` and
 /// values `V` borrowed for `'a`.
 pub(crate) unsafe fn tree_next<'a, K: 'a, V: 'a>(
-    slot: &mut Slot,
+    slot: &mut CursorSlot,
     entry: impl FnOnce(&'a K, &'a V) -> (&'a dyn Schema, &'a dyn Schema),
 ) -> EntryStep<'a> {
     // SAFETY: forwarded from the caller: `tree_start` stored this cursor.
     let cursor = unsafe { slot.get::<TreeCursor<'a, K, V>>() };
     #[cfg(feature = "custom-std-collections")]
     {
-        use std::collections::btree_map::SteppedCursorStep;
         match cursor.step(|| Ok::<(), core::convert::Infallible>(())) {
             Ok(SteppedCursorStep::Progress) => EntryStep::Progress,
             Ok(SteppedCursorStep::Entry(key, value)) => {
@@ -144,7 +181,7 @@ impl<K: Schema + Ord, V: Schema> Schema for BTreeMap<K, V> {
 // for the stepped cursor, `tree_moves` of the fixed length for the iterator
 // (`bounded::tests::a_tree_iterators_steps_compare_no_keys`).
 unsafe impl<K: Schema + Ord, V: Schema> Entries for BTreeMap<K, V> {
-    fn start(&self, slot: &mut Slot) {
+    fn start(&self, slot: &mut CursorSlot) {
         tree_start(self, slot);
     }
 
@@ -157,7 +194,7 @@ unsafe impl<K: Schema + Ord, V: Schema> Entries for BTreeMap<K, V> {
         false
     }
 
-    unsafe fn next<'a>(&'a self, slot: &mut Slot) -> EntryStep<'a> {
+    unsafe fn next<'a>(&'a self, slot: &mut CursorSlot) -> EntryStep<'a> {
         // SAFETY: `start` stored this tree's cursor.
         unsafe {
             tree_next::<K, V>(slot, |key, value| {
@@ -279,16 +316,22 @@ impl Schema for String {
         self.as_str().instruction(index)
     }
 }
+/// A byte string's instruction at `index`: its head, then its bytes. The one
+/// emission of every carrier of a byte string.
+pub(crate) fn byte_string(bytes: &[u8], index: usize) -> Instruction<'_> {
+    match index {
+        0 => Instruction::Head(
+            MajorType::ByteString,
+            Argument::Shortest(bytes.len() as u64),
+        ),
+        1 => Instruction::Bytes(bytes),
+        _ => Instruction::End,
+    }
+}
+
 impl Schema for ByteString {
     fn instruction(&self, index: usize) -> Instruction<'_> {
-        match index {
-            0 => Instruction::Head(
-                MajorType::ByteString,
-                Argument::Shortest(self.data().len() as u64),
-            ),
-            1 => Instruction::Bytes(self.data()),
-            _ => Instruction::End,
-        }
+        byte_string(self.data(), index)
     }
 }
 impl<T: Schema> Schema for [T] {
@@ -325,9 +368,15 @@ impl<T: Schema> Schema for Option<T> {
         optional(self.as_ref().map(|v| v as &dyn Schema), index)
     }
 }
-impl<T: Schema, A: Allocator> Schema for decode::construction::in_place::StableOption<T, A> {
+impl<T: Schema, A: Allocator> Schema for StableOption<T, A> {
     fn instruction(&self, index: usize) -> Instruction<'_> {
         optional(self.as_ref().map(|v| v as &dyn Schema), index)
+    }
+}
+/// A governed box: its payload itself, as a `Box<T>` encodes.
+impl<T: Schema, const LEVELS: usize> Schema for StableBox<T, LEVELS> {
+    fn instruction(&self, index: usize) -> Instruction<'_> {
+        self.get().instruction(index)
     }
 }
 impl<T: Schema + ?Sized> Schema for &T {
@@ -390,10 +439,16 @@ unsafe impl<K: TransferableSchema + Ord, V: TransferableSchema> TransferableSche
 // SAFETY: references: the null head, or a child reference to the value it
 // holds; the option itself `Sync` (its permit included) by the bound.
 // cursors: none of its own. recursion: the value is `T: TransferableSchema`.
-unsafe impl<T: TransferableSchema, A: Allocator> TransferableSchema
-    for decode::construction::in_place::StableOption<T, A>
-where
-    decode::construction::in_place::StableOption<T, A>: Sync,
+unsafe impl<T: TransferableSchema, A: Allocator> TransferableSchema for StableOption<T, A> where
+    StableOption<T, A>: Sync
+{
+}
+// SAFETY: references: the payload's instructions, the payload held in the
+// box's block, immutable while retained; the box itself `Sync` by the
+// bound. cursors: the payload's alone. recursion: the payload is `T:
+// TransferableSchema`.
+unsafe impl<T: TransferableSchema + Sync, const LEVELS: usize> TransferableSchema
+    for StableBox<T, LEVELS>
 {
 }
 // SAFETY: references: a counted head, then the table itself as `Buckets`,
@@ -471,7 +526,7 @@ unsafe impl TransferableSchema for num_bigint::BigUint {}
 unsafe impl TransferableSchema for num_bigint::BigInt {}
 // SAFETY: references: a plain head, or a tag head and its magnitude, a byte
 // string it holds immutably. cursors: none. recursion: none beyond the
-// magnitude, a `ByteString` (the scalars' impl, `encoding.rs`).
+// magnitude, a `ByteString` (the scalars' impl, `schema.rs`).
 unsafe impl TransferableSchema for crate::MinimalBigInt {}
 
 /// The symbolic conversion's representation (`minimal_bigint.rs`): inside

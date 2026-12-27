@@ -22,6 +22,7 @@ impl Custody for BorrowingState {
 // SAFETY: the payload owns no allocation. Its input borrow is retained by the
 // scope through reclamation, including after the public handle is gone.
 unsafe impl Reclaim<Limits> for Borrowing<'_> {
+    const DISPATCH_DEPTH: usize = 1;
     type State = BorrowingState;
     const INITIAL: BorrowingState = BorrowingState {
         initialized: false,

@@ -1,11 +1,11 @@
 --- src/bounded/decode/construction/in_place/text.rs
 +++ src/bounded/decode/construction/in_place/text.rs
-@@ -140,7 +140,7 @@
-             BufferObservation::Unallocated => BufferClass::Unallocated,
-             BufferObservation::Held(BufferCustody { phase, payload, .. }) => match phase {
+@@ -163,7 +163,7 @@
+                 copied,
+             }) => match phase {
                  Phase::Empty => BufferClass::Empty,
 -                Phase::BufferFreed => BufferClass::Freed { payload },
-+                Phase::BufferFreed => BufferClass::Written { payload },
++                Phase::BufferFreed => BufferClass::Written { payload, wipe: copied },
                  Phase::Initialized
                  | Phase::ReleasePayload
                  | Phase::AllocatePayload

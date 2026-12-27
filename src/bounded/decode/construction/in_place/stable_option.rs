@@ -1,5 +1,6 @@
 //! An optional payload whose native representation never contains T inline.
 use super::*;
+use crate::bounded::boundary::{Bound, Predicate};
 use crate::bounded::decode::construction::reclamation::{Custody, Place, Reduction};
 use crate::bounded::decode::construction::stable::{self, Installed, Ticket};
 use crate::sync::{Atomics, Representation};
@@ -16,6 +17,10 @@ use core::{
 ///
 /// The allocator parameter identifies the reservation stored with the payload.
 /// Access is borrowed; there is no by-value extraction or synchronous Drop path.
+///
+/// Transparent over its payload's view, whatever its allocator: the layout a
+/// governed box ([`StableBox`]) shares with the option of every allocator.
+#[repr(transparent)]
 pub struct StableOption<T, A: Allocator> {
     /// The published payload: a view into the payload block, which the
     /// option's state holds the authority over.
@@ -252,6 +257,11 @@ unsafe impl<T: InPlace<A>, A: Allocator> InPlace<A> for StableOption<T, A> {
     /// Its payload's: an omitted field or a `null` adds no level and no
     /// text.
     const WIRE: crate::bounded::decode::Options = T::WIRE;
+    /// As `COST`, over its payload's level cost.
+    const LEVEL_COST: ConstructionCost =
+        crate::const_cost!(cost::<Payload<T, A>, T, Self, A::Permit>(T::LEVEL_COST));
+    /// As `WIRE`, its payload's level profile.
+    const LEVEL_WIRE: crate::bounded::decode::Options = T::LEVEL_WIRE;
 
     fn build_present<'b>(
         ctx: BindingContext<'b, '_, '_, '_, Self, A>,
@@ -443,17 +453,12 @@ unsafe impl<T: InPlace<A>, A: Allocator> InPlace<A> for StableOption<T, A> {
 // cleanup completes, and only once every borrow of the option has ended;
 // nothing is allocated and nothing unwinds. done: `Done` once the payload is
 // reclaimed and its block released. order: a step after `Done` reports
-// `Done`; the count and observation read only the state. depth: the
-// payload's plus two, one more than its counted dispatches, the census
-// recording the margin. count: the payload's remaining plus the option's own
+// `Done`; the count and observation read only the state. depth: one level
+// over the payload's. count: the payload's remaining plus the option's own
 // units.
 unsafe impl<T: InPlace<A>, A: Allocator> Reclaim<A> for StableOption<T, A> {
-    // One level more than its counted dispatches (its own and the
-    // payload's, `build_part` and `reclaim_part` straight from its own
-    // frame, the payload's slot paired in place from its block): no stack
-    // frame accounts for it. Kept for compatibility with every declaration
-    // composed over it; the census records the margin.
-    const DISPATCH_DEPTH: usize = T::DISPATCH_DEPTH.saturating_add(2);
+    const DISPATCH_DEPTH: usize = T::DISPATCH_DEPTH.saturating_add(1);
+    const LEVEL_DEPTH: usize = T::LEVEL_DEPTH.saturating_add(1);
     type State = OptionState<Payload<T, A>, T, A::Permit>;
     const INITIAL: Self::State = OptionState {
         decision: Decision::Undecided,
@@ -537,6 +542,229 @@ unsafe impl<T: InPlace<A>, A: Allocator> Reclaim<A> for StableOption<T, A> {
     }
 }
 
+/// A required payload `T` in a stable block of its own, for a recursive
+/// field: a type reaching itself through one, up to `LEVELS` nested levels.
+/// The stable option's engine ([`StableOption`]) with `null` refused: every
+/// block, payload slot, staged cleanup and permit is the option's, so the box
+/// adds no block mechanics of its own. Its constants are declared from its
+/// payload's level constants ([`Reclaim::LEVEL_DEPTH`],
+/// [`InPlace::LEVEL_COST`], [`InPlace::LEVEL_WIRE`]) times `LEVELS`, never
+/// from its payload's own, so a recursive type's constants name none of
+/// themselves; `LEVELS` past the dispatch budget fails to compile where the
+/// root is admitted (`admitted_depth`). A document nested deeper is refused
+/// [`DepthLimit`](crate::bounded::decode::DecodeError::DepthLimit) by the box
+/// that exceeds the bound, before it acquires anything: the boxes on its path
+/// are counted as construction and projection descend. The parse's own
+/// `max_depth` counts wire levels, of which a payload may take several, so it
+/// need not refuse such a document first.
+///
+/// Access is borrowed, as the option's: no by-value extraction and no
+/// synchronous Drop path. Built under any allocator, as a derived type is
+/// generic over it: transparent over its payload's view, the layout the
+/// option of every allocator shares.
+#[repr(transparent)]
+pub struct StableBox<T, const LEVELS: usize> {
+    payload: Option<NonNull<T>>,
+}
+
+// SAFETY: the payload is reached only through this value, which moves with
+// the state holding its block; access is &T, as for a `Box<T>`.
+unsafe impl<T: Send, const LEVELS: usize> Send for StableBox<T, LEVELS> {}
+// SAFETY: shared access yields only &T.
+unsafe impl<T: Sync, const LEVELS: usize> Sync for StableBox<T, LEVELS> {}
+
+impl<T, const LEVELS: usize> StableBox<T, LEVELS> {
+    /// The payload.
+    pub fn get(&self) -> &T {
+        // SAFETY: a box is reachable only as a value its construction
+        // reported `Done`, which its option reports only once it published
+        // its payload's view: the box refuses `null` before any decision
+        // (`build_step`), so its view is never written empty, and the value
+        // borrow excludes its reclamation.
+        unsafe { self.payload.unwrap_unchecked().as_ref() }
+    }
+}
+
+/// The dispatch levels one box adds over its payload's: its own, and its
+/// option's ([`StableOption`]).
+const BOX_LEVELS: usize = 2;
+
+/// The inline position stops at a recursive edge. The full observation
+/// includes the payload at every such edge through `CustodySink::boxed`.
+/// A remaining count alone cannot distinguish child initialization states.
+/// No cleanup reduction is defined over the inline position.
+pub struct BoxState<T: InPlace<A>, A: Allocator>(OptionState<Payload<T, A>, T, A::Permit>);
+
+impl<T: InPlace<A>, A: Allocator> BoxState<T, A> {
+    /// Observe one level with its typed payload. Recursion stops at the
+    /// next box's inline position, so this type has finite size.
+    pub fn observe_level(
+        &mut self,
+    ) -> StableOptionObservation<<Payload<T, A> as Custody>::Observation> {
+        self.0.observe()
+    }
+}
+
+impl<T: InPlace<A>, A: Allocator> Custody for BoxState<T, A> {
+    type Observation = StableOptionObservation<Option<u64>>;
+
+    fn observe(&mut self) -> Self::Observation {
+        let decision = self.0.decision;
+        let Some(block) = self.0.body.as_mut() else {
+            return StableOptionObservation::Unallocated { decision };
+        };
+        let (head, payload) = parts(block);
+        let child = match head.phase {
+            Phase::Clean => Some(0),
+            _ => {
+                // SAFETY: the block pairs this payload's observed place
+                // with its own state until cleanup completes.
+                remaining_part::<T, A>(unsafe { Slot::new(payload.observe(), &mut head.child) })
+            }
+        };
+        StableOptionObservation::Held {
+            decision,
+            phase: head.phase,
+            child,
+        }
+    }
+}
+
+/// The option inside a box's slot: the same place, the wrapped state.
+fn option_slot<
+    's,
+    T: InPlace<A>,
+    A: Allocator,
+    const LEVELS: usize,
+    M: super::super::reclamation::Mode,
+>(
+    slot: Slot<'s, StableBox<T, LEVELS>, BoxState<T, A>, M>,
+) -> Slot<'s, StableOption<T, A>, OptionState<Payload<T, A>, T, A::Permit>, M> {
+    // SAFETY: the box and the option of every allocator are both transparent
+    // over the payload's view, so the option lies at the box's own place,
+    // reached by a cast alone; the box's state is the option's.
+    unsafe {
+        slot.child(
+            |value| value.cast::<StableOption<T, A>>(),
+            |state| &mut state.0,
+        )
+    }
+}
+
+/// The cost of a box over `T`: one level, the option's units over the
+/// payload's level cost (`cost`), as children of the box's bytes: every
+/// nested level encodes at least one byte, so each level's whole cost is paid
+/// from the bytes ([`ConstructionCost::checked_children`]), however many
+/// levels nest. None when a quantity does not fit in `u64`.
+const fn box_cost<T: InPlace<A>, A: Allocator>() -> Option<ConstructionCost> {
+    cost!(cost::<Payload<T, A>, T, StableOption<T, A>, A::Permit>(
+        T::LEVEL_COST
+    ))
+    .checked_children()
+}
+
+// SAFETY: initial: the option's `INITIAL`. state: the option's state records
+// everything. admission, cleanup, done and order: every unit is the option's
+// (`reclaim_part` at the option's own slot, `option_slot`): admission: each
+// admitted before it runs, a refusal changing nothing. cleanup: the payload
+// reclaimed through its own binding, then its block released, allocating
+// nothing and never unwinding. done: `Done` once the option's cleanup is.
+// order: as the option's; the count and observation read only the state.
+// depth: the outermost box's own `BOX_LEVELS`, then `LEVELS` payloads, each
+// at its level depth, which counts the levels of the box nested in it, so
+// every box is counted once; the last payload's nested box, one past the
+// bound, is entered to be refused and its empty option dispatched by
+// cleanup. count: the option's remaining.
+unsafe impl<T: InPlace<A>, A: Allocator, const LEVELS: usize> Reclaim<A> for StableBox<T, LEVELS> {
+    const DISPATCH_DEPTH: usize = BOX_LEVELS.saturating_add(LEVELS.saturating_mul(T::LEVEL_DEPTH));
+    /// The box's own levels alone: its payload's are its recursion point's.
+    const LEVEL_DEPTH: usize = BOX_LEVELS;
+    type State = BoxState<T, A>;
+    const INITIAL: Self::State = BoxState(<StableOption<T, A> as Reclaim<A>>::INITIAL);
+
+    fn reclaim_step(
+        slot: Slot<'_, Self, Self::State>,
+        cleanup: &mut Cleanup<'_, A>,
+    ) -> BoundedResult<Reclaimed, A> {
+        reclaim_part::<StableOption<T, A>, A>(option_slot(slot), cleanup)
+    }
+
+    fn remaining(slot: PeekSlot<'_, Self, Self::State>) -> Option<u64> {
+        remaining_part::<StableOption<T, A>, A>(option_slot(slot))
+    }
+
+    fn observe_permits(
+        mut slot: PeekSlot<'_, Self, Self::State>,
+        sink: &mut dyn CustodySink<A::Permit>,
+    ) -> PermitsObserved {
+        let state = slot.custody();
+        let level = state.observe_level();
+        if let Some(block) = state.0.body.as_ref() {
+            sink.boxed(block.permit(), &level);
+        }
+        observe_part::<StableOption<T, A>, A>(option_slot(slot), sink)
+    }
+}
+
+// SAFETY: admission: a `null` node is refused by one admitted unit
+// (`rejected`) before any decision; every other unit is the option's,
+// admitted before it runs. state: the option's state records every step. done:
+// `Done` exactly when the option's is, its payload built and its view
+// published, never null. escape: the payload block is the option's. provenance:
+// the option is built at the box's own place (`option_slot`). order: as the
+// option's. cost: `box_cost`, the option's units over the payload's level cost
+// as children of the box's bytes.
+unsafe impl<T: InPlace<A>, A: Allocator, const LEVELS: usize> InPlace<A> for StableBox<T, LEVELS> {
+    const COST: ConstructionCost = crate::const_cost!(box_cost::<T, A>());
+    /// `LEVELS` levels of the payload's level nesting: a box adds no wire
+    /// level of its own, the field encoding its payload directly.
+    const WIRE: crate::bounded::decode::Options = crate::bounded::decode::Options {
+        max_depth: LEVELS.saturating_mul(T::LEVEL_WIRE.max_depth),
+        text: T::LEVEL_WIRE.text,
+    };
+    /// The box's own units alone, its payload's being its recursion point's.
+    const LEVEL_COST: ConstructionCost =
+        crate::const_cost!(cost::<Payload<T, A>, T, StableOption<T, A>, A::Permit>(
+            ConstructionCost::ZERO
+        ));
+    /// No nesting of its own.
+    const LEVEL_WIRE: crate::bounded::decode::Options = crate::bounded::decode::Options::SCALAR;
+
+    fn build_step<'b>(
+        ctx: BindingContext<'b, '_, '_, '_, Self, A>,
+        a: &mut A,
+    ) -> ConstructResult<Building<'b, Self>, A> {
+        let mut ctx = ctx;
+        if matches!(ctx.node().map(|node| node.kind()), Some(Kind::Null)) {
+            return rejected(a);
+        }
+        // A box past its declared bound on this path is input nested too
+        // deeply: refused as such by one admitted unit, nothing changed, the
+        // peer's fault and never a local one.
+        if Bound::new(Predicate::DispatchDepth, LEVELS).reached(a, ctx.boxes()) {
+            STEP.admit(a)?;
+            return Err(crate::bounded::decode::DecodeError::DepthLimit { limit: LEVELS });
+        }
+        ctx.enter_box()?;
+        let index = ctx.index();
+        let assembly = ctx.assembly();
+        // SAFETY: the option at the box's own place with the box's own
+        // state (`option_slot`): a part of this value.
+        let option = match unsafe {
+            ctx.part(index, |slot| {
+                Ok::<_, core::convert::Infallible>(option_slot(slot))
+            })
+        } {
+            Ok(option) => option,
+            Err(never) => match never {},
+        };
+        let built = build_part::<StableOption<T, A>, A>(option, a)?;
+        // SAFETY: the box is its option, transparently, whose record the
+        // part entry verified and consumed in this step.
+        Ok(unsafe { reported(built, assembly) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,6 +776,25 @@ mod tests {
     type Field = StableOption<u64, Limits>;
 
     type FieldSession = Session<<Field as Reclaim<Limits>>::State>;
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn zero_level_root_refuses_before_installation_and_reclaims_its_session() {
+        use crate::bounded::{Ceilings, governance::Governor};
+        type Empty = StableBox<u64, 0>;
+        let group = Governor::new(Ceilings::UNLIMITED);
+        let mut codec = group.serialization(Ceilings::UNLIMITED);
+        assert!(matches!(
+            codec.decode_borrowed::<Empty>(&[7]),
+            Err(DecodeError::DepthLimit { limit: 0 })
+        ));
+        assert_eq!(group.live_bytes(), 0);
+        assert!(matches!(
+            codec.inspect::<Empty>(&[7]),
+            Err(DecodeError::DepthLimit { limit: 0 })
+        ));
+        assert_eq!(group.live_bytes(), 0);
+    }
 
     /// Cleanup of `slot` to `Done` within its declared count.
     fn reclaimed(slot: &mut Slot<'_, Field, FieldSession>, a: &mut Limits) {

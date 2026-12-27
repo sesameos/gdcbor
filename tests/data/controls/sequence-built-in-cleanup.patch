@@ -1,12 +1,12 @@
 --- src/bounded/decode/construction/in_place/vector.rs
 +++ src/bounded/decode/construction/in_place/vector.rs
-@@ -590,7 +590,8 @@
+@@ -810,7 +810,8 @@
              allocated?;
              state.phase = Phase::Next;
          }
 -        Phase::Next => {
 +        // Planted: a build from cleanup's phase continues as `Next`.
 +        Phase::Next | Phase::Reclaim => {
-             // The node holds exactly the elements its count claims: `position`,
-             // the next element's node, is inside the array's subtree exactly
-             // while an element remains. A child beyond the count is refused
+             // The node holds exactly the elements its count claims, each of
+             // `parts` children: `position`, the next part's node, is inside
+             // the container's subtree exactly while a part remains. A child

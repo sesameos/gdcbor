@@ -1,0 +1,11 @@
+--- src/bounded/decode/construction/parse.rs
++++ src/bounded/decode/construction/parse.rs
+@@ -593,7 +593,7 @@
+                 .map(|position| position.class()),
+             normalized: self
+                 .resources
+-                .map_or(0, |resources| resources.normalized_bytes),
++                .map_or(0, |_| 0),
+             released: self.released,
+             input: self.input.as_ref().map(S::class),
+         }

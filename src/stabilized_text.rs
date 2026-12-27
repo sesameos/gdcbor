@@ -43,22 +43,11 @@ pub fn is_assigned(c: char) -> bool {
     assigned_in(assigned::ASSIGNED, c)
 }
 
-/// Whether `c` lies in one of `table`'s sorted, disjoint inclusive ranges:
-/// the one lookup, over the generated table or, in the tests' planted
-/// controls, over another.
+/// Whether `c` lies in one of `table`'s sorted, disjoint inclusive ranges,
+/// over the generated table or, in the tests' planted controls, over
+/// another: the crate's one range lookup (`ruled_text::in_ranges`).
 pub(crate) fn assigned_in(table: &[(u32, u32)], c: char) -> bool {
-    let point = u32::from(c);
-    table
-        .binary_search_by(|&(start, end)| {
-            if end < point {
-                cmp::Ordering::Less
-            } else if start > point {
-                cmp::Ordering::Greater
-            } else {
-                cmp::Ordering::Equal
-            }
-        })
-        .is_ok()
+    crate::ruled_text::in_ranges(table, u32::from(c))
 }
 
 /// The first code point of `text` the pinned version leaves unassigned, if
@@ -138,7 +127,7 @@ impl StabilizedText {
     }
 }
 
-crate::checked_text::checked_text!(StabilizedText);
+crate::checked_text::checked_text!([] StabilizedText);
 
 #[cfg(test)]
 mod tests {

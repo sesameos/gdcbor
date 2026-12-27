@@ -5,6 +5,8 @@
 4099	4099	within-2	observed	published	-	witness of Bytes: Bytes bytes
 4164	4097	within-2	observed	published	-	witness of Bytes: Bytes values
 1	1	within-1	observed	published	-	witness of Completion: Completion values
+32768	32768	within-1	observed	published	-	witness of Erasure: Erasure bytes
+512	512	within-1	observed	published	-	witness of Erasure: Erasure values
 4099	4099	within-1	observed	published	-	witness of Initialization: Initialization bytes
 4099	4099	within-1	observed	published	-	witness of Output: Output allocated
 56	56	within-1	observed	published	-	witness of Output: Output bytes

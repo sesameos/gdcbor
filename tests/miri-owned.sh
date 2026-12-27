@@ -106,7 +106,8 @@ echo "rigor: $rigor, witnesses: $DCBOR_WITNESS, race seeds: ${#seeds[@]}"
 
 # The selection is evidence only with a reach map over this source and
 # toolchain that passed (tests/reach-map.sh): every function of a module
-# holding `unsafe` reached by a test of this selection, and the minimal
+# within an unsafe trust boundary (the census's `tainted`) reached by a test
+# of this selection, and the minimal
 # witnesses executing every region the full ones do. Set cover chose the
 # fewest tests, so any change to a test can leave a function unreached; a
 # map of another source proves nothing about this one. Checked before

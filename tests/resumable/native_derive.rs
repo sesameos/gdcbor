@@ -313,20 +313,16 @@ fn derived_record_preserves_unknown_fields_policy_and_rejects_invalid_known_fiel
             },
         );
     }
-    // Existing derive semantics ignore unknown fields. Continuation must not
-    // turn this compatibility rule into a new rejection policy.
+    // Both required fields are valid. Only the undeclared key can fail.
     synchronous_case(
         |m| decode_typed::<Record, _>(&[0xa3, 0x00, 0x60, 0x01, 0x40, 0x03, 0xf5], m),
         |result, _| {
-            let value = result.expect("a record with an unknown field");
-            assert_eq!(
-                value.value(),
-                &Record {
-                    text: String::new(),
-                    bytes: ByteString::new(Vec::new()),
-                    optional: None,
-                }
-            );
+            assert!(matches!(
+                result,
+                Err(dcbor::bounded::decode::DecodeError::Invalid(
+                    dcbor::Error::UnknownMapKey
+                ))
+            ));
         },
     );
 }

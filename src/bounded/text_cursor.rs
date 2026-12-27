@@ -1,6 +1,6 @@
 //! Retained NFC preparation and canonical text emission over immutable input.
 use super::decode::construction::reclamation::{Cleanup, with_cleanup};
-use super::decode::storage::Storage;
+use super::decode::storage::{Element, Storage, erase_newest, erase_work, erasures};
 use super::*;
 use unicode_normalization::char::{canonical_combining_class, compose};
 mod initialization;
@@ -45,8 +45,8 @@ pub struct Position {
     pub emitted_bytes: usize,
     /// Character arena, including a partially admitted growth or relocation.
     pub characters: decode::storage::StoragePosition,
-    /// Pending decomposition and its initialized/consumed prefix.
-    pub pending: [char; text::MAX_SCALAR_PARTS],
+    /// The pending decomposition's initialized and consumed prefix, by count:
+    /// a position never copies the text.
     pub pending_len: usize,
     pub pending_at: usize,
     pub starter: Option<usize>,
@@ -72,21 +72,24 @@ pub enum TextCleanupStage {
 
 /// What a continuation's cleanup admits from a position
 /// ([`TextContinuation::reclaim_step`]): its stage, then each arena it has
-/// still to release, both of plain characters ([`StorageClass`] under
-/// [`ElementCleanup::Discarded`]): the ordering scratch until its cleanup
-/// ends, the characters until theirs does, the output released with them
-/// in that unit, its request having paid for it. Its read, composition,
-/// measurement and emission counters, its pending decomposition, its
-/// ordering's counters and run, and its output's held release (settled at
-/// cleanup's entry, admitting nothing) change no admission.
+/// still to release, both of characters, payload erased as it is dropped
+/// ([`StorageClass`] under [`ElementCleanup::Erased`]): the ordering scratch
+/// until its cleanup ends, the characters until theirs does; and the
+/// output's bytes still to erase, before the characters, the output released
+/// with the characters in their last unit, its request having paid for it.
+/// Its read, composition, measurement and emission counters, its pending
+/// decomposition, its ordering's counters and run, and its output's held
+/// release (settled at cleanup's entry, admitting nothing) change no
+/// admission.
 ///
 /// [`StorageClass`]: decode::storage::StorageClass
-/// [`ElementCleanup::Discarded`]: decode::storage::ElementCleanup::Discarded
+/// [`ElementCleanup::Erased`]: decode::storage::ElementCleanup::Erased
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub struct TextClass {
     pub stage: TextCleanupStage,
     pub scratch: Option<decode::storage::StorageClass>,
+    pub output: usize,
     pub chars: Option<decode::storage::StorageClass>,
 }
 
@@ -139,15 +142,19 @@ impl Position {
             | Phase::ReleaseChars
             | Phase::Publish => TextCleanupStage::Active,
         };
-        let plain = decode::storage::ElementCleanup::Discarded;
+        let payload = decode::storage::ElementCleanup::Erased;
         TextClass {
             stage,
             scratch: matches!(
                 stage,
                 TextCleanupStage::Active | TextCleanupStage::ReclaimOrdering
             )
-            .then(|| position.ordering_state.scratch.class(plain)),
-            chars: (stage != TextCleanupStage::Finished).then(|| position.characters.class(plain)),
+            .then(|| position.ordering_state.scratch.class(payload)),
+            // Published or erased, a finished continuation's output holds
+            // nothing.
+            output: position.emitted_bytes,
+            chars: (stage != TextCleanupStage::Finished)
+                .then(|| position.characters.class(payload)),
         }
     }
 }
@@ -210,10 +217,14 @@ pub struct TextContinuation<S, P, O: Origin> {
 /// ended, with no policy performing them ([`TextContinuation::cancel_output`]).
 /// Allocation-free and non-unwinding. A prefix of a continuation's fields
 /// never holds a bound acquisition: one binds only once every field is
-/// written (`initialization`).
+/// written (`initialization`). Whatever text it still holds beside its
+/// arenas, which erase their own, is erased first: the decomposition being
+/// appended, and an output neither published nor already erased by cleanup.
 impl<S, P, O: Origin> Drop for TextContinuation<S, P, O> {
     fn drop(&mut self) {
         self.cancel_output(Performer::None);
+        char::erase(&mut self.pending);
+        u8::erase(&mut self.bytes);
     }
 }
 
@@ -334,7 +345,7 @@ impl TextShape {
         const {
             let (find, mark, table) = (ordering::FIND, ordering::MARK, ordering::TABLE);
             assert!(6 * mark.values() > find.values() && 6 * mark.bytes() > find.bytes());
-            assert!(find.values() + 4 * table.values() > 0);
+            assert!(table.values() > 0 && table.bytes() > 0);
         }
         let worst = Self::worst::<R>(bytes)?;
         let scalars = worst.scalars.min(
@@ -361,32 +372,35 @@ impl TextShape {
     /// a starter or the text's end, as the ordering finds them. Counted in
     /// the same pass over the parts as the other counts.
     pub fn of(text: &str) -> Self {
-        let mut shape = Self {
-            bytes: text.len() as u64,
-            ..Self::default()
-        };
+        let mut shape = Self::default();
         let mut run = 0u64;
-        for ch in text.chars() {
-            shape.scalars += 1;
-            decomposition::parts(ch, &mut |part| {
-                shape.parts += 1;
-                shape.part_bytes += part.len_utf8() as u64;
-                if canonical_combining_class(part) != 0 {
-                    shape.combining += 1;
-                    run += 1;
-                } else {
-                    shape.close(run);
-                    run = 0;
-                }
-            });
-        }
+        shape.count_chunk(text, &mut run);
         shape.close(run);
         shape
     }
 
+    /// Count an admitted scalar-aligned chunk, retaining its unfinished run.
+    pub(super) fn count_chunk(&mut self, text: &str, run: &mut u64) {
+        self.bytes += text.len() as u64;
+        for ch in text.chars() {
+            self.scalars += 1;
+            decomposition::parts(ch, &mut |part| {
+                self.parts += 1;
+                self.part_bytes += part.len_utf8() as u64;
+                if canonical_combining_class(part) != 0 {
+                    self.combining += 1;
+                    *run += 1;
+                } else {
+                    self.close(*run);
+                    *run = 0;
+                }
+            });
+        }
+    }
+
     /// A run of `run` combining parts ended: counted, and as sorted when it
     /// holds two or more.
-    fn close(&mut self, run: u64) {
+    pub(super) fn close(&mut self, run: u64) {
         if run > 0 {
             self.runs += 1;
         }
@@ -419,7 +433,8 @@ impl TextShape {
 /// - reading: one unit of one value and four bytes per scalar, and one at
 ///   the end;
 /// - appending: one unit per part, and one per character the arena of
-///   decomposed characters relocates as it grows ([`storage_growth`]);
+///   decomposed characters relocates as it grows, of the character moved and
+///   of the slot erased behind it (`payload_growth`);
 /// - ordering (`ordering`): one unit per character copied into the
 ///   scratch, and one per relocated scratch character; one unit of a
 ///   character to begin, one per part examined and one per run's end to
@@ -429,13 +444,16 @@ impl TextShape {
 ///   cleared table, `r` counts, a summed table, `r` scatters and `r` copies
 ///   back: `4` table units and `6r` part units, `6 S + 4 Q` for `S` sorted
 ///   parts in `Q` sorted runs. Linear in the text, whatever its runs;
-/// - releasing the scratch, then later the characters: plain data, a settled
-///   arena discarded in one unit of no bytes (`Storage::reclaim_copy_step`),
+/// - releasing the scratch, then later the characters: payload, a settled
+///   arena erased a quantum per unit (`Storage::reclaim_copy_step`),
 ///   one cancelled while staging a growth or relocating drained one unit per
-///   element, the most charged; and at most two releases, each at most 64
+///   element, the most charged, every byte erased once either way; and at
+///   most two releases, each at most 64
 ///   bytes; a text of no parts never allocates either arena, and each
 ///   release is one unit of no bytes; cancelled after either release,
 ///   cleanup passes over that released arena in one more unit of no bytes;
+/// - cleanup: its transition, and an unpublished output's bytes erased a
+///   quantum per unit;
 /// - composing: one unit of two values and eight bytes per part and one at
 ///   the end; measuring and emitting: one unit per composed character, at
 ///   most `P`, and one at the end each; the header: one unit of its bytes,
@@ -453,7 +471,7 @@ pub fn encode_bound<P, R>(text: TextShape) -> Result<ResourceBound, BoundedError
         text,
         publication::<P, R>()?,
         output_release::<P, R>()?,
-        cleanup::<R>()?,
+        cleanup::<R>(output_len(text)?)?,
     )?
     .bound()
 }
@@ -545,22 +563,32 @@ pub(crate) fn output_release<P, R>() -> Result<WriteWork, BoundedError<R>> {
     output_released::<P>().times(1)
 }
 
-/// Cleanup after a terminal error: its transition, one unit. The output's
-/// release, if one was requested, was paid for by its request.
-fn cleanup<R>() -> Result<WriteWork, BoundedError<R>> {
-    CLEANUP.times(1)
+/// Cleanup after a terminal error: its transition, one unit, and an output
+/// of at most `output` bytes erased. The output's release, if one was
+/// requested, was paid for by its request.
+fn cleanup<R>(output: u64) -> Result<WriteWork, BoundedError<R>> {
+    WriteWork::checked_sequence(&[CLEANUP.times(1)?, erase_work(output, 0)?])
+        .ok_or(BoundedError::Overflow)
+}
+
+/// The most bytes the encoding of a text of `text`'s shape has: the payload
+/// is at most the parts' bytes, and its head at most theirs, no head being
+/// shorter for a longer payload.
+pub(crate) fn output_len<R>(text: TextShape) -> Result<u64, BoundedError<R>> {
+    add(text.part_bytes, widen(head_len(text.part_bytes))?)
 }
 
 /// The cleanup of a continuation interrupted in a text of `text`'s shape
 /// ([`TextContinuation::reclaim_step`]): its scratch and its characters
-/// drained and released, and its transition; none of the normalization it
+/// drained and released, its unpublished output erased, and its transition;
+/// none of the normalization it
 /// did, which its own place charged.
 pub(crate) fn interrupted<R>(text: TextShape) -> Result<WriteWork, BoundedError<R>> {
     let terms = TextTerms::of::<R>(
         text,
         WriteWork::default(),
         WriteWork::default(),
-        cleanup::<R>()?,
+        cleanup::<R>(output_len(text)?)?,
     )?;
     WriteWork::checked_sequence(&[
         terms.releasing_scratch,
@@ -619,7 +647,7 @@ pub(crate) fn normalizations<P, R>(
     // admits the releases of its two allocations.
     let growths = mul(add(total.parts / 4, texts)?, ARENAS)?;
     let apart = WriteWork::checked_sequence(&[
-        Storage::<char, (), ()>::element_work(mul(mul(total.parts, 2)?, ARENAS)?)?,
+        Storage::<char, (), ()>::relocation_work(mul(mul(total.parts, 2)?, ARENAS)?)?,
         Storage::<char, (), ()>::cleanup_work(true)?
             .checked_times(mul(texts, ARENAS)?)
             .ok_or_else(overflow)?,
@@ -685,7 +713,7 @@ impl TextTerms {
         let overflow = || BoundedError::Overflow;
         let parts = text.parts;
         let scalar = widen(core::mem::size_of::<char>())?;
-        let (chars, growing) = storage_growth::<R>(parts, scalar)?;
+        let (chars, growing) = payload_growth::<R>(parts, scalar)?;
         let growing =
             WriteWork::checked_sequence(&[growing, chars.released()?]).ok_or_else(overflow)?;
         // Derived from `Ordering::step`: a find unit per part examined, per
@@ -699,12 +727,10 @@ impl TextTerms {
             ordering::TABLE.times(mul(text.sorted_runs, 4)?)?,
         ])
         .ok_or_else(overflow)?;
-        // The payload is at most the parts' bytes, and its head at most
-        // theirs: no head is shorter for a longer payload.
         let head = widen(head_len(text.part_bytes))?;
-        let output = add(text.part_bytes, head)?;
+        let output = output_len(text)?;
         // Every element drained, the most a release takes: a settled arena
-        // of plain characters is discarded in one unit, but one cancelled
+        // of characters is erased a quantum per unit, but one cancelled
         // while staging a growth or relocating drains one unit per element
         // (`Storage::reclaim_copy_step`); then the arena's cleanup, its
         // releases paid for by its growths; and, cancelled after that
@@ -879,7 +905,6 @@ impl<S, P, O: Origin> TextContinuation<S, P, O> {
             relocated_scalars: self.chars.relocated(),
             emitted_bytes: self.bytes.len(),
             characters: self.chars.position(),
-            pending: self.pending,
             pending_len: self.pending_len,
             pending_at: self.pending_at,
             starter: self.starter,
@@ -923,9 +948,14 @@ impl<S, P, O: Origin> TextContinuation<S, P, O> {
                     self.phase = Phase::ReclaimChars;
                 }
             }
-            // Characters are plain data: a settled arena of them is discarded
-            // in one unit, whatever it holds; one cancelled while relocating
-            // or staging drains per element, which the bound counts.
+            // An output never published is erased first, a quantum per unit.
+            Phase::ReclaimChars if !self.bytes.is_empty() => {
+                let bytes = &mut self.bytes;
+                at(TextPlace::Cleanup, || erase_newest(bytes, 0, cleanup))?;
+            }
+            // Characters are payload: a settled arena of them is erased a
+            // quantum per unit; one cancelled while relocating or staging
+            // drains per element, which the bound counts.
             Phase::ReclaimChars => {
                 if at(TextPlace::ReleasingChars, || {
                     self.chars.reclaim_copy_step(cleanup)
@@ -941,6 +971,7 @@ impl<S, P, O: Origin> TextContinuation<S, P, O> {
             Phase::Finished => return Ok(true),
             _ => {
                 CLEANUP.admit(cleanup)?;
+                char::erase(&mut self.pending);
                 self.cancel_output(cleanup.performer());
                 self.phase = Phase::ReclaimOrdering;
             }
@@ -1010,12 +1041,16 @@ impl<S, P, O: Origin> TextContinuation<S, P, O> {
 
     /// The most successful calls [`Self::reclaim_step`] still takes, the one
     /// returning true included: the transition into cleanup unless it has
-    /// begun, the scratch's own count while it is being released, then the
-    /// characters'; one once finished. Admits nothing and changes nothing.
+    /// begun, the scratch's own count while it is being released, then one
+    /// per window of an unpublished output, then the characters'; one once
+    /// finished. Admits nothing and changes nothing.
     /// `None` when the count does not fit in `u64`.
     pub(crate) fn reclaim_remaining(&self) -> Option<u64> {
         let ordering = self.ordering.reclaim_remaining()?;
-        let chars = self.chars.reclaim_remaining()?;
+        let chars = self
+            .chars
+            .reclaim_remaining()?
+            .checked_add(erasures::<u8>(self.bytes.len())?)?;
         match self.phase {
             Phase::Finished => Some(1),
             Phase::ReclaimChars => Some(chars),
@@ -1084,6 +1119,8 @@ impl<S, P, O: Origin> TextContinuation<S, P, O> {
                 spare.push(self.pending[self.pending_at]);
                 self.pending_at += 1;
                 self.phase = if self.pending_at == self.pending_len {
+                    // Every part is in the arena, which erases its own.
+                    char::erase(&mut self.pending);
                     Phase::Read
                 } else {
                     Phase::Append
@@ -1240,9 +1277,6 @@ impl<S, P, O: Origin> TextContinuation<S, P, O> {
                 };
                 self.permit = Some(permit);
                 self.phase = Phase::Header;
-                // Continue to actual emission; a refusal retains the newly
-                // allocated output and never repeats allocation admission.
-                return self.step_source(source, allocator);
             }
             Phase::Header => {
                 fits(&self.bytes, self.header_len, allocator)?;
@@ -1264,9 +1298,13 @@ impl<S, P, O: Origin> TextContinuation<S, P, O> {
                 let scalar = chars.as_slice()[self.emit_at]
                     .encode_utf8(&mut encoded)
                     .as_bytes();
-                fits(&self.bytes, scalar.len(), allocator)?;
-                self.bytes.extend_from_slice(scalar);
-                self.emit_at += 1;
+                let room = fits(&self.bytes, scalar.len(), allocator);
+                if room.is_ok() {
+                    self.bytes.extend_from_slice(scalar);
+                    self.emit_at += 1;
+                }
+                u8::erase(&mut encoded);
+                room?;
             }
             Phase::ReleaseChars => {
                 let chars = &mut self.chars;
@@ -1790,6 +1828,111 @@ mod tests {
         }
     }
 
+    /// A step refused at its first admission changes nothing the
+    /// continuation reports, in every phase that admits: the output's request
+    /// and its head among them, whose refusals keep the release already held
+    /// and the output unwritten. The retry then goes on from there.
+    #[test]
+    fn a_refused_step_of_every_phase_changes_nothing() {
+        let text = "\u{1d5}x";
+        let bound = encode_bound::<Reservation, ()>(TextShape::of(text)).unwrap();
+        let mut m = Limits::unlimited();
+        let mut encoder = TextEncoder::<Reservation, Family>::new(text);
+        let mut refused = Vec::new();
+        let encoded = within("a text refused at every step", bound, || {
+            let before = (encoder.position(), encoder.held_credit());
+            m.refuse_next();
+            let first = encoder.step(&mut m);
+            m.clear_refusal();
+            let step = match first {
+                Err(BoundedError::Refused(_)) => {
+                    assert_eq!(
+                        (encoder.position(), encoder.held_credit()),
+                        before,
+                        "a refused step moved the continuation"
+                    );
+                    refused.push(before.0.phase);
+                    encoder.step(&mut m)
+                }
+                // A prepaid release admits nothing.
+                admitted => admitted,
+            };
+            match step.unwrap() {
+                Step::Progress => ControlFlow::Continue(()),
+                Step::Complete(encoded) => ControlFlow::Break(encoded),
+                Step::Finished => panic!("finished without an output"),
+            }
+        });
+        for phase in [
+            Phase::Read,
+            Phase::Append,
+            Phase::Order,
+            Phase::ReleaseOrdering,
+            Phase::Compose,
+            Phase::Measure,
+            Phase::ReleaseOutput,
+            Phase::Allocate,
+            Phase::Header,
+            Phase::Emit,
+            Phase::ReleaseChars,
+            Phase::Publish,
+        ] {
+            assert!(refused.contains(&phase), "{phase:?} was never refused");
+        }
+        let normal: String = text.nfc().collect();
+        assert!(encoded.as_ref().ends_with(normal.as_bytes()));
+        drop(encoded);
+        assert_eq!(m.live_bytes(), 0);
+    }
+
+    /// The decomposition being appended is the caller's text: it is erased
+    /// once its last part is in the arena, and by the admitted transition
+    /// into cleanup when it is cancelled before that; a refused transition
+    /// leaves it, as it leaves everything else.
+    #[test]
+    fn a_pending_decomposition_is_erased_once_appended_and_when_cancelled() {
+        const ERASED: [char; text::MAX_SCALAR_PARTS] = ['\0'; text::MAX_SCALAR_PARTS];
+        let text = "\u{1d5}x";
+        let steps = encode_bound::<Reservation, ()>(TextShape::of(text))
+            .unwrap()
+            .steps::<()>()
+            .unwrap();
+        let mut m = Limits::unlimited();
+        let mut encoder = TextEncoder::<Reservation, Family>::new(text);
+        let mut held = 0;
+        for _ in 0..steps {
+            if encoder.phase == Phase::Order {
+                break;
+            }
+            assert!(matches!(encoder.step(&mut m).unwrap(), Step::Progress));
+            if encoder.phase == Phase::Append {
+                held += usize::from(encoder.pending != ERASED);
+            } else {
+                assert_eq!(encoder.pending, ERASED, "parts appended were left behind");
+            }
+        }
+        assert_eq!(encoder.phase, Phase::Order);
+        assert!(held > 0, "no decomposition was ever held");
+        drop(encoder);
+
+        let mut encoder = TextEncoder::<Reservation, Family>::new(text);
+        assert!(matches!(encoder.step(&mut m).unwrap(), Step::Progress));
+        assert_eq!(encoder.phase, Phase::Append);
+        let pending = encoder.pending;
+        assert_ne!(pending, ERASED);
+        m.refuse_next();
+        assert!(matches!(
+            encoder.reclaim_step(&mut m),
+            Err(BoundedError::Refused(_))
+        ));
+        m.clear_refusal();
+        assert_eq!(encoder.pending, pending, "a refused cleanup erased text");
+        assert!(!encoder.reclaim_step(&mut m).unwrap());
+        assert_eq!(encoder.pending, ERASED, "cancelled parts were left behind");
+        drop(encoder);
+        assert_eq!(m.live_bytes(), 0);
+    }
+
     /// A bound of a text's shape.
     type Consumer = fn(TextShape) -> Result<ResourceBound, BoundedError<()>>;
 
@@ -1956,7 +2099,7 @@ mod tests {
                 shape,
                 publication::<Permit, ()>().unwrap(),
                 output_release::<Permit, ()>().unwrap(),
-                cleanup::<()>().unwrap(),
+                cleanup::<()>(output_len::<()>(shape).unwrap()).unwrap(),
             )
             .unwrap()
             .term(TextPlace::Ordering)
@@ -2224,16 +2367,15 @@ mod tests {
         assert_eq!("\u{37e}".nfc().collect::<String>(), ";");
     }
 
-    /// Where an encoding is cancelled into its cleanup: before the step
-    /// numbered by the count of steps taken, at a position the condition
-    /// holds of.
+    /// Where an encoding is cancelled into its cleanup: before the first
+    /// step at a position the condition holds of.
     #[cfg(feature = "std")]
-    type Cancel = fn(usize, &Position) -> bool;
+    type Cancel = fn(&Position) -> bool;
 
     /// A text whose encoding charges `place`, and where it is cancelled into
     /// its cleanup, if it is: a place without a witness does not compile.
     /// The releases are witnessed where they drain one character per unit,
-    /// which their terms charge: an arena is discarded in one unit once
+    /// which their terms charge: an arena is erased a quantum per unit once
     /// settled, so each is cancelled while relocating, at its last growth.
     /// The text's 129 parts fill each arena's capacity of 128, whose growth
     /// relocates all 128.
@@ -2255,18 +2397,20 @@ mod tests {
             | TextPlace::Publishing => ("ordinary".into(), None),
             TextPlace::ReleasingChars => (
                 format!("q{}", "\u{301}\u{316}".repeat(64)),
-                Some(|_, position| last_growth(position.characters)),
+                Some(|position| last_growth(position.characters)),
             ),
             TextPlace::Copying | TextPlace::Ordering => {
                 (format!("q{}", "\u{301}\u{316}".repeat(64)), None)
             }
             TextPlace::ReleasingScratch => (
                 format!("q{}", "\u{301}\u{316}".repeat(64)),
-                Some(|_, position| last_growth(position.ordering_state.scratch)),
+                Some(|position| last_growth(position.ordering_state.scratch)),
             ),
             TextPlace::Cleanup => (
                 format!("q{}", "\u{301}\u{316}".repeat(64)),
-                Some(|steps, _| steps == 200),
+                // The whole output emitted and not yet published: cleanup
+                // erases all of it.
+                Some(|position| position.phase == Phase::ReleaseChars),
             ),
         }
     }
@@ -2288,7 +2432,7 @@ mod tests {
                 shape,
                 publication::<Permit, ()>().unwrap(),
                 output_release::<Permit, ()>().unwrap(),
-                cleanup::<()>().unwrap(),
+                cleanup::<()>(output_len::<()>(shape).unwrap()).unwrap(),
             )
             .unwrap()
         };
@@ -2311,9 +2455,8 @@ mod tests {
             let bound = encode_bound::<Permit, ()>(shape).unwrap();
             let mut policy = Ledgered::new();
             let mut encoder = TextEncoder::<Permit, ()>::new(text);
-            let mut steps = 0;
             let outcome = within(name, bound, || {
-                if cancel.is_some_and(|cancel| cancel(steps, &encoder.position())) {
+                if cancel.is_some_and(|cancel| cancel(&encoder.position())) {
                     within(name, bound, || {
                         if encoder.reclaim_step(&mut policy).unwrap() {
                             ControlFlow::Break(())
@@ -2323,7 +2466,6 @@ mod tests {
                     });
                     return ControlFlow::Break(places::Outcome::Cancelled);
                 }
-                steps += 1;
                 match encoder.step(&mut policy).unwrap() {
                     Step::Complete(output) => {
                         outputs.push(output);
@@ -2393,7 +2535,7 @@ mod tests {
                     shape,
                     WriteWork::default(),
                     WriteWork::default(),
-                    cleanup::<()>().unwrap(),
+                    cleanup::<()>(0).unwrap(),
                 )
                 .unwrap()
                 .prepared(),
@@ -2506,7 +2648,7 @@ mod tests {
                     shape,
                     publication::<Permit, ()>().unwrap(),
                     output_release::<Permit, ()>().unwrap(),
-                    cleanup::<()>().unwrap(),
+                    cleanup::<()>(output_len::<()>(shape).unwrap()).unwrap(),
                 )
                 .unwrap(),
             });
@@ -2518,7 +2660,8 @@ mod tests {
     /// Encoding is its normalization, one publication unit of the published
     /// encoding's size, the output's release admitted before it is
     /// requested, of its bytes and its permit, and the cleanup a terminal
-    /// error leaves: a transition.
+    /// error leaves: a transition, and the output's six bytes, a head and
+    /// five of parts, erased in one window.
     #[test]
     fn encoding_is_normalization_publication_and_cleanup() {
         use core::mem::size_of;
@@ -2528,8 +2671,9 @@ mod tests {
         assert_eq!(
             encoding,
             ResourceBound {
-                values: normalization.values + 1 + 1 + 1,
+                values: normalization.values + 1 + 1 + 2,
                 bytes: normalization.bytes
+                    + 6
                     + size_of::<Encoded<Reservation>>() as u64
                     + size_of::<(Vec<u8>, Option<Reservation>)>() as u64,
                 ..normalization

@@ -196,7 +196,7 @@ fn deferral<A: Allocator>(block: &NonNull<ScopeBlock<A>>) -> &Deferral<A> {
     // keeps the block allocated, and references exist only once the
     // deferral's own unit has written it (`DecodeOwner::initialize_step`);
     // it is accessed only through atomics and its link's cell.
-    unsafe { (*block.as_ptr()).value.deferral.assume_init_ref() }
+    unsafe { (*Held::value_of(block.as_ptr())).deferral.assume_init_ref() }
 }
 
 /// Release one counted reference of `block` inside cleanup: moved into the
@@ -578,7 +578,12 @@ fn release_reference<A: Allocator>(block: NonNull<ScopeBlock<A>>, worklist: &mut
         // SAFETY: references are exposed only after terminal initialization,
         // so the dispatch is written; this counted reference keeps the block
         // allocated and remains counted throughout the drain.
-        unsafe { ((*block.as_ptr()).value.dispatch.assume_init().terminal)(block, worklist) };
+        unsafe {
+            ((*Held::value_of(block.as_ptr()))
+                .dispatch
+                .assume_init()
+                .terminal)(block, worklist)
+        };
     }
     if scope(&block).references.fetch_sub(1, Ordering::AcqRel) == 1 {
         // SAFETY: this was the last reference.
@@ -608,7 +613,12 @@ fn release_last<A: Allocator>(last: LastReference<A>, worklist: &mut Worklist<A>
         // SAFETY: references are exposed only after terminal initialization,
         // so the dispatch is written; this function, holding the last
         // reference, keeps the block allocated until it frees it.
-        unsafe { ((*block.as_ptr()).value.dispatch.assume_init().terminal)(block, worklist) };
+        unsafe {
+            ((*Held::value_of(block.as_ptr()))
+                .dispatch
+                .assume_init()
+                .terminal)(block, worklist)
+        };
     }
     if scope(&block).owner.outstanding() != 0 {
         abort();
@@ -652,7 +662,7 @@ fn scope<A: Allocator>(block: &NonNull<ScopeBlock<A>>) -> &ScopeHead<A> {
     // SAFETY: every holder of the pointer holds a counted reference, which
     // keeps the block allocated, and its acquisition wrote the header; the
     // header is only accessed through atomics.
-    unsafe { &(*block.as_ptr()).value.head }
+    unsafe { &(*Held::value_of(block.as_ptr())).head }
 }
 
 fn add_reference<A: Allocator>(block: &NonNull<ScopeBlock<A>>) {
@@ -729,10 +739,11 @@ impl<'s, A: Allocator> ScopeRef<'s, A> {
         // exist only once the dispatch unit was written; the permit is
         // written for the block's whole life, and both are only read.
         let (permit, dispatch) = unsafe {
-            let block = self.scope.as_ref();
             (
-                A::permit_identity(block.permit()),
-                block.value.dispatch.assume_init(),
+                A::permit_identity(self.scope.as_ref().permit()),
+                (*Held::value_of(self.scope.as_ptr()))
+                    .dispatch
+                    .assume_init(),
             )
         };
         if !sink.shared(permit) {
@@ -1046,7 +1057,7 @@ pub struct DecodeOwner<'s, A: TerminalAllocator> {
 }
 
 // SAFETY: the authority's own fields (`scope`, `pending`, `holder`,
-// `closed`, `ready`) are values it exclusively owns, its pending credit
+// `closed`, `dispatch`, `ready`) are values it exclusively owns, its pending credit
 // `Send` as every origin and owner is; the scope block it points to is
 // shared state reached only as for `ScopeRef`, so moving the authority to
 // another thread moves only those values.
@@ -1098,7 +1109,8 @@ impl<'s, A: TerminalAllocator> DecodeOwner<'s, A> {
     }
 
     /// Admit and allocate the scope's queue and reference count, then admit
-    /// its terminal dispatch write. The block's admissions are held in the
+    /// its terminal dispatch's write and its deferral's, each a unit of its
+    /// own. The block's admissions are held in the
     /// authority's pending credit with their origins (`stable::acquire`),
     /// every entry, a retry included, validated against its owner. A refusal
     /// retains what was admitted for the next call. Once `Ok`, later calls
@@ -1141,7 +1153,7 @@ impl<'s, A: TerminalAllocator> DecodeOwner<'s, A> {
             // initialization or Drop.
             at(ScopePlace::Initialization, || unsafe {
                 crate::bounded::decode::initialization::field(
-                    ptr::addr_of_mut!((*block.as_ptr()).value.dispatch),
+                    ptr::addr_of_mut!((*Held::value_of(block.as_ptr())).dispatch),
                     || {
                         MaybeUninit::new(Dispatch {
                             terminal: terminal::<A> as Terminal<A>,
@@ -1163,10 +1175,12 @@ impl<'s, A: TerminalAllocator> DecodeOwner<'s, A> {
         // SAFETY: as above: the field lies in the block this authority
         // holds, no reference exists yet, and the write was admitted.
         unsafe {
-            ptr::addr_of_mut!((*block.as_ptr()).value.deferral).write(MaybeUninit::new(Deferral {
-                next: Plain::new(None),
-                deferred: AtomicUsize::new(0),
-            }));
+            ptr::addr_of_mut!((*Held::value_of(block.as_ptr())).deferral).write(MaybeUninit::new(
+                Deferral {
+                    next: Plain::new(None),
+                    deferred: AtomicUsize::new(0),
+                },
+            ));
         }
         self.ready = true;
         Ok(())
@@ -1242,6 +1256,7 @@ impl<'s, A: TerminalAllocator> DecodeOwner<'s, A> {
     /// }
     /// // SAFETY: the binding owns nothing; its one cleanup unit is `Done`.
     /// unsafe impl Reclaim<Limits> for Wide {
+    ///     const DISPATCH_DEPTH: usize = 1;
     ///     type State = Words;
     ///     const INITIAL: Words = Words([0; 8]);
     ///     fn reclaim_step(
@@ -1461,18 +1476,16 @@ impl<'s, T: Reclaim<A>, A: Allocator> OwnedRecord<'s, T, A> {
             EMPTIED.admit(cleanup)?;
             return Ok(Reclaimed::Done);
         };
-        let mut held = Some(Record {
+        // While the block is not released the slot still owns it, so this
+        // temporary view never drops: its drop would transfer the block to
+        // the queue, on an unwind out of the step as on a return.
+        let mut held = core::mem::ManuallyDrop::new(Some(Record {
             block: current.block,
             owner: current.scope.owner(),
             marker: PhantomData::<(T, fn(T) -> T)>,
-        });
+        }));
         let result = Record::reclaim_step(&mut held, cleanup);
-        let released = held.is_none();
-        // While the block is not released the slot still owns it, so this
-        // temporary view must not transfer it to the queue. Forgetting the
-        // emptied view after release is a no-op.
-        core::mem::forget(held);
-        if released {
+        if held.is_none() {
             let handle =
                 core::mem::ManuallyDrop::new(slot.take().ok_or(BoundedError::PlanMismatch)?);
             // SAFETY: `handle` is never dropped, so its scope reference is read
@@ -1871,14 +1884,14 @@ mod tests {
     /// `queued` `u64` records queued and none held by a handle, derived from
     /// its states, there being no production sum of a scope's records'
     /// counts: a queue holding nothing reports `Done` at once
-    /// (`Reclaimer::step`, reclamation.rs:1127-1135) and the authority frees
-    /// its block in the same call (owned.rs `shutdown_step`, the block freed
-    /// once the queue is `Done` and its reference the only one), one call; a
-    /// queued record takes one call for its removal (reclamation.rs:1139-1163,
+    /// (`Reclaimer::step`, `Front::Empty`) and the authority frees its block
+    /// in the same call (`DecodeOwner::shutdown_step`, the block freed once
+    /// the queue is `Done` and its reference the only one), one call; a
+    /// queued record takes one call for its removal (`Reclaimer::step`,
     /// `Progress`) and one per cleanup call its state declares, a `u64`'s
     /// one (`Reclaim::remaining` of an integer binding, the drain's count in
     /// `crate::sync::models`' `DRAINED`), the last record's last call freeing
-    /// its block and reporting the queue `Done` (reclamation.rs:1185-1193),
+    /// its block and reporting the queue `Done` (`Ending::Free`),
     /// when the authority frees the scope in that same call. So two calls per
     /// queued record, or one for none.
     const fn shutdown_calls(queued: u64) -> u64 {

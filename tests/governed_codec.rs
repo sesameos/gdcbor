@@ -1,8 +1,190 @@
 //! Ordinary serialization selects policy and retains owned results.
 #![cfg(feature = "std")]
 
-use dcbor::bounded::governance::Governor;
+use dcbor::bounded::governance::{Governor, Progress};
 use dcbor::bounded::{BoundedError, Ceilings, LimitRefusal};
+
+#[test]
+fn retained_codec_transfers_between_workers_and_publishes_once() {
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let source = vec!["é".repeat(80), "abc".repeat(80)];
+    let expected = governor.encode(&source, Ceilings::UNLIMITED).unwrap();
+    let mut serialization = governor.serialization(Ceilings::UNLIMITED);
+    let mut encoding = serialization.start_encode(&source);
+    assert!(matches!(
+        encoding.resume().unwrap(),
+        Progress::Advanced | Progress::Suspended(LimitRefusal::Turn)
+    ));
+    let encoded = std::thread::scope(|threads| {
+        threads
+            .spawn(move || {
+                for _ in 0..100_000 {
+                    match encoding.resume().unwrap() {
+                        Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                        Progress::Complete(value) => {
+                            assert!(matches!(encoding.resume().unwrap(), Progress::Finished));
+                            return value;
+                        }
+                        outcome => panic!("unexpected encoding outcome: {outcome:?}"),
+                    }
+                }
+                panic!("encoding did not finish");
+            })
+            .join()
+            .unwrap()
+    });
+    assert_eq!(encoded.as_ref(), expected.as_ref());
+    // The one-shot decoding's work, unscheduled: what the scheduled
+    // decoding below must admit exactly, however its turns cut it.
+    let mut one_shot = governor.serialization(Ceilings::UNLIMITED);
+    let reference = one_shot.decode::<Vec<String>>(encoded.as_ref()).unwrap();
+    let one_shot_work = one_shot.usage().work;
+    let before = serialization.usage().work;
+    let mut decoding = serialization.start_decode::<Vec<String>>(encoded.as_ref());
+    // A scope's initialization admits several units, more than one turn's
+    // quantum: the first step may suspend for its turn, its admissions
+    // retained.
+    let first = decoding.resume();
+    assert!(
+        matches!(
+            first,
+            Ok(Progress::Advanced | Progress::Suspended(LimitRefusal::Turn))
+        ),
+        "the first decoding step: {first:?}"
+    );
+    let decoded = std::thread::scope(|threads| {
+        threads
+            .spawn(move || {
+                for _ in 0..100_000 {
+                    match decoding.resume().unwrap() {
+                        Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                        Progress::Complete(value) => {
+                            assert!(matches!(decoding.resume().unwrap(), Progress::Finished));
+                            return value;
+                        }
+                        outcome => panic!("unexpected decoding outcome: {outcome:?}"),
+                    }
+                }
+                panic!("decoding did not finish");
+            })
+            .join()
+            .unwrap()
+    });
+    assert_eq!(decoded.value(), &source);
+    let after = serialization.usage().work;
+    assert_eq!(
+        (after.values - before.values, after.bytes - before.bytes),
+        (one_shot_work.values, one_shot_work.bytes),
+        "the scheduled decoding admitted other work than the one-shot decoding: a \
+         suspension re-admitted or lost a unit"
+    );
+    drop((decoded, reference, encoded, expected));
+    assert_eq!(governor.live_bytes(), 0);
+}
+
+#[test]
+fn retained_decode_drop_at_every_cut_releases_on_another_worker() {
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    for cut in 0..10_000 {
+        let mut serialization = governor.serialization(Ceilings::UNLIMITED);
+        let mut decoding = serialization.start_decode::<Vec<String>>(b"\x82\x65hello\x65world");
+        let mut complete = false;
+        for _ in 0..cut {
+            match decoding.resume().unwrap() {
+                Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                Progress::Complete(value) => {
+                    assert_eq!(value.value(), &["hello", "world"]);
+                    drop(value);
+                    complete = true;
+                    break;
+                }
+                outcome => panic!("unexpected decoding outcome: {outcome:?}"),
+            }
+        }
+        std::thread::scope(|threads| threads.spawn(move || drop(decoding)).join().unwrap());
+        assert_eq!(governor.live_bytes(), 0, "cut {cut}");
+        if complete {
+            return;
+        }
+    }
+    panic!("no completion cut reached");
+}
+
+#[test]
+fn retained_decode_terminal_refusal_never_remints_authority() {
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut serialization = governor.serialization(Ceilings {
+        work: dcbor::bounded::WriteWork::new(0, 0),
+        ..Ceilings::UNLIMITED
+    });
+    let mut decoding = serialization.start_decode::<String>(b"\x65hello");
+    assert!(matches!(
+        decoding.resume(),
+        Err(dcbor::bounded::decode::DecodeError::Resource(
+            BoundedError::Refused(LimitRefusal::Work)
+        ))
+    ));
+    for _ in 0..1000 {
+        match decoding.resume().unwrap() {
+            Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+            Progress::Failed => {
+                assert!(matches!(decoding.resume().unwrap(), Progress::Finished));
+                assert_eq!(decoding.usage().live, 0);
+                return;
+            }
+            outcome => panic!("terminal refusal restarted decoding: {outcome:?}"),
+        }
+    }
+    panic!("cleanup did not finish");
+}
+
+#[test]
+fn cancelling_after_terminal_failure_cannot_reclassify_it() {
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut serialization = governor.serialization(Ceilings {
+        work: dcbor::bounded::WriteWork::new(0, 0),
+        ..Ceilings::UNLIMITED
+    });
+    let source = 7u64;
+    let mut encoding = serialization.start_encode(&source);
+    assert!(matches!(
+        encoding.resume(),
+        Err(BoundedError::Refused(LimitRefusal::Work))
+    ));
+    encoding.cancel();
+    for _ in 0..1000 {
+        match encoding.resume().unwrap() {
+            Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+            Progress::Failed => {
+                assert_eq!(encoding.usage().live, 0);
+                assert!(matches!(encoding.resume().unwrap(), Progress::Finished));
+                return;
+            }
+            outcome => panic!("failure reclassified: {outcome:?}"),
+        }
+    }
+    panic!("failed encoding cleanup did not finish");
+}
+
+#[test]
+fn explicit_cancellation_completes_without_becoming_failure() {
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut serialization = governor.serialization(Ceilings::UNLIMITED);
+    let mut decoding = serialization.start_decode::<String>(b"\x65hello");
+    decoding.cancel();
+    for _ in 0..1000 {
+        match decoding.resume().unwrap() {
+            Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+            Progress::Cancelled => {
+                assert_eq!(decoding.usage().live, 0);
+                assert!(matches!(decoding.resume().unwrap(), Progress::Finished));
+                return;
+            }
+            outcome => panic!("cancellation reclassified: {outcome:?}"),
+        }
+    }
+    panic!("cancelled decoding cleanup did not finish");
+}
 
 #[cfg(feature = "derive")]
 #[test]

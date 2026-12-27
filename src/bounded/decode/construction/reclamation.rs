@@ -130,15 +130,34 @@ pub(crate) struct Depth {
     at: usize,
     /// The root's declaration, taken at its first dispatch; `None` before.
     declared: Option<usize>,
+    /// The governed boxes entered on the path from the root
+    /// (`in_place::StableBox`): construction's count of recursion levels,
+    /// which each box refuses past its declared bound as input nested too
+    /// deeply. Carried to every part with the level, as the level is.
+    boxes: usize,
 }
 
 impl Depth {
-    /// No level entered and no root declared.
+    /// No level entered, no root declared, no box entered.
     pub(crate) const fn fresh() -> Self {
         Self {
             at: 0,
             declared: None,
+            boxes: 0,
         }
+    }
+
+    /// The governed boxes entered on the path from the root.
+    pub(crate) const fn boxes(&self) -> usize {
+        self.boxes
+    }
+
+    /// Enter one governed box: the boxes counted one more for every part
+    /// below it. Refused [`BoundedError::Overflow`] past `usize`, nothing
+    /// changed.
+    pub(crate) fn enter_box<R>(&mut self) -> Result<(), BoundedError<R>> {
+        self.boxes = self.boxes.checked_add(1).ok_or(BoundedError::Overflow)?;
+        Ok(())
     }
 
     /// Take `declared`, the root's dispatch depth, unless a root already
@@ -189,6 +208,7 @@ impl<'a, A: Allocator> Cleanup<'a, A> {
     pub(crate) fn declare(&mut self, declared: usize) {
         self.depth.declare(declared);
     }
+
     /// The capability over `policy`, minted where the engine dispatches
     /// cleanup, with an empty worklist. Every minting site hands the
     /// worklist on: the outermost frames through [`with_cleanup`], the
@@ -331,8 +351,13 @@ pub(crate) const fn admitted_depth<T: Reclaim<A>, A: Allocator>() {
 /// An observation distinguishes every state that differs in what is
 /// initialized, which allocations, blocks and permits are held, staged,
 /// published or awaiting release, how many cleanup units remain, and what
-/// the active child holds: a parent's observation embeds its active child's
-/// whole observation. It holds counts and phases, never an address.
+/// the active child holds. Parents embed their active child's observation
+/// inline up to a recursive edge. At that edge the inline position records
+/// the block phase and cleanup count; [`Reclaim::observe_permits`] delivers
+/// each installed level through [`CustodySink::boxed`] in the same traversal
+/// as its permit. Compare the root and all levels at one quiescent point:
+/// equal cleanup counts do not imply equal payload custody. Observations
+/// hold counts and phases, never an address.
 ///
 /// Observing requires the state's custody, which is exclusive: `observe`
 /// takes `&mut self`, so no shared access to a state ever reads it, and a
@@ -433,8 +458,8 @@ impl Reduction for Written {
 }
 
 // Every binding whose state is `Written` records the value written before
-// its build step reports `Done` (the integers' and scalars' bindings, and the
-// derive's unit payloads): a complete state is `Initialized`.
+// its build step reports `Done` (the scalars' bindings and the derive's unit
+// payloads): a complete state is `Initialized`.
 impl Uniform for Written {
     const COMPLETE: Self = Written::Initialized;
 }
@@ -684,6 +709,14 @@ impl<T, M: Mode> Place<T, M> {
         }
     }
 
+    /// This place in its observing mode.
+    pub const fn observe(self) -> Peek<T> {
+        Place {
+            place: self.place,
+            mode: PhantomData,
+        }
+    }
+
     /// The value, read through a shared borrow, which coexists with every
     /// other shared borrow and with every place derived before it, for as
     /// long as `custody`, the custody paired with this place, is borrowed
@@ -806,14 +839,6 @@ impl<T> Place<T, Build> {
             })
         }
     }
-
-    /// This place in its observing mode.
-    pub const fn observe(self) -> Peek<T> {
-        Place {
-            place: self.place,
-            mode: PhantomData,
-        }
-    }
 }
 
 impl<T> Place<T, Observe> {
@@ -917,22 +942,13 @@ impl<'c, T, S: ?Sized, M: Mode> Slot<'c, T, S, M> {
 
     /// This slot, observing, for the length of a borrow of it.
     pub fn observe(&mut self) -> PeekSlot<'_, T, S> {
-        Slot {
-            place: Place {
-                place: self.place.place,
-                mode: PhantomData,
-            },
-            custody: self.custody,
-        }
+        self.reborrow().into_observe()
     }
 
     /// This slot, observing, for the rest of its borrow.
     pub fn into_observe(self) -> PeekSlot<'c, T, S> {
         Slot {
-            place: Place {
-                place: self.place.place,
-                mode: PhantomData,
-            },
+            place: self.place.observe(),
             custody: self.custody,
         }
     }
@@ -1015,13 +1031,15 @@ impl<'c, T, S: ?Sized, M: Mode> Slot<'c, T, S, M> {
 ///   in any order: a cleanup step after `Done` reports `Done` and touches
 ///   nothing, and a count at any point reads only the state and what it
 ///   records as initialized.
-/// - *depth*: [`Self::DISPATCH_DEPTH`] is not understated.
+/// - *depth*: [`Self::DISPATCH_DEPTH`] is not understated, nor is
+///   [`Self::LEVEL_DEPTH`].
 /// - *count*: [`Self::remaining`] is not understated.
 pub unsafe trait Reclaim<A: Allocator>: Sized {
-    /// Upper bound on nested construction/reclamation dispatch, including self.
-    /// Implementations delegating to children must add their own fixed dispatch
-    /// overhead to the maximum child's bound, using saturating arithmetic.
-    /// The default is valid only for leaf bindings with no child dispatch.
+    /// Upper bound on nested construction/reclamation dispatch, including
+    /// self: 1 for a leaf, which dispatches no child; one more than the
+    /// deepest child's, by saturating arithmetic, for a binding that does.
+    /// Stated by every implementation: a default would let a container that
+    /// omits it compile as a leaf.
     /// Understating this bound violates the unsafe implementation contract.
     /// A root past [`MAX_DISPATCH_DEPTH`] fails to compile (`admitted_depth`);
     /// an understated declaration is refused at run time at the dispatch
@@ -1032,7 +1050,19 @@ pub unsafe trait Reclaim<A: Allocator>: Sized {
     /// drain meeting it aborts, as it does on every error. Neither is
     /// reclamation: the declaration bounds dispatch only for a binding that
     /// keeps this contract.
-    const DISPATCH_DEPTH: usize = 1;
+    const DISPATCH_DEPTH: usize;
+
+    /// The dispatch depth of one level of this value: [`Self::DISPATCH_DEPTH`]
+    /// with every recursion point inside it (a governed box) counted as that
+    /// point's own levels alone, never its payload's. What a recursion point
+    /// over this value multiplies by its declared nesting bound, so a
+    /// recursive type's declaration names no constant of its own. A binding
+    /// generic over children composes it from its children's `LEVEL_DEPTH`,
+    /// exactly as its `DISPATCH_DEPTH` from theirs; a leaf's is its
+    /// `DISPATCH_DEPTH`, the default. Understating it understates every
+    /// recursion point's declaration over this value, which the *depth*
+    /// obligation forbids.
+    const LEVEL_DEPTH: usize = Self::DISPATCH_DEPTH;
 
     /// The progress construction and cleanup retain across suspension, and
     /// the custody it holds ([`Custody`]).
@@ -1085,7 +1115,9 @@ pub unsafe trait Reclaim<A: Allocator>: Sized {
     /// through the slot observed, admitting, allocating, publishing and
     /// releasing nothing; a permit is named, never moved. A permit the
     /// operation's own record or a parent holds is that holder's to report.
-    /// A value that owns no permit reports nothing. Returns the completeness
+    /// A value that owns no permit reports nothing. A recursive block reports
+    /// its level through [`CustodySink::boxed`] before its permit, including
+    /// while awaiting release. Returns the completeness
     /// of every nested custody reported (an arena's, a queue's), combined
     /// ([`crate::bounded::observed_all`]); a value reporting none is
     /// `Complete`.
@@ -1169,10 +1201,28 @@ struct Header<A: Allocator, S: Atomics = Shipped> {
     custody: S::Cell<Holder>,
     /// Stepping caller only, once active: the cleanup calls the record may
     /// still take, its declared count when it became active
-    /// ([`Reclaim::remaining`]), saturated, which only overstates. Held in
-    /// the header's padding beside `custody`.
+    /// ([`Reclaim::remaining`]), as [`held_budget`] holds it. Held in the
+    /// header's padding beside `custody`.
     budget: S::Cell<u32>,
     _pin: PhantomPinned,
+}
+
+/// A declared count as a record's header holds it: itself below `u32::MAX`,
+/// and `u32::MAX` for every count from there up, which stands for "read it
+/// from the record" ([`Reclaimer::step`]) and is never spent as a count.
+fn held_budget(declared: u64) -> u32 {
+    u32::try_from(declared).unwrap_or(u32::MAX)
+}
+
+/// The budget held after a successful call of a record counted from the
+/// record itself, `before` and `after` the call: the count after it, which
+/// must have fallen. One that did not, or no longer fits in `u64`, leaves no
+/// call, so the next is refused.
+fn recounted(before: u64, after: Option<u64>) -> u32 {
+    match after {
+        Some(after) if after < before => held_budget(after),
+        _ => 0,
+    }
 }
 
 /// What a record's acquisition writes, whole: its header and the payload's
@@ -1253,6 +1303,16 @@ pub(crate) fn production_record<T: Reclaim<A>, A: Allocator>() -> (usize, usize,
     )
 }
 
+/// The queue's stepping flag, claimed by the caller that swapped it to true
+/// and released when this drops, on every return.
+struct Stepping<'a>(&'a AtomicBool);
+
+impl Drop for Stepping<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// What the queue holds at its front, observed without removing anything.
 enum Front {
     Empty,
@@ -1263,8 +1323,9 @@ enum Front {
 
 /// The scope queue's drain state, what its next steps read
 /// (`Reclaimer::step`): the remaining declared calls of the record whose
-/// cleanup is active, if one is; the records queued behind it; and whether
-/// the next removal's unit is admitted and retained.
+/// cleanup is active, if one is, `u32::MAX` standing for every count from
+/// there up; the records queued behind it; and whether the next removal's
+/// unit is admitted and retained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct QueuePosition {
     pub active: Option<u32>,
@@ -1434,7 +1495,7 @@ impl<A: Allocator> Reclaimer<A> {
         // its owner field unwritten, reached by field syntax; once written
         // the block is a record, its handle's from here.
         unsafe {
-            (*block.as_ptr()).value.owner.write(owner);
+            (*Held::value_of(block.as_ptr())).owner.write(owner);
             publish::<T, A>(block, RecordStage::Handle);
         }
         Ok(Record {
@@ -1554,12 +1615,6 @@ impl<A: Allocator> Reclaimer<A> {
         if self.stepping.swap(true, Ordering::Acquire) {
             return Ok(Reclaimed::Waiting);
         }
-        struct Stepping<'a>(&'a AtomicBool);
-        impl Drop for Stepping<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
         let _stepping = Stepping(&self.stepping);
         // Every unit of the step, the removal's and the record's own, is
         // cleanup: admitted through the one capability minted here.
@@ -1576,32 +1631,36 @@ impl<A: Allocator> Reclaimer<A> {
                 Front::InFlight => return Ok(Reclaimed::Waiting),
                 Front::Ready => {}
             }
+            // The front record's declared count, read before anything is
+            // admitted, removed or marked: one that does not fit in `u64`, a
+            // defect of the record's `Reclaim::remaining`, is refused as an
+            // overflow at every call, the record still queued and observed.
+            let front = NonNull::new(self.head.load(Ordering::Acquire))
+                .ok_or(BoundedError::PlanMismatch)?;
+            // SAFETY: the front record is queued, and only the stepping
+            // caller, this one, removes it or reads its state; a retiring
+            // thread writes its link alone.
+            let declared = unsafe { ((*front.as_ptr()).finish)(front, Ending::Count) }
+                .ok_or(BoundedError::Overflow)?;
             if !self.removal_admitted.load(Ordering::Relaxed) {
                 super::operation::REMOVAL.admit(&mut cleanup)?;
                 self.removal_admitted.store(true, Ordering::Relaxed);
             }
+            // Only this caller moves the front, so what it removes is the
+            // record counted above.
             let Some(head) = self.remove() else {
                 return Ok(Reclaimed::Waiting);
             };
             self.removal_admitted.store(false, Ordering::Relaxed);
-            // SAFETY: removal transferred exclusive custody to this caller,
-            // and the declared count reads its state as an observation does.
-            // A count that does not fit in `u64` is a defect of the record's
-            // `Reclaim::remaining`, refused as an overflow; one beyond the
-            // header's `u32` budget is held at `u32::MAX`, an understatement
-            // only past four billion calls (register 29.63).
+            // SAFETY: removal transferred exclusive custody to this caller.
             unsafe {
                 assert!((*head.as_ptr()).custody.get() == Holder::Queued);
                 (*head.as_ptr()).custody.set(Holder::Active);
+                (*head.as_ptr()).budget.set(held_budget(declared));
                 // The removal's exclusive custody, published before the step
                 // returns its progress.
                 ((*head.as_ptr()).finish)(head, Ending::Custody(RecordStage::Active));
                 self.active.store(head.as_ptr(), Ordering::Relaxed);
-                let declared =
-                    ((*head.as_ptr()).finish)(head, Ending::Count).ok_or(BoundedError::Overflow)?;
-                (*head.as_ptr())
-                    .budget
-                    .set(u32::try_from(declared).unwrap_or(u32::MAX));
             }
             return Ok(Reclaimed::Progress);
         };
@@ -1617,6 +1676,14 @@ impl<A: Allocator> Reclaimer<A> {
             if budget == 0 {
                 return Err(BoundedError::PlanMismatch);
             }
+            let finish = (*head.as_ptr()).finish;
+            // A count the header cannot hold is read from the record itself
+            // before and after the call.
+            let counted = if budget == u32::MAX {
+                Some(finish(head, Ending::Count).ok_or(BoundedError::Overflow)?)
+            } else {
+                None
+            };
             // The record's own cleanup is its operation's task's, under the
             // cleanup capability the queue's dispatch mints over `a`.
             let advance = (*head.as_ptr()).advance;
@@ -1624,13 +1691,14 @@ impl<A: Allocator> Reclaimer<A> {
             // Whatever the step deferred, refused or not, is the caller's
             // to perform.
             worklist.append(cleanup.worklist());
-            let advanced = advanced?;
-            // A successful call spends one; a refused one changed nothing.
-            (*head.as_ptr()).budget.set(budget - 1);
-            if advanced != Reclaimed::Done {
+            // A refused call changed nothing and spends nothing.
+            if advanced? != Reclaimed::Done {
+                (*head.as_ptr()).budget.set(match counted {
+                    None => budget - 1,
+                    Some(before) => recounted(before, finish(head, Ending::Count)),
+                });
                 return Ok(Reclaimed::Progress);
             }
-            let finish = (*head.as_ptr()).finish;
             self.active.store(ptr::null_mut(), Ordering::Relaxed);
             finish(head, Ending::Free);
         }
@@ -1660,12 +1728,6 @@ impl<A: Allocator> Reclaimer<A> {
         if self.stepping.swap(true, Ordering::Acquire) {
             return QueueObservation::Contended;
         }
-        struct Stepping<'a>(&'a AtomicBool);
-        impl Drop for Stepping<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
         let _stepping = Stepping(&self.stepping);
         // SAFETY: the active slot owns its block exclusively and the stepping
         // flag held here excludes its cleanup; its budget is only read.
@@ -1691,21 +1753,16 @@ impl<A: Allocator> Reclaimer<A> {
     /// entry stores ([`Record::observe_custody`], through the record's own
     /// dispatch), the owner of the acquisition that allocated it, never the
     /// scope that queues it. Records still held by their handles are their
-    /// handles' to report. The queue is walked as a stepper walks it, under the stepping
-    /// flag, so no record is removed or freed meanwhile; `Contended`,
-    /// nothing reported, when another caller is stepping. A record a
+    /// handles' to report. The queue is walked as a stepper walks it, under
+    /// the stepping flag, so no record is removed or freed meanwhile;
+    /// `Contended`, nothing reported, when another caller is stepping. A
+    /// record a
     /// retiring thread has published but not yet linked is not reached: the
     /// observer reads at a point where no handle is retiring. Admits,
     /// allocates and releases nothing.
     pub(crate) fn observe_custody(&self, sink: &mut dyn CustodySink<A::Permit>) -> PermitsObserved {
         if self.stepping.swap(true, Ordering::Acquire) {
             return PermitsObserved::Contended;
-        }
-        struct Stepping<'a>(&'a AtomicBool);
-        impl Drop for Stepping<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
         }
         let _stepping = Stepping(&self.stepping);
         let mut whole = PermitsObserved::Complete;
@@ -1767,7 +1824,7 @@ impl<'r, T: Reclaim<A>, A: Allocator> Record<'r, T, A> {
         // holder of the record exists and never again; the permit is only
         // read, and the payload is read through its slot observed.
         unsafe {
-            sink.begin(Some((*block.as_ptr()).value.owner.assume_init()));
+            sink.begin(Some((*Held::value_of(block.as_ptr())).owner.assume_init()));
             // Its block's permit under its actual holder's stage, read from
             // the header the holder transitions write.
             let holder = (*block.cast::<Header<A>>().as_ptr()).custody.get();
@@ -1830,9 +1887,9 @@ unsafe fn destination<'b, T: Reclaim<A>, A: Allocator>(
     unsafe {
         Slot::new(
             Place::root(NonNull::new_unchecked(ptr::addr_of_mut!(
-                (*block.as_ptr()).value.value
+                (*Held::value_of(block.as_ptr())).value
             ))),
-            &mut (*block.as_ptr()).value.head.state,
+            &mut (*Held::value_of(block.as_ptr())).head.state,
         )
     }
 }
@@ -1844,7 +1901,7 @@ unsafe fn destination<'b, T: Reclaim<A>, A: Allocator>(
 /// the returned borrow is live.
 unsafe fn published<'b, T: Reclaim<A>, A: Allocator>(block: NonNull<Block<T, A>>) -> &'b T {
     // SAFETY: forwarded from the caller.
-    unsafe { (&*ptr::addr_of!((*block.as_ptr()).value.value)).assume_init_ref() }
+    unsafe { (&*ptr::addr_of!((*Held::value_of(block.as_ptr())).value)).assume_init_ref() }
 }
 
 impl<A: Allocator, S: Atomics> Drop for Reclaimer<A, S> {
@@ -1889,7 +1946,7 @@ unsafe fn publish<T: Reclaim<A>, A: Allocator>(block: NonNull<Block<T, A>>, stag
     unsafe {
         A::custody(
             block.as_ref().permit(),
-            (*block.as_ptr()).value.owner.assume_init(),
+            (*Held::value_of(block.as_ptr())).owner.assume_init(),
             stage,
         );
     }
@@ -1967,9 +2024,118 @@ mod tests {
             cleanup.depth,
             Depth {
                 at: 0,
-                declared: Some(2)
+                declared: Some(2),
+                boxes: 0,
             }
         );
+    }
+
+    /// A header holds every count below `u32::MAX` as itself and every
+    /// other as `u32::MAX`; a record counted from itself keeps the count a
+    /// call left when it fell, and no call when it stood, rose or no longer
+    /// fits.
+    #[test]
+    fn a_held_budget_never_spends_a_count_it_cannot_hold() {
+        let most = u64::from(u32::MAX);
+        assert_eq!(held_budget(0), 0);
+        assert_eq!(held_budget(most - 1), u32::MAX - 1);
+        assert_eq!(held_budget(most), u32::MAX);
+        assert_eq!(held_budget(most + 1), u32::MAX);
+        assert_eq!(held_budget(u64::MAX), u32::MAX);
+        assert_eq!(recounted(most + 2, Some(most + 1)), u32::MAX);
+        assert_eq!(recounted(most, Some(most - 1)), u32::MAX - 1);
+        assert_eq!(recounted(most, Some(most)), 0, "a count that stood");
+        assert_eq!(recounted(most, Some(most + 1)), 0, "a count that rose");
+        assert_eq!(recounted(most, None), 0, "a count past u64");
+    }
+
+    /// A value whose cleanup count does not fit in `u64` for as many reads as
+    /// its state still holds, then is one call: a defective count, then a
+    /// sound one, so the record it leaves queued can still be reclaimed.
+    struct Uncounted;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Overflows(u8);
+
+    impl Custody for Overflows {
+        type Observation = Self;
+
+        fn observe(&mut self) -> Self {
+            *self
+        }
+    }
+
+    // SAFETY: the value holds nothing in any state: its one cleanup unit is
+    // admitted before it reports `Done`, and dispatches nothing. Its count
+    // is understated by none and overstated on purpose, which is sound.
+    unsafe impl<A: Allocator> Reclaim<A> for Uncounted {
+        const DISPATCH_DEPTH: usize = 1;
+        type State = Overflows;
+        const INITIAL: Overflows = Overflows(2);
+
+        fn reclaim_step(
+            _: Slot<'_, Self, Overflows>,
+            cleanup: &mut Cleanup<'_, A>,
+        ) -> BoundedResult<Reclaimed, A> {
+            Unit::new(Caller, 1, 0).admit(cleanup)?;
+            Ok(Reclaimed::Done)
+        }
+
+        fn remaining(mut slot: PeekSlot<'_, Self, Overflows>) -> Option<u64> {
+            let overflows = slot.custody();
+            match overflows.0.checked_sub(1) {
+                Some(left) => {
+                    overflows.0 = left;
+                    None
+                }
+                None => Some(1),
+            }
+        }
+
+        fn observe_permits(
+            _: PeekSlot<'_, Self, Overflows>,
+            _: &mut dyn CustodySink<A::Permit>,
+        ) -> PermitsObserved {
+            PermitsObserved::Complete
+        }
+    }
+
+    /// A queued record whose declared count overflows is refused at every
+    /// step, nothing admitted, removed or released, and stays queued; once
+    /// its count fits, the same record is removed and reclaimed whole.
+    #[test]
+    fn an_overflowing_count_leaves_its_record_queued() {
+        let mut a = Limits::unlimited();
+        let queue = Reclaimer::<Limits>::new();
+        let mut pending = stable::Pending::deferred();
+        let mut holder = None;
+        // SAFETY: the payload borrows nothing.
+        let block = unsafe { queue.allocate::<Uncounted>(&mut a, &mut pending, &mut holder) }
+            .expect("an unlimited acquisition");
+        let owner = pending.owner_id().unwrap_or(Identity::UNOBSERVED);
+        // SAFETY: the block was just granted by this queue, its owner stage
+        // not yet made, and nothing else holds it.
+        let record = unsafe { queue.own::<Uncounted>(block, owner, &mut a) }
+            .expect("an unlimited owner stage");
+        drop(record);
+        let step = |a: &mut Limits| owned::with_worklist(|worklist| queue.step(a, worklist));
+        let queued = QueueObservation::Observed(QueuePosition {
+            active: None,
+            queued: 1,
+            removal_admitted: false,
+        });
+        let (attempts, live) = (a.attempts(), a.live_bytes());
+        assert_ne!(live, 0, "the record holds its block");
+        for _ in 0..2 {
+            assert_eq!(step(&mut a), Err(BoundedError::Overflow));
+            assert_eq!(queue.queue_position(), queued, "the record left its queue");
+            assert_eq!(queue.outstanding(), 1);
+            assert_eq!(a.attempts(), attempts, "a refused count admitted work");
+            assert_eq!(a.live_bytes(), live, "a refused count released storage");
+        }
+        assert_eq!(step(&mut a), Ok(Reclaimed::Progress), "the removal");
+        assert_eq!(step(&mut a), Ok(Reclaimed::Done), "the record's cleanup");
+        assert_eq!(a.live_bytes(), 0);
     }
 
     /// A prefix's class is its count: two prefixes of one count are one

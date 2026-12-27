@@ -11,6 +11,8 @@
 
 use std::path::Path;
 
+use dcbor_record::Rigor;
+
 /// The tightness families, from their one inventory
 /// (`tests/data/tightness/families.rs`): [`FAMILIES`], recorded in every
 /// variant, and [`CUSTOM_STD_FAMILIES`], code compiled only over the forked
@@ -107,8 +109,10 @@ pub fn current_file(path: &Path, configuration: &str) -> Result<(), Fault> {
 
 /// Every record the configuration must hold under `root`, the repository:
 /// for each variant, its admission traces and each family's tightness
-/// ratios; and every recording budget ([`dcbor_record::budgets::inventory`]).
-pub fn inventory(root: &Path) -> Vec<std::path::PathBuf> {
+/// ratios; and every recording budget ([`dcbor_record::budgets::inventory`])
+/// of `layers`. A recording run writes one layer's budgets, so it is held to
+/// that layer; the repository's evidence is held to [`Rigor::ALL`].
+pub fn inventory(root: &Path, layers: &[Rigor]) -> Vec<std::path::PathBuf> {
     let data = root.join("tests").join("data");
     let mut paths = Vec::new();
     for (suffix, _) in VARIANTS {
@@ -123,15 +127,17 @@ pub fn inventory(root: &Path) -> Vec<std::path::PathBuf> {
     }
     paths.extend(
         dcbor_record::budgets::inventory()
+            .filter(|selection| layers.contains(&selection.rigor))
             .map(|selection| data.join("budgets").join(selection.name)),
     );
     paths
 }
 
-/// Every fault of the inventory under `root` against `configuration`,
-/// described: empty when every record is present and current.
-pub fn evidence(root: &Path, configuration: &str) -> Vec<String> {
-    inventory(root)
+/// Every fault of the inventory of `layers` under `root` against
+/// `configuration`, described: empty when every record is present and
+/// current.
+pub fn evidence(root: &Path, layers: &[Rigor], configuration: &str) -> Vec<String> {
+    inventory(root, layers)
         .iter()
         .filter_map(|path| {
             current_file(path, configuration)
@@ -202,7 +208,7 @@ mod tests {
     fn the_inventory_is_every_family_of_every_variant() {
         let root = std::env::temp_dir().join(format!("dcbor-gate-records-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let paths = inventory(&root);
+        let paths = inventory(&root, &Rigor::ALL);
         assert_eq!(
             paths.len(),
             VARIANTS.len() * (1 + FAMILIES.len())
@@ -221,15 +227,40 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, dcbor_record::render("this", ["row"])).unwrap();
         }
-        assert_eq!(evidence(&root, "this"), Vec::<String>::new());
+        assert_eq!(evidence(&root, &Rigor::ALL, "this"), Vec::<String>::new());
         std::fs::write(&paths[0], dcbor_record::render("that", ["row"])).unwrap();
         std::fs::remove_file(&paths[1]).unwrap();
         std::fs::write(&paths[2], "").unwrap();
-        let faults = evidence(&root, "this");
+        let faults = evidence(&root, &Rigor::ALL, "this");
         assert_eq!(faults.len(), 3, "{faults:#?}");
         assert!(faults[0].contains("stale configuration"));
         assert!(faults[1].contains("missing or empty evidence"));
         assert!(faults[2].contains("missing or empty evidence"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A layer's evidence is every trace and ratio and that layer's budgets:
+    /// a stale budget of the other layer is no fault of it, one of its own
+    /// is, and the layers together are the whole inventory.
+    #[test]
+    fn a_layers_evidence_is_held_to_its_own_budgets() {
+        let root = std::env::temp_dir().join(format!("dcbor-gate-layers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for path in inventory(&root, &Rigor::ALL) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, dcbor_record::render("this", ["row"])).unwrap();
+        }
+        let stale = root.join("tests/data/budgets/emission.exhaustive.full.txt");
+        std::fs::write(&stale, dcbor_record::render("that", ["row"])).unwrap();
+        assert_eq!(
+            evidence(&root, &[Rigor::Fast], "this"),
+            Vec::<String>::new()
+        );
+        for layers in [&[Rigor::Exhaustive][..], &Rigor::ALL] {
+            let faults = evidence(&root, layers, "this");
+            assert_eq!(faults.len(), 1, "{layers:?}: {faults:#?}");
+            assert!(faults[0].contains("emission.exhaustive.full.txt: stale configuration"));
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

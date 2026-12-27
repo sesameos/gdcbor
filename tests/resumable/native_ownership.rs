@@ -3,8 +3,22 @@ use super::harness::*;
 use super::support::{
     self, Fault, Finding, Retirement, pipeline::Unwitnessed, refusal_matrix, rigor::rigor,
 };
-use dcbor::bounded::decode::decode_typed;
-use dcbor::bounded::{Allocator, BoundedError, Owned};
+use dcbor::ByteString;
+use dcbor::bounded::decode::construction::in_place::{
+    BindingContext, BufferObservation, Building, Built, ConstructionCost, InPlace, build_part,
+    observe_part, reclaim_part, remaining_part, reported,
+};
+use dcbor::bounded::decode::construction::reclamation::{
+    Cleanup, Mode, PeekSlot, Reclaim, Reclaimed, Slot,
+};
+use dcbor::bounded::decode::construction::{ConstructPhase, DecodeOwner, TypedPosition};
+use dcbor::bounded::decode::{ConstructResult, Options, decode_typed};
+use dcbor::bounded::{
+    Allocator, BoundedError, Custodial, CustodySink, PermitsObserved, PublishedArena,
+    TransferRefusal,
+};
+use std::ptr::addr_of_mut;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // The input, the parse and the value's separate lifetimes, and a refused
 // construction's release of its completed fields, are the one typed engine's
@@ -58,16 +72,6 @@ fn cancellation_at_every_actual_constructor_admission_returns_capacity() {
 
 #[test]
 fn completed_field_values_not_just_permits_survive_later_refusal() {
-    use dcbor::bounded::decode::construction::in_place::{
-        BindingContext, Building, Built, ConstructionCost, InPlace, build_part, reclaim_part,
-        remaining_part, reported,
-    };
-    use dcbor::bounded::decode::construction::reclamation::{
-        Cleanup, Mode, PeekSlot, Reclaim, Reclaimed, Slot,
-    };
-    use dcbor::bounded::decode::{ConstructResult, Options};
-    use std::ptr::addr_of_mut;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     static CREATED: AtomicUsize = AtomicUsize::new(0);
     static DROPPED: AtomicUsize = AtomicUsize::new(0);
     struct Tracked(String);
@@ -147,7 +151,7 @@ fn completed_field_values_not_just_permits_survive_later_refusal() {
             slot: PeekSlot<'_, Self, Self::State>,
             sink: &mut dyn dcbor::bounded::CustodySink<A::Permit>,
         ) -> dcbor::bounded::PermitsObserved {
-            <String as Reclaim<A>>::observe_permits(field::<A, _>(slot), sink)
+            observe_part::<String, A>(field::<A, _>(slot), sink)
         }
     }
     impl Drop for Tracked {
@@ -161,7 +165,7 @@ fn completed_field_values_not_just_permits_survive_later_refusal() {
     let dropped = DROPPED.load(Ordering::SeqCst);
     suite(|run, policy| {
         run.holding(
-            dcbor::bounded::decode::construction::DecodeOwner::new(),
+            DecodeOwner::new(),
             Retirement::Scope,
             &Unwitnessed,
             |owner| {
@@ -294,7 +298,6 @@ fn output_moved_to_another_thread_releases_only_at_the_last_owner() {
 // production acquisition protocol.
 #[test]
 fn split_merge_zero_and_refused_transfers_preserve_exact_capacity() {
-    use dcbor::bounded::TransferRefusal;
     let capacity = 4096;
     let mut pool = Limits::new(u64::MAX, u64::MAX, capacity);
     let mut first = pool.allocate(3).unwrap();
@@ -358,15 +361,11 @@ enum Held {
 }
 
 fn held<N>(
-    position: &dcbor::bounded::decode::construction::TypedPosition<
+    position: &TypedPosition<
         N,
-        dcbor::bounded::decode::construction::in_place::SessionObservation<
-            dcbor::bounded::decode::construction::in_place::BufferObservation,
-        >,
+        dcbor::bounded::decode::construction::in_place::SessionObservation<BufferObservation>,
     >,
 ) -> Option<Held> {
-    use dcbor::bounded::decode::construction::in_place::BufferObservation;
-    use dcbor::bounded::decode::construction::{ConstructPhase, TypedPosition};
     match position {
         TypedPosition::Parse(parse) if parse.allocated => Some(Held::ParserScratch),
         TypedPosition::Construct(construct) => match construct.detail.phase {
@@ -389,8 +388,6 @@ fn held<N>(
 
 #[test]
 fn ownership_is_accounted_at_every_phase_transition_and_cancellation() {
-    use dcbor::ByteString;
-    use dcbor::bounded::decode::construction::DecodeOwner;
     let payload: Vec<u8> = (0..65536u32).map(|i| (i % 251) as u8).collect();
     let wire = dcbor::CBOR::to_byte_string(&payload).to_cbor_data();
     let len = wire.len() as u64;
@@ -496,10 +493,9 @@ fn ownership_is_accounted_at_every_phase_transition_and_cancellation() {
 
 #[test]
 fn failed_growth_keeps_old_reservation_until_a_successful_replacement() {
-    use dcbor::bounded::{Custodial, CustodySink, PermitsObserved};
     struct Growth {
-        storage: PublishedArena<u8>,
-        blocker: Option<Tenant<1023>>,
+        storage: PublishedArena<u8, Reservation>,
+        blocker: Option<PublishedArena<[u8; 1023], Reservation>>,
     }
     impl Custodial<Reservation> for Growth {
         fn observe_custody(&mut self, sink: &mut dyn CustodySink<Reservation>) -> PermitsObserved {
@@ -520,29 +516,46 @@ fn failed_growth_keeps_old_reservation_until_a_successful_replacement() {
         let next = run.shared_policy(pool);
         run.holding(
             Growth {
-                storage: PublishedArena {
-                    storage: Owned::new(),
-                    owner: Some(owner.id()),
-                },
+                storage: PublishedArena::default(),
                 blocker: None,
             },
             Retirement::Released,
             &Unwitnessed,
             |growth| {
                 growth.with_policy(first, |growth, m| {
-                    growth.storage.storage.push(7, m, &owner).unwrap();
+                    growth.storage.push(7, m, &owner).unwrap();
                     assert_eq!(m.live_bytes(), 4);
+                    assert_eq!(growth.storage.owner(), Some(owner.id()));
                 });
                 growth.with_policy(pool, |growth, m| {
                     growth.blocker = Some(occupy::<1023>(m, &tenant));
                 });
                 growth.with_policy(first, |growth, m| {
+                    let before = growth.storage.permit().map(Reservation::identity);
                     assert!(matches!(
-                        growth.storage.storage.reserve(256, m, &owner),
+                        growth.storage.reserve(256, m, &owner),
                         Err(BoundedError::Refused(LimitRefusal::Storage))
                     ));
-                    assert_eq!(growth.storage.storage.as_slice(), &[7]);
+                    assert_eq!(growth.storage.as_slice(), &[7]);
+                    assert_eq!(
+                        growth.storage.permit().map(Reservation::identity),
+                        before,
+                        "a refused growth replaced the held permit"
+                    );
+                    assert_eq!(growth.storage.owner(), Some(owner.id()));
                     assert_eq!(m.live_bytes(), 4096);
+                });
+                // A growth under another owner than the one the held
+                // allocation was granted under is refused before anything
+                // is admitted: the arena's owner is never replaced.
+                growth.with_policy(next, |growth, m| {
+                    let attempts = m.attempts();
+                    assert!(matches!(
+                        growth.storage.reserve(256, m, &tenant),
+                        Err(BoundedError::PlanMismatch)
+                    ));
+                    assert_eq!(m.attempts(), attempts, "a foreign growth admitted work");
+                    assert_eq!(growth.storage.owner(), Some(owner.id()));
                 });
                 let blocker = growth
                     .value()
@@ -552,8 +565,9 @@ fn failed_growth_keeps_old_reservation_until_a_successful_replacement() {
                 growth.holding(blocker, Retirement::Released, |_| ());
                 growth.with_policy(pool, |_, m| assert_eq!(m.live_bytes(), 4));
                 growth.with_policy(next, |growth, m| {
-                    growth.storage.storage.reserve(256, m, &owner).unwrap();
-                    assert_eq!(growth.storage.storage.as_slice(), &[7]);
+                    growth.storage.reserve(256, m, &owner).unwrap();
+                    assert_eq!(growth.storage.as_slice(), &[7]);
+                    assert_eq!(growth.storage.owner(), Some(owner.id()));
                     assert!(m.live_bytes() > 4);
                 });
             },

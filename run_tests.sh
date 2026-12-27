@@ -4,49 +4,138 @@ set -e
 # Run from the workspace root wherever the script is invoked from.
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
-# Focused ownership qualification precedes the feature matrix. Build every
-# selected target before executing any test; use the same feature selection
-# for both steps so execution observes the compiled source.
-# Usage: ./run_tests.sh [--ownership|--format]
-case "${1:-}" in
-    --format)
-        if (($# != 1)); then
-            echo "usage: ./run_tests.sh [--ownership|--format]" >&2
+# The standard library this shell builds against (flake.nix,
+# DCBOR_CONFIGURATION), decided before any build: the custom-std shell's
+# library from usrbinkat/rust, which custom-std-collections requires (the
+# B-tree construction, the hash map bucket enumeration and the stepped tree
+# cursor), or the stable shell's stock library. Any other configuration is
+# refused, so no run omits those features silently. Sets STANDARD_LIBRARY and
+# COLLECTIONS, the feature the custom library adds to every selection.
+standard_library() {
+    case "${DCBOR_CONFIGURATION:-}" in
+        *"library usrbinkat/rust@"*)
+            STANDARD_LIBRARY=custom
+            COLLECTIONS=",custom-std-collections"
+            ;;
+        *"library rust-src-"*)
+            STANDARD_LIBRARY=stock
+            COLLECTIONS=""
+            ;;
+        *)
+            echo "DCBOR_CONFIGURATION names no standard library: run in a shell of flake.nix" >&2
             exit 2
-        fi
-        cargo fmt --all
-        exit
-        ;;
-    --ownership)
-        if (($# != 1)); then
-            echo "usage: ./run_tests.sh [--ownership|--format]" >&2
-            exit 2
-        fi
-        ownership_targets=(
-            --lib
-            --test governed_codec
-            --test optional_admission
-            --test reclamation_owner
-            --test unsafe_census
-        )
-        cargo test --no-run --features derive "${ownership_targets[@]}"
-        cargo test --features derive --lib bounded::decode::construction::in_place
-        cargo test --features derive --lib checked_text::tests
-        cargo test --features derive \
-            --test governed_codec --test optional_admission \
-            --test reclamation_owner --test unsafe_census
-        cargo test -p dcbor-cddl-check --test correspondence
-        cargo test --doc --features derive bounded::governance::codec
-        exit
-        ;;
-    "")
-        ;;
-    *)
-        echo "usage: ./run_tests.sh [--ownership|--format]" >&2
-        exit 2
-        ;;
+            ;;
+    esac
+}
+
+# The categories, exactly one per run, never one from inside another. No
+# argument runs nothing: the long tests take hours and start only by name.
+#
+# Each category states its expected time and the run it was measured on. A time
+# is a whole passing run's, summed over its shells, never an estimate: every
+# run prints its own (`time_run`, tests/gate-common.sh), and a category no
+# whole run has been timed on says so.
+# Whoever runs one whole replaces its line with what that run printed.
+usage() {
+    cat >&2 <<'USAGE'
+usage: ./run_tests.sh CATEGORY
+
+  --short   one feature selection, in both shells: every unit test of the
+            library, the governed, admission, reclamation and unsafe-census
+            targets, the CDDL correspondence and the governed codec's doctests
+            time: 8m14s (2026-12-27): stable 4m13s, custom-std 4m01s
+  --long    the whole feature matrix, sweeps, latency, workspace and lints
+            time: UNMEASURED at either layer (DCBOR_RIGOR=fast, the default,
+            or exhaustive), in both shells
+  --red     test adequacy: planted defects each test must refuse
+            --red {nightly|stable|kani} [RUNNER...] [--only NAME...]
+            time: UNMEASURED for every channel; each control rebuilds and
+            runs its test at least twice, planted and restored
+  --format  format the sources; tests nothing
+            time: 15s (2026-12-27)
+
+Run it from any shell: it enters the development shells it needs, --short and
+--long the stable one, then the custom-std one. Inside one, it stays there.
+USAGE
+    exit 2
+}
+
+category="${1:-}"
+case "$category" in
+    --short | --long | --format) (($# == 1)) || usage ;;
+    --red) (($# >= 2)) || usage ;;
+    *) usage ;;
 esac
 
+# Outside a shell of flake.nix, run the category in each shell it needs, the
+# first failure ending the run. A red channel's shell is the one holding its
+# compiler (tests/controls.sh); every shell holds Kani.
+if [[ -z "${DCBOR_CONFIGURATION:-}" ]]; then
+    case "$category ${2:-}" in
+        "--short " | "--long ") shells=(stable custom-std) ;;
+        "--format " | "--red stable") shells=(stable) ;;
+        "--red nightly" | "--red kani") shells=(custom-std) ;;
+        *) usage ;;
+    esac
+    for shell in "${shells[@]}"; do
+        echo "=== $category: $shell shell ==="
+        nix develop "$PWD#$shell" --command ./run_tests.sh "$@"
+    done
+    exit
+fi
+
+# What this run takes in this shell, printed when it ends.
+# shellcheck source=tests/gate-common.sh
+source tests/gate-common.sh
+time_run "$*, rigor ${DCBOR_RIGOR:-fast}, $DCBOR_CONFIGURATION"
+
+if [[ "$category" == --format ]]; then
+    cargo fmt --all
+    exit
+fi
+
+# ============================== SHORT ==============================
+# Build every selected target before executing any test; use the same feature
+# selection for both steps so execution observes the compiled source. Under
+# the custom library the selection includes custom-std-collections, so the
+# B-tree binding is qualified with the others. Always the fast layer
+# (tests/support/rigor.rs), whatever the environment asks: an exhaustive run
+# is a long one.
+if [[ "$category" == --short ]]; then
+    export DCBOR_RIGOR=fast
+    standard_library
+    echo "standard library: $STANDARD_LIBRARY"
+    short_features="derive$COLLECTIONS"
+    short_tests=(
+        --test governed_borrow
+        --test governed_codec
+        --test governed_destination
+        --test governed_inspection
+        --test governed_protected
+        --test optional_admission
+        --test reclamation_owner
+        --test unsafe_census
+        --test uuid_bytes
+    )
+    cargo test --no-run --features "$short_features" --lib "${short_tests[@]}"
+    cargo test --features "$short_features" --lib "${short_tests[@]}"
+    cargo test -p dcbor-cddl-check --test correspondence
+    cargo test --doc --features "$short_features" bounded::governance::codec
+    exit
+fi
+
+# =============================== RED ===============================
+# Tests that must fail: the evidence tooling's own tests, then each planted
+# control seen refused by its rule. Their one implementation is
+# tests/red-green.sh; the short and long tests neither run nor read them.
+if [[ "$category" == --red ]]; then
+    shift
+    # Not exec'd: this shell outlives it to print what the run took.
+    bash tests/red-green.sh "$@"
+    exit
+fi
+
+# =============================== LONG ==============================
 TERM_PURPLE='\033[0;35m'
 TERM_BOLD='\033[1m'
 TERM_RESET='\033[0m'
@@ -70,6 +159,9 @@ case "$DCBOR_RIGOR" in
 esac
 section "rigor: $DCBOR_RIGOR"
 
+standard_library
+section "standard library: $STANDARD_LIBRARY"
+
 # The exhaustive layer's numeric sweeps (src/float.rs: every binary32
 # pattern through the reduction, and the full spread of binary32 and
 # binary64 patterns through both encoders) run once, optimized, with debug
@@ -92,10 +184,8 @@ if [[ "$DCBOR_RIGOR" == exhaustive ]]; then
     done
 fi
 
-# Implementation validation only. The evidence tooling's own tests (the
-# record format, the model-bounds and census rows, the gate tool) and the
-# planted controls are test adequacy, a separate track: tests/red-green.sh.
-# Nothing here runs or reads them.
+# The evidence tooling's packages (the record format, the model-bounds and
+# census rows, the gate tool) are tested by the red category alone.
 TOOLING=(dcbor-record dcbor-model-bounds dcbor-census dcbor-gate)
 tooling_excludes=()
 for package in "${TOOLING[@]}"; do
@@ -155,11 +245,17 @@ test_only_features "no_std,multithreaded,num-bigint"
 test_additional_features "multithreaded"
 test_additional_features "num-bigint"
 test_additional_features "multithreaded,num-bigint"
-# Bounded map encoding over the hashbrown fork. custom-std-collections is not
-# run here: it requires the standard library built from usrbinkat/rust.
+# Bounded map encoding over the hashbrown fork.
 test_additional_features "hashbrown"
 test_additional_features "derive,hashbrown"
 test_additional_features "derive,hashbrown,multithreaded,num-bigint"
+
+# custom-std-collections, under the custom library alone (standard_library).
+if [[ "$STANDARD_LIBRARY" == custom ]]; then
+    test_additional_features "custom-std-collections"
+    test_additional_features "derive,custom-std-collections"
+    test_additional_features "derive,hashbrown,custom-std-collections,multithreaded,num-bigint"
+fi
 
 section "All Default Features and doctests"
 cargo test --quiet -- "${skips[@]}"
@@ -172,10 +268,12 @@ section "Host step-latency qualification"
 DCBOR_LATENCY_QUALIFICATION=1 cargo test --quiet --test resumable_contract latency::
 
 # The legs above select the root package; every other member's own targets,
-# the derive crate's included, are tested and linted here on the stock
-# toolchain, the evidence tooling (TOOLING) excepted.
+# the derive crate's included, are tested and linted here against this
+# shell's library, with its collections under the custom one, the evidence
+# tooling (TOOLING) excepted.
 section "Workspace: every member's targets but the evidence tooling"
-cargo test --quiet --workspace "${tooling_excludes[@]}" --features derive,hashbrown,multithreaded,num-bigint -- "${skips[@]}"
-cargo clippy --workspace "${tooling_excludes[@]}" --all-targets --features derive,hashbrown,multithreaded,num-bigint -- -D warnings
+workspace_features="derive,hashbrown,multithreaded,num-bigint$COLLECTIONS"
+cargo test --quiet --workspace "${tooling_excludes[@]}" --features "$workspace_features" -- "${skips[@]}"
+cargo clippy --workspace "${tooling_excludes[@]}" --all-targets --features "$workspace_features" -- -D warnings
 
 cargo fmt --all -- --check

@@ -84,22 +84,23 @@ all-features lib bounded::decode::storage::tests::every_initialization_prefix_dr
 all-features lib bounded::decode::header::attribution::every_place_of_a_head_is_within_its_term
 all-features lib bounded::decode::terms_tests::quick_only_text_costs_its_quick_check_alone
 all-features lib bounded::decode::terms_tests::the_stack_term_covers_nesting
-all-features lib bounded::encoding::buckets::attribution::
-all-features lib bounded::encoding::bound_tests::a_bignums_passes_are_observed_digit_unit_by_digit_unit
-all-features lib bounded::encoding::bound_tests::a_preparation_admits_a_wide_inspection_a_turn_at_a_time
-all-features lib bounded::encoding::bound_tests::retired_plan_consumes_prepaid_releases_before_admitted_completion
-all-features lib bounded::encoding::bound_tests::shape_and_preparation_reject_the_same_invalid_map_protocols
-all-features lib bounded::encoding::bound_tests::keys_holding_gapped_maps_are_compacted_before_they_are_ordered
+all-features lib bounded::encoding::buckets::tests::
+all-features lib bounded::encoding::preparation::tests::engine::a_bignums_passes_are_observed_digit_unit_by_digit_unit
+all-features lib bounded::encoding::preparation::tests::engine::a_preparation_admits_a_wide_inspection_a_turn_at_a_time
+all-features lib bounded::encoding::preparation::tests::custody::retired_plan_consumes_prepaid_releases_before_admitted_completion
+all-features lib bounded::encoding::preparation::tests::engine::shape_and_preparation_reject_the_same_invalid_map_protocols
+all-features lib bounded::encoding::preparation::tests::engine::keys_holding_gapped_maps_are_compacted_before_they_are_ordered
+all-features lib bounded::encoding::preparation::tests::engine::the_in_place_construction_is_the_constructed_one
 # Destruction in place and released prefixes: a preparation's published
-# text continuation destroyed before the next text initializes the field
-# again (encoding.rs, `retire_text`); an owned preparation's drained
-# preparation dropped in its record; and every prefix record (parse,
+# text continuation destroyed before the next text initializes its storage
+# again (decode/initialization.rs, `InPlaceCell::retire`); an owned preparation's drained
+# preparation retired in its record's cell; and every prefix record (parse,
 # construction, plan, borrowed input) released at every cut and stepped,
 # counted, observed and refused after `Done`. A read of a destroyed
 # continuation, a dropped preparation or parser, or a released prefix's
 # fields reads freed or uninitialized memory, which only Miri observes.
-all-features lib bounded::encoding::bound_tests::every_text_continuation_is_destroyed_before_its_next_text
-all-features lib bounded::encoding::plan_record::
+all-features lib bounded::encoding::preparation::tests::custody::every_text_continuation_is_destroyed_before_its_next_text
+all-features lib bounded::encoding::owned::tests::
 all-features lib bounded::decode::construction::parse::released::
 all-features lib bounded::decode::construction::construct::released::
 all-features lib bounded::decode::construction::input::released::
@@ -165,5 +166,5 @@ no_std lib bounded::tests::a_trees_entries_take_canonical_key_order_not_tree_ord
 # Code only the crate's default build compiles: a preparation that charges
 # no bucket traversal and retains no bucket cursor, with neither hashbrown
 # nor the forked collections, reached by preparing a map without them.
-std lib bounded::encoding::bound_tests::shape_and_preparation_reject_the_same_invalid_map_protocols
-std lib bounded::encoding::bound_tests::keys_holding_gapped_maps_are_compacted_before_they_are_ordered
+std lib bounded::encoding::preparation::tests::engine::shape_and_preparation_reject_the_same_invalid_map_protocols
+std lib bounded::encoding::preparation::tests::engine::keys_holding_gapped_maps_are_compacted_before_they_are_ordered

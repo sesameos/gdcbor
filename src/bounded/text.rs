@@ -121,8 +121,11 @@ mod tests {
 
     use super::super::tests::{check, limited};
     use super::*;
-    use crate::bounded::{BoundedError, LimitRefusal, Limits};
+    use crate::bounded::decode::construction::reclamation::Reclaimed;
+    use crate::bounded::encoding::{Preparation, Schema, Shape, prepare_bound};
+    use crate::bounded::{BoundedError, Family, LimitRefusal, Limits, Reservation, Step, within};
     use crate::{ByteString, CBOR};
+    use core::ops::ControlFlow;
 
     /// Each text's bounded encoding is the symbolic one, which normalizes
     /// through `unicode-normalization`'s own `.nfc()` iterator: the oracle
@@ -323,8 +326,9 @@ mod tests {
 
     /// Normalization pressure is refused before the allocation, or the
     /// comparison, that would pass the allowance: the refusal is the
-    /// budget's own, nothing beyond the allowance was requested, and
-    /// everything requested is released.
+    /// budget's own, nothing beyond the allowance was requested or admitted
+    /// as foreground work, and everything requested is released by the
+    /// preparation's cleanup, admitted as cleanup, which no allowance counts.
     #[test]
     fn combining_pressure_is_refused_within_its_allowance() {
         let mut text = String::from("a");
@@ -343,13 +347,51 @@ mod tests {
             scratch.requested_bytes()
         );
         assert_eq!(scratch.live_bytes(), 0);
+        // The work allowance refuses the preparation partway, holding what
+        // it requested; its own cleanup then releases all of it, admitted as
+        // cleanup, which the allowance does not count.
+        let value: &str = text.as_str();
+        let source: &dyn Schema = &value;
+        let shape = Shape::of(source, &mut Limits::unlimited()).expect("a text has a shape");
+        let bound = prepare_bound::<Reservation, Family, ()>(shape).expect("the bound fits");
         let mut comparisons = limited(500);
-        assert_eq!(
-            crate::bounded::prepare(text.as_str(), &mut comparisons).map(|prepared| prepared.len()),
-            Err(BoundedError::Refused(LimitRefusal::Work))
+        let mut preparation = Preparation::<Reservation, Family>::new(source);
+        let refusal = within("the refused preparation", bound, || {
+            match preparation.step(&mut comparisons) {
+                Ok(Step::Progress) => ControlFlow::Continue(()),
+                Ok(Step::Complete(_)) => panic!("a preparation past its allowance completed"),
+                Ok(Step::Finished) => panic!("a refused preparation reported finished"),
+                Err(error) => ControlFlow::Break(error),
+            }
+        });
+        assert_eq!(refusal, BoundedError::Refused(LimitRefusal::Work));
+        let foreground = comparisons.used().values - comparisons.cleanup_used().values;
+        assert!(foreground <= 500, "{foreground} foreground values admitted");
+        assert!(
+            comparisons.live_bytes() > 0,
+            "the refused preparation held nothing to clean up"
         );
-        assert!(comparisons.used().values <= 500);
-        assert_eq!(comparisons.live_bytes(), 0);
+        let cleanup_before = comparisons.cleanup_used().values;
+        within(
+            "the refused preparation's cleanup",
+            bound,
+            || match preparation.reclaim_step(&mut comparisons) {
+                Ok(Reclaimed::Done) => ControlFlow::Break(()),
+                Ok(_) => ControlFlow::Continue(()),
+                Err(error) => panic!("cleanup is not refused by the work allowance: {error:?}"),
+            },
+        );
+        assert!(
+            comparisons.cleanup_used().values > cleanup_before,
+            "the refused preparation's cleanup admitted nothing as cleanup"
+        );
+        assert_eq!(
+            comparisons.used().values - comparisons.cleanup_used().values,
+            foreground,
+            "cleanup was charged as foreground work"
+        );
+        assert_eq!(comparisons.live_bytes(), 0, "the cleanup left storage held");
+        drop(preparation);
     }
 
     /// The most decomposed parts per UTF-8 byte the normalization bound

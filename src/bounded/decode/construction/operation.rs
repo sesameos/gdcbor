@@ -579,18 +579,23 @@ pub(crate) mod cuts {
         format!("{error:?}").contains("PlanMismatch")
     }
 
-    /// `owner` shut down to `Done` under `a`.
-    fn shut_down(mut owner: DecodeOwner<'static, Limits>, a: &mut Limits, what: &str) {
+    /// `step` called until it reports `Done`, within [`CALLS`].
+    pub(crate) fn until_done(what: &str, mut step: impl FnMut() -> Reclaimed) {
         for _ in 0..CALLS {
-            if owner
-                .shutdown_step(a)
-                .unwrap_or_else(|error| panic!("{what}: shutdown: {error:?}"))
-                == Reclaimed::Done
-            {
+            if step() == Reclaimed::Done {
                 return;
             }
         }
-        panic!("{what}: the scope did not shut down");
+        panic!("{what}: not done within {CALLS} calls");
+    }
+
+    /// `owner` shut down to `Done` under `a`.
+    pub(crate) fn shut_down(mut owner: DecodeOwner<'static, Limits>, a: &mut Limits, what: &str) {
+        until_done(&format!("{what}: the scope's shutdown"), || {
+            owner
+                .shutdown_step(a)
+                .unwrap_or_else(|error| panic!("{what}: shutdown: {error:?}"))
+        });
     }
 
     /// One run of `setup`'s task, cut after `cut` steps, or run to

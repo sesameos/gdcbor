@@ -24,7 +24,7 @@ pub(super) const fn link<K, V>() -> Unit<Caller> {
 /// relocated elements and 4n+8 element slots requested, plus one staging
 /// block per growth. Each growth writes four units and prepays two releases.
 /// None when a quantity does not fit in `u64`.
-const fn arena<T, P, O: crate::bounded::Origin>() -> Option<ConstructionCost> {
+const fn arena<T: Element, P, O: crate::bounded::Origin>() -> Option<ConstructionCost> {
     let elements = cost!(unit(size_of::<T>()).checked_mul(4));
     let writes = cost!(unit(64).checked_mul(4));
     let releases = cost!(stable::release_cost::<P>().checked_mul(2));
@@ -38,9 +38,13 @@ const fn arena<T, P, O: crate::bounded::Origin>() -> Option<ConstructionCost> {
     ))))
 }
 
-/// The cost of a tree of keys `K` and values `V` under allocator `A`. None
-/// when a quantity does not fit in `u64`.
-pub(super) const fn cost<K: InPlace<A>, V: InPlace<A>, A: Allocator>() -> Option<ConstructionCost> {
+/// The cost of a tree of keys `K` and values `V` under allocator `A`, its
+/// keys and values costing `children` as children of its bytes
+/// ([`both_children`] of their `COST`, or of their `LEVEL_COST` for the
+/// tree's own). None when a quantity does not fit in `u64`.
+pub(super) const fn cost<K: InPlace<A>, V: InPlace<A>, A: Allocator>(
+    children: Option<ConstructionCost>,
+) -> Option<ConstructionCost> {
     // A pair consumes at least one input byte. There are at most as many
     // nodes as pairs; no node or constructed child is ever reallocated.
     let node = InPlaceNode::<K, V>::layout(false).size();
@@ -66,9 +70,7 @@ pub(super) const fn cost<K: InPlace<A>, V: InPlace<A>, A: Allocator>() -> Option
     let entries = cost!(arena::<Entry<K, V, A>, A::Permit, A::Origin>());
     let arenas =
         cost!(cost!(order.checked_add(order)).checked_add(cost!(nodes.checked_add(entries))));
-    let children =
-        cost!(cost!(K::COST.checked_children()).checked_add(cost!(V::COST.checked_children())));
-    cost!(own.checked_add(arenas)).checked_add(children)
+    cost!(own.checked_add(arenas)).checked_add(cost!(children))
 }
 
 #[cfg(test)]

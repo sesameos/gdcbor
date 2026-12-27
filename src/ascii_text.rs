@@ -71,7 +71,7 @@ impl AsciiText {
     }
 }
 
-crate::checked_text::checked_text!(AsciiText);
+crate::checked_text::checked_text!([] AsciiText);
 
 #[cfg(test)]
 mod tests {

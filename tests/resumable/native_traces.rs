@@ -1020,47 +1020,40 @@ fn derived(cases: &mut Cases) {
 }
 
 /// A hash table enumerated by the engine's one bucket traversal, each call
-/// in a fresh turn, the cursor's custody checkpointed after each: its
+/// in a fresh turn, the enumeration's custody checkpointed after each: its
 /// window, reported in the group of the owner its windows are acquisitions
-/// of, which this driver holds ([`BucketCursor::observe_window`]); its
-/// windows, the entries ending them early, and the completion forfeiting
-/// the last window's credit.
+/// of ([`BucketEnumeration`]'s own traversal); its windows, the entries
+/// ending them early, and the completion forfeiting the last window's
+/// credit.
 #[cfg(feature = "hashbrown")]
 fn buckets(cases: &mut Cases) {
-    use dcbor::bounded::encoding::{
-        BUCKET_WINDOW,
-        buckets::{BucketCursor, BucketPosition, BucketStep, Buckets},
-    };
+    use dcbor::bounded::encoding::buckets::{BucketEnumeration, BucketStep, Buckets, bucket_bound};
     let mut table = hashbrown::HashTable::with_capacity(64);
     for key in [0u64, 17, 40, 63] {
         table.insert_unique(key, (key, key), |pair| pair.0);
     }
     let source: &dyn Buckets = &table;
-    // At most a call per window and per entry, then the completion.
-    let calls = table.num_buckets().div_ceil(BUCKET_WINDOW) + table.len() + 1;
+    // The enumeration's own bound of steps, nothing refused.
+    let calls = bucket_bound::<()>(table.num_buckets() as u64, table.len() as u64)
+        .and_then(|bound| bound.steps::<()>())
+        .expect("the table's bound fits in u64");
     cases.record(
-        "BucketCursor".into(),
+        "BucketEnumeration".into(),
         Outcome::Published,
         |run, policy, marks| {
             let owner = run.with_policy(policy, |m| {
                 m.owner().expect("the run's policy makes an owner")
             });
-            let (mut position, mut window, mut acquisition) = (BucketPosition::new(), None, None);
-            let mut cursor = BucketCursor::new(&mut position, &mut window, &mut acquisition);
+            let mut enumeration = BucketEnumeration::new(owner);
             let mut outcome = Err(format!("incomplete after {calls} calls"));
             for _ in 0..calls {
                 let step = run.with_policy(policy, |m| {
                     m.fresh();
-                    cursor
-                        .step(source, &owner, m)
+                    enumeration
+                        .step(source, m)
                         .map(|step| matches!(step, BucketStep::Complete))
                 });
-                run.checkpoint(|sink| {
-                    sink.begin(Some(owner.id()));
-                    cursor.observe_window(sink);
-                    sink.end();
-                    PermitsObserved::Complete
-                });
+                run.checkpoint(|sink| enumeration.observe_custody(sink));
                 match step {
                     Ok(true) => {
                         // The enumeration's completion publishes: the
@@ -1082,7 +1075,7 @@ fn buckets(cases: &mut Cases) {
                     }
                 }
             }
-            drop(owner);
+            drop(enumeration);
             Ok(outcome)
         },
     );
@@ -1226,6 +1219,12 @@ fn every_baseline_admits_exactly_its_recorded_calls() {
 /// enables, each line whole.
 #[test]
 fn the_admission_oracle_alone_reproduces_the_record() {
+    // A recording run rewrites the record on another test's thread
+    // ([`baselines`]); it is compared once written, by a run that records
+    // nothing.
+    if std::env::var_os(RECORD).is_some() {
+        return;
+    }
     let (recorded_under, _) = recorded();
     let record = std::fs::read_to_string(RECORDED)
         .unwrap_or_else(|error| panic!("{RECORDED}: {error}; record it with {RECORD}=1"));
@@ -1267,13 +1266,28 @@ fn assert_run(actual: &Run, expected: &Run, run: &str) {
         let window = |observed: &[&str]| {
             observed[start.min(observed.len())..observed.len().min(at + 4)].join("; ")
         };
+        // Streams of one length differ only in what is observed: every
+        // differing observation, by index, so one changed size shows each
+        // observation it moved.
+        let changed: Vec<String> = if actual.len() == expected.len() {
+            actual
+                .iter()
+                .zip(&expected)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(index, (a, b))| format!("{index}: {a} (recorded {b})"))
+                .collect()
+        } else {
+            vec![String::from("lengths differ; see the windows")]
+        };
         panic!(
             "trace divergence: run={run}, first_difference={at}, actual_len={}, expected_len={}\n\
-             actual_window={}\nexpected_window={}",
+             actual_window={}\nexpected_window={}\nchanged:\n  {}",
             actual.len(),
             expected.len(),
             window(&actual),
-            window(&expected)
+            window(&expected),
+            changed.join("\n  ")
         );
     }
     assert_eq!(actual_marks, expected_marks, "{run}: its marks differ");

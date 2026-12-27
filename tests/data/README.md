@@ -429,8 +429,9 @@ and every fault. `tests/controls.sh CHANNEL [RUNNER...]` runs that selection, ev
 is named, holding the checkout's workload lock (`target/gate-workload.lock`) for its whole run.
 
 Test adequacy and implementation validation are separate tracks, each run without the other.
-`./run_tests.sh` validates the implementation: every feature leg of the library and its workspace,
-clippy and formatting. `tests/red-green.sh` checks test adequacy: the evidence tooling's own tests,
+`./run_tests.sh --short` and `--long` validate the implementation: one feature selection's focused
+tests, or every feature leg of the library and its workspace, clippy and formatting.
+`./run_tests.sh --red` (`tests/red-green.sh`) checks test adequacy: the evidence tooling's own tests,
 then the planted controls of the channel it is given (`tests/controls.sh`). No implementation
 validation, calibration or qualification reads a control run's verdict.
 
@@ -970,19 +971,17 @@ forfeit is recorded. `an_acquisition_outliving_its_owner_forfeits_before_the_sco
 the order from its finished session, the token's `Cancelled` forfeit before the scope block permit's
 `Released`, and must fail naming it.
 
-`plan-preparation-undropped.patch` leaves an owned preparation's drained preparation in its record
-instead of dropping it in place (`encoding.rs`, `Planned`'s `reclaim_step`, `ReclaimPreparation`).
-The record's block runs no destructor, so each of the preparation's arenas keeps a pending whose
-owner holds its session's store.
-`a_plan_records_cleanup_releases_every_capability_and_admits_nothing_after_done` (`encoding.rs`,
-`plan_record`) finishes each run's session after its scope shuts down, and the published run's
-finish is refused live: it must fail naming `the run's recording is no evidence: Live(`. Seen red:
-`a plan record, cut None: the run's recording is no evidence: Live(6)`; green with the patch
-reversed.
+`plan-preparation-undropped.patch` leaves an owned preparation's drained preparation in its record's
+cell instead of retiring it (`encoding/owned.rs`, `Planned`'s `reclaim_step`,
+`ReclaimPreparation`). The record's block runs no destructor, so each of the preparation's arenas
+keeps a pending whose owner holds its session's store.
+`a_plan_records_cleanup_releases_every_capability_and_admits_nothing_after_done`
+(`encoding/owned/tests.rs`) finishes each run's session after its scope shuts down, and the published run's
+finish is refused live: it must fail naming `the run's recording is no evidence: Live(`.
 
 `storage-tenant-short-of-peak.patch` sizes the storage-resumption fixture's pool for a tenant of 4
 KiB (`tests/resumable/native_schedules.rs`, the `tenant` bytes the capacity is computed from; the
-tenant the fixture occupies stays its typed 128 KiB, `Tenant<{ 32 * 1024 }>`). Released, it leaves
+tenant the fixture occupies stays its typed 128 KiB, `PublishedArena<[u8; 32 * 1024], _>`). Released, it leaves
 the blocked decode short of its peak, so no release lets the same decode finish; the fixture's
 capacity check against the unobstructed decode's measured peak must refuse it first, naming
 `cannot hold the decode's peak`. Seen red:
@@ -1035,17 +1034,16 @@ workers each fail fixture 0 and lose a session of 64 event slots in fixture 1:
 and both losses returned, no fixture run after a loss, the finalization naming all 4 and refusing
 the recording by `Events`.
 
-`text-continuation-reused-live.patch` marks a preparation's published text continuation for its next
-text's initialization without destroying it (`encoding.rs`, `Preparation`'s advance): the next
-text's raw initialization writes over the continuation's arenas' and its output's live owners, whose
-session references then outlive the run. `every_text_continuation_is_destroyed_before_its_next_text`
-(`encoding.rs`, `bound_tests`) finishes the session of a three-text preparation and must fail naming
-`the preparation's recording is no evidence: Live(`. Seen red:
-`refusing false, cut None: ... Live(9)`, three owners left live by each of the reused continuations;
-green with the patch reversed.
+`text-continuation-reused-live.patch` marks a held text continuation for its next text's
+initialization without destroying it (`decode/initialization.rs`, `InPlaceCell::retire`, the one
+place any in-place holder's count is cleared, so no caller can express the defect): the next text's
+initialization writes over the continuation's arenas' and its output's live owners, whose session
+references then outlive the run. `every_text_continuation_is_destroyed_before_its_next_text`
+(`encoding/preparation/tests/custody.rs`) finishes the session of a three-text preparation and must
+fail naming `the preparation's recording is no evidence: Live(`.
 
 `plan-prefix-release-unrecorded.patch` records an owned preparation's incomplete-prefix release as
-`Prefix::EMPTY`, the unstarted prefix, instead of releasing it (`encoding.rs`, `Planned`'s
+`Prefix::EMPTY`, the unstarted prefix, instead of releasing it (`encoding/owned.rs`, `Planned`'s
 `reclaim_step`). A step after `Done` then takes the incomplete-prefix branch again and admits
 `PLAN_TRANSITION` a second time. The shared released-prefix witness (`construction/operation.rs`,
 `cuts::every_cut`), run by
@@ -1055,18 +1053,18 @@ inside the prefix. Seen red: `a plan record, cut Some(0): a step after Done admi
 the patch reversed.
 
 `window-cleanup-understated.patch` counts the preparation's window arena as one cleanup unit while
-it is unreleased (`encoding.rs`, `Preparation::reclaim_remaining`), as a plain-data clear would be.
-The window arena holds two typed parts per open cursor, each drained by its own admitted unit
-(`Storage::reclaim_step`), so its count is `len + 3`, never one.
-`preparation_cleanup_is_bounded_at_every_cut` (`encoding.rs`, `bound_tests`) cancels a nested-map
+it is unreleased (`encoding/preparation/cleanup.rs`, `Preparation::reclaim_remaining`), as a
+plain-data clear would be. The window arena holds two typed parts per open cursor, each drained by
+its own admitted unit (`Storage::reclaim_step`), so its count is `len + 3`, never one.
+`preparation_cleanup_is_bounded_at_every_cut` (`encoding/preparation/tests/custody.rs`) cancels a nested-map
 preparation after every step, cleans it up with each call refused once and then admitted, and must
 fail naming `calls remained after call` at a cut that holds open cursors.
 
 `window-malformation-gated-on-finished.patch` gates the preparation's terminal malformation check on
-an unfinished preparation again (`encoding.rs`, `Preparation::reclaim_step`). Custody left malformed
-when a terminal error finished the preparation is then closed at cleanup entry without invalidating
-its session. `malformed_custody_after_a_terminal_error_still_invalidates` (`encoding.rs`,
-`bound_tests`) holds a live acquisition with no credit part, marks the preparation finished and
+an unfinished preparation again (`encoding/preparation/cleanup.rs`, `Preparation::enter_cleanup`).
+Custody left malformed when a terminal error finished the preparation is then closed at cleanup
+entry without invalidating its session. `malformed_custody_after_a_terminal_error_still_invalidates`
+(`encoding/preparation/tests/custody.rs`) holds a live acquisition with no credit part, marks the preparation finished and
 steps its cleanup, and must fail naming
 `malformed custody after a terminal error was not invalidated`.
 
@@ -1075,26 +1073,26 @@ exercises it:
 
 - `window-second-part-skipped.patch` drops the second part a pair append takes (`storage.rs`,
   `Spare::push_pair`). A cursor is then published beside half its pair.
-  `cursor_publication_is_whole_and_a_refused_reservation_fetches_nothing` (`encoding.rs`,
-  `bound_tests`) counts parts against cursors after every step and must fail naming
+  `cursor_publication_is_whole_and_a_refused_reservation_fetches_nothing`
+  (`encoding/preparation/tests/custody.rs`) counts parts against cursors after every step and must fail naming
   `a cursor without its whole window pair`.
 - `window-append-allocates.patch` grows the allocation inside the pair append.
   `pair_append_is_atomic_at_the_reserved_capacity_boundary` (`storage.rs`, `tests`) must fail naming
   `pair append allocated`.
-- `window-premature-publication.patch` fetches the root instruction and advances the instruction
-  index before the step's admission (`encoding.rs`, `Preparation::advance`). The refused-reservation
+- `window-premature-publication.patch` fetches the root instruction before the step's admission
+  (`encoding/preparation/fetch.rs`, `fetch`). The refused-reservation
   witness above counts the root's fetches across a refused step and must fail naming
   `a refused step fetched an instruction`.
 - `window-traversal-skips-part.patch` skips the first old-allocation element of a relocating
   traversal (`storage.rs`, `for_each_mut`).
-  `window_custody_is_whole_and_closed_in_order_at_every_relocation_boundary` (`encoding.rs`,
-  `bound_tests`, under `hashbrown`) closes the window arena at every growth cut and must fail naming
-  `a capability survived the terminal close`.
-- `window-end-before-settlement.patch` swaps the terminal close's passes (`encoding.rs`,
-  `forfeit_windows`). The same witness must fail naming
+  `window_custody_is_whole_and_closed_in_order_at_every_relocation_boundary`
+  (`encoding/preparation/tests/custody.rs`, under `hashbrown`) closes the window arena at every
+  growth cut and must fail naming `a capability survived the terminal close`.
+- `window-end-before-settlement.patch` swaps the terminal close's passes (`encoding/window.rs`,
+  `close_windows`). The same witness must fail naming
   `an acquisition ended before every credit was settled`.
-- `window-end-omitted.patch` drops an acquisition instead of ending it (`encoding.rs`,
-  `end_window_acquisition`). The same witness must fail naming `each acquisition ended once`.
+- `window-end-omitted.patch` drops an acquisition instead of ending it (`encoding/window.rs`,
+  `end_acquisition`). The same witness must fail naming `each acquisition ended once`.
 - `window-remint-on-retry.patch` mints a fresh window acquisition on every retry (`buckets.rs`,
   `BucketCursor::step`). `preparation_repeated_refusal_admits_the_window_exactly_once`
   (`tests/held_credit.rs`) refuses the window's admission four times and must fail naming
@@ -1485,12 +1483,30 @@ the queue alike), so a payload holding other records reports none of them. The s
 grouped observation of the holder's custody, taken before the drain, must fail naming "the holder's
 custody does not report its three held records".
 
+The boundary rule (`tests/unsafe_census.rs`,
+`every_boundary_in_an_unsafe_trust_boundary_goes_through_the_seam`) governs, in every shipped module
+within an unsafe trust boundary, each ordering, each limit or overflow-handling call, plain `+`, `-`
+and `*`, assigning or not, and each equality with a length or a capacity on a side; each goes
+through the boundary seam or lies in a function listed by name with its reason
+(`BOUNDARY_EXEMPTIONS`). An equality of two counts held in variables is not found: its tokens do not
+tell a count from a phase or a tag. `the_boundary_check_finds_every_unwrapped_site_and_nothing_else`
+holds a site of each form in a fixture tree, and three controls each blind the rule to one, which it
+must fail on:
+
+- `census-arithmetic-ungoverned.patch` governs no plain arithmetic (`governed_operator`): the
+  fixture's `clamped` addition, its `spent` subtraction and product and its `headed` addition go
+  unreported.
+- `census-length-equality-ungoverned.patch` governs no equality (`governed_operator`): the fixture's
+  `whole`, `a.len() == b`, and `headed` go unreported.
+- `census-length-arithmetic-unseen.patch` sees no length within arithmetic (`measures`): the
+  fixture's `headed`, `b == a.len() as usize + 1`, reports its addition and not its equality.
+
 The unsafe-impl census (`tests/unsafe_census.rs`,
-`every_unsafe_impl_of_a_governed_trait_is_listed_and_names_its_obligations`) governs every public
-unsafe trait an implementer upholds for the engine: each trait's `# Safety` section labels its
-obligations (`UNSAFE_TRAITS`), every shipped impl, the derive's generated ones included, is listed
-(`UNSAFE_IMPLS`), and its `// SAFETY:` comment names each label. Two controls plant a gap the census
-must name:
+`every_unsafe_impl_of_a_governed_trait_is_listed_and_names_its_obligations`) governs every unsafe
+trait an implementation upholds for the engine, public or crate-private: each trait's `# Safety`
+section labels its obligations (`UNSAFE_TRAITS`), every shipped impl, the derive's generated ones
+included, is listed (`UNSAFE_IMPLS`), and its `// SAFETY:` comment names each label. Two controls
+plant a gap the census must name:
 
 - `reclaim-safety-count-unnamed.patch` drops the `count` justification from the scalar bindings'
   `Reclaim` SAFETY comment (`in_place/scalars.rs`):
@@ -1505,23 +1521,19 @@ so the scope block outlives the drain. The concurrent model `deferral_races_proc
 some interleaving under loom and under shuttle: "deferral racing processing: a record or the scope
 outlived the drain".
 
-Overstated declarations are sound and kept: the derive declares five levels more than it dispatches
-per derived level, for the stack frames the dispatch count does not see; `Parsed` one, for its input
-handle chain's frames; `Option` and `StableOption` one each, which no frame accounts for, kept for
-the declarations composed from them. Each margin is stated beside its declaration and pinned exactly
-by one of two censuses, whose tests are source-reviewed here: the bindings' (`in_place.rs`,
-`tests::adversarial`, `every_bindings_declaration_exceeds_its_dispatch_by_its_recorded_margin`,
-through the standalone driver: 0 for the leaves, sequences and tree, 1 for the options, 5, 10 and 15
-for derived records one, two and three levels deep, 5 for a derived enum) and the records'
-(`construct.rs`, `depth`, `every_records_declaration_exceeds_its_dispatch_by_its_recorded_margin`,
-through their public steps: `Parsed` 1, `Constructed` 0 by its value and 1 by its document,
-`Planned` 0). A change in either direction fails:
+Every declaration is what the binding or record dispatches, one level over its deepest part's, pinned
+exactly by one of two censuses: the bindings' (`in_place.rs`, `tests::adversarial`,
+`every_bindings_declaration_exceeds_its_dispatch_by_its_recorded_margin`, through the standalone
+driver) and the records' (`construct.rs`, `depth`,
+`every_records_declaration_exceeds_its_dispatch_by_its_recorded_margin`, through their public
+steps). Every margin is 0 but a recursive binding's, 2: the box past its bound, which only a refused
+input enters. A change in either direction fails:
 
-- `derive-depth-understated.patch` makes the derive's declaration its deepest field's and 5, not 6
+- `derive-depth-understated.patch` leaves the derive's own level uncounted
   (`dcbor-derive/src/construction/in_place.rs`); the bindings' census must fail at its first derived
-  fixture, `Scalars: declared 6, measured 2`.
-- `parsed-depth-margin-changed.patch` makes `Parsed` declare one level more over its input chain
-  (`parse.rs`); the records' census must fail at its first case, `Parsed: declared`.
+  fixture, whose field's dispatch is refused `PlanMismatch`.
+- `parsed-depth-margin-changed.patch` makes `Parsed` declare one level more than its input chain
+  dispatches (`parse.rs`); the records' census must fail at its first case, `Parsed: declared`.
 - `constructed-depth-overstated.patch` makes `Constructed` declare one level over its value's
   (`construct.rs`); the records' census must fail at `Constructed, its value: declared`, and
   `a_construction_suspended_at_its_declared_depth_drains_terminally`, whose terminal drain reaches
@@ -1578,9 +1590,9 @@ The schema controls plant defects of what a type declares of the wire it accepts
   fields: the bounded decoder".
 - `fixed-copy-unadmitted.patch` makes a fixed-length byte string's bounded binding write each copy
   without admitting it (`in_place/fixed_bytes.rs`, `build_step`).
-  `a_fixed_byte_string_copies_every_byte_once_and_allocates_nothing` (`tests/reclamation_owner.rs`),
-  whose units are derived by hand from the rule, must fail at its first length with "FixedBytes<0>:
-  the bind, 1 copies of 0 bytes".
+  `a_fixed_byte_string_copies_and_wipes_every_byte_once_without_allocation`
+  (`tests/reclamation_owner.rs`), whose units are derived by hand from the rule, must fail at its
+  first length with "FixedBytes<0>: bind, 1 copies, begin cleanup and 1 wipes".
 - `fixed-length-unchecked.patch` makes the same binding accept a byte string longer than its type's,
   copying the first `N` bytes. The symbolic decoder still refuses it:
   `a_fixed_byte_string_is_certified_its_transitions_legal_and_within_its_cost` must fail at the
@@ -1668,6 +1680,17 @@ registry names each exact instantiated test:
   an ASCII text's binding". Under its own control, `ascii-wire-normalizing-parse`, the same diff is
   observed at the parse: `an_ascii_text_is_decoded_under_quick_checks_alone` must fail with "an
   ASCII text's parse normalized an unproven text".
+- `ruled-length-unchecked.patch` never decides a ruled text's length (`in_place/checked.rs`,
+  `check_window` and `build_checked`), so the empty text, below its rule's least length, is built:
+  `a_ruled_text_refuses_its_rules_lengths_and_code_points` must fail with
+  `"" was not refused by its length`.
+- `ruled-rule-unchecked.patch` refuses no code point in a ruled text's bounded check
+  (`in_place/checked.rs`, `CheckedText::refused`): the same test must fail with "a code point
+  outside the rule was not refused by it".
+- `ruled-wire-normalizing.patch` declares an ASCII rule's wire profile strict
+  (`in_place/checked.rs`, `InPlace::WIRE`), so a text the quick check cannot prove is normalized and
+  reaches the binding, which refuses it by its code point instead: the same test must fail with "an
+  unproven text reached an ASCII rule's binding".
 - `authority-share-unclamped.patch` leaves a share's live ceiling above its family's:
   `no_ceiling_is_raised_by_a_builder_or_a_share` must fail when a request beyond the family's whole
   ceiling is granted, "unwrap_err()`on an`Ok` value".

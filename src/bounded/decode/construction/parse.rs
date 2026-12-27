@@ -15,11 +15,11 @@ use super::reclamation::{
 use super::stable::Pending;
 use crate::bounded::boundary::{Bound, Predicate};
 use crate::bounded::decode::cursor::{self, ArenaParts, ParserContinuation, Resources};
-use crate::bounded::decode::initialization::field;
-use crate::bounded::decode::{DecodeError, Document, DocumentArena, Node, Options};
+use crate::bounded::decode::initialization::{InPlaceCell, InitSteps, Initialize, field};
+use crate::bounded::decode::{DecodeError, Document, Entry, Node, Options};
 use crate::bounded::{
-    Allocator, BoundedError, BoundedResult, Custodial, CustodySink, PermitsObserved, Places,
-    ResourceBound, Step, Unit, WriteWork, at, observed_all,
+    Allocator, BoundedError, BoundedResult, Budget, Custodial, CustodySink, PermitsObserved,
+    Places, PublishedArena, Releasing, ResourceBound, Step, Unit, WriteWork, at, observed_all,
 };
 
 places! {
@@ -68,7 +68,7 @@ pub enum ParsePhase {
 pub struct Parsed<'s, I: DecodeInput<A>, A: Allocator> {
     /// Everything the record holds besides the arena.
     custody: ParseCustody<'s, I, A>,
-    arena: MaybeUninit<DocumentArena<A::Permit>>,
+    arena: MaybeUninit<PublishedArena<Entry, A::Permit>>,
 }
 
 /// A parse record's own custody ([`super::reclamation::Place::custody`]): its input, its
@@ -80,37 +80,66 @@ pub struct Parsed<'s, I: DecodeInput<A>, A: Allocator> {
 /// for its transfer and its release.
 struct ParseCustody<'s, I: DecodeInput<A>, A: Allocator> {
     input: Option<OwnedInitialized<'s, I, A>>,
-    parser: MaybeUninit<ParserContinuation<(), A::Permit, A::Origin>>,
+    /// The parser, built by the record's prefix in place, and retired once
+    /// drained (`Parsed`'s `reclaim_step`), so its storage arenas' owners
+    /// release their session references: present exactly while the cell
+    /// says so, which every read consults.
+    parser: ParserCell<A>,
     /// Arena parts transferred from the parser, then released.
     parts: ArenaParts,
     phase: ParsePhase,
 }
 
-/// Whether the parse record still holds its parser in `phase`: from the end
-/// of `ReclaimParser` on, its drained parser has been dropped in place
-/// (`Parsed`'s `reclaim_step`), so its storage arenas' owners have released
-/// their session references, and nothing reads the parser again.
-const fn holds_parser(phase: ParsePhase) -> bool {
-    !matches!(phase, ParsePhase::ReclaimInput | ParsePhase::Done)
-}
+/// The cell a parse record holds its parser in: a parser of no input of its
+/// own, the record's input lent to each step, under the record's policy.
+type ParserCell<A> =
+    InPlaceCell<ParserContinuation<(), <A as Releasing>::Permit, <A as Budget>::Origin>>;
+
+/// The record's prefix units, in order: the input handle, the arena's
+/// custody (its parts, none transferred or released), the phase, the
+/// parser's cell, then the parser's own units through the cell.
+const INPUT_UNIT: usize = 0;
+const PARTS_UNIT: usize = INPUT_UNIT + 1;
+const PHASE_UNIT: usize = PARTS_UNIT + 1;
+const CELL_UNIT: usize = PHASE_UNIT + 1;
+const PARSER_UNITS: usize = CELL_UNIT + 1;
 
 impl<'s, I: DecodeInput<A>, A: Allocator> Parsed<'s, I, A> {
-    const PREFIX: usize = 4;
+    /// Every unit of the record's prefix: its own fields, then the parser's.
     const INIT_STEPS: usize =
-        Self::PREFIX + ParserContinuation::<(), A::Permit, A::Origin>::INIT_STEPS;
+        PARSER_UNITS + ParserContinuation::<(), A::Permit, A::Origin>::INIT_STEPS;
+
+    /// The parser's cell alone, exclusively, for as long as the slot is
+    /// borrowed; `None` before the cell's own unit is written. What the
+    /// prefix builds the parser through.
+    fn parser_cell<'p>(slot: &'p mut Slot<'_, Self, Prefix>) -> Option<&'p mut ParserCell<A>> {
+        let (place, prefix) = slot.parts();
+        if prefix.initialized() <= CELL_UNIT {
+            return None;
+        }
+        // SAFETY: the slot pairs the record's place with its progress, which
+        // records the cell's unit written; the projection reaches that field
+        // alone, disjoint from the arena, no place lies within it, and no
+        // document view exists before the record is published.
+        Some(unsafe { place.custody(prefix, |record| addr_of_mut!((*record).custody.parser)) })
+    }
 
     /// The arena's place within the record, in the slot's mode, by field
     /// projection alone: the one way its transfer, its release and its
     /// observation reach it, each paired with the record's arena parts. A
     /// published document's views borrow the arena, so it is never
     /// reborrowed through the record.
-    fn arena<M: Mode>(slot: &mut Slot<'_, Self, Prefix, M>) -> Place<DocumentArena<A::Permit>, M> {
+    fn arena<M: Mode>(
+        slot: &mut Slot<'_, Self, Prefix, M>,
+    ) -> Place<PublishedArena<Entry, A::Permit>, M> {
         let (place, _) = slot.parts();
         // SAFETY: a field projection by raw pointer within the slot's own
         // record, forming no reference; `MaybeUninit` lays out its value at
         // its start.
         unsafe {
-            place.project(|record| addr_of_mut!((*record).arena).cast::<DocumentArena<A::Permit>>())
+            place.project(|record| {
+                addr_of_mut!((*record).arena).cast::<PublishedArena<Entry, A::Permit>>()
+            })
         }
     }
 
@@ -138,7 +167,7 @@ impl<'s, I: DecodeInput<A>, A: Allocator> Parsed<'s, I, A> {
         slot: &'p mut Slot<'_, Self, Prefix, M>,
     ) -> Option<&'p mut Option<OwnedInitialized<'s, I, A>>> {
         let (place, prefix) = slot.parts();
-        if prefix.initialized() == 0 {
+        if prefix.initialized() == INPUT_UNIT {
             return None;
         }
         // SAFETY: the slot pairs the record's place with its progress, which
@@ -155,9 +184,8 @@ impl<'s, I: DecodeInput<A>, A: Allocator> Parsed<'s, I, A> {
     /// only the input is known: the record takes it with its first prefix
     /// unit. The held input's state is read through its exclusive custody
     /// ([`OwnedInitialized::state`]): its cleanup is this record's. Only
-    /// the recorded prefix is read, the parser only while it is held
-    /// (`holds_parser`), the arena never; nothing is changed, admitted or
-    /// allocated.
+    /// the recorded prefix is read, the parser only while its cell holds it,
+    /// the arena never; nothing is changed, admitted or allocated.
     fn detail<M: Mode>(
         slot: &mut Slot<'_, Self, Prefix, M>,
         unwritten: Option<InputObservation<I, A>>,
@@ -186,20 +214,16 @@ impl<'s, I: DecodeInput<A>, A: Allocator> Parsed<'s, I, A> {
         else {
             return incomplete(unwritten);
         };
-        // The parser, read only while it is held (`holds_parser`): dropped
-        // once drained, it reports no position and no resources.
-        let parser = holds_parser(*phase).then(|| {
-            // SAFETY: a complete prefix includes the parser's, held in this
-            // phase.
-            unsafe { parser.assume_init_ref() }
-        });
+        // Retired once drained, the parser reports no position and no
+        // resources.
+        let parser = parser.get();
         ParseDetail {
             input: input.as_mut().map(OwnedInitialized::state),
             phase: Some(*phase),
             parser: parser.map(|parser| parser.position()),
             resources: parser.map(|parser| parser.resources()),
-            transferred: parts.transferred,
-            released: parts.released,
+            transferred: parts.transferred(),
+            released: parts.released(),
         }
     }
 }
@@ -213,31 +237,24 @@ pub type InputClassOf<I, A> = <<I as Reclaim<A>>::State as super::Reduction>::Cl
 
 // SAFETY: initial: no prefix unit initialized and nothing transferred or
 // released. state: the initialization prefix (the input handle, scalar
-// metadata and the parser's resource-free prefix), the transfer count and
-// the release count record everything initialized and acquired. admission:
-// each cleanup unit is admitted before it runs, a refusal changing nothing.
-// cleanup: it releases the arena, the parser, then the input, in place,
-// through their own cleanup, and drops the drained parser in place, which
-// releases its arenas' owners' session references; it never reads the arena
-// before the transfer recorded it, nor the parser once dropped
-// (`holds_parser`); nothing is allocated, nothing unwinds and no arbitrary
+// metadata, the parser's cell and the parser's resource-free prefix in it),
+// the transfer count and the release count record everything initialized
+// and acquired. admission: each cleanup unit is admitted before it runs, a
+// refusal changing nothing. cleanup: it releases the arena, the parser,
+// then the input, in place, through their own cleanup, and retires the
+// drained parser in its cell, which releases its arenas' owners' session
+// references; it never reads the arena before the transfer recorded it,
+// nor the parser once retired, which its cell records
+// (`InPlaceCell::get`); nothing is allocated, nothing unwinds and no arbitrary
 // destructor runs. done: `Done` once the arena, the parser and the input are
 // all released; an incomplete prefix's release leaves it released
 // (`Prefix::release`). order: a step after `Done` reports `Done`, admitting
 // nothing, from `ParsePhase::Done` or a released prefix alike; the count and
 // observation read only the recorded prefix, nothing of a released one, and
-// never the dropped parser. depth: the input's plus two,
-// its own level and the input handle's, the census recording the margin.
-// count: the units the recorded state leaves.
+// never the dropped parser. depth: one level over the input's. count: the
+// units the recorded state leaves.
 unsafe impl<'s, I: DecodeInput<A>, A: Allocator> Reclaim<A> for Parsed<'s, I, A> {
-    // One level more than its counted dispatches (its own advance, then the
-    // input record's advance): the extra level accounts for the stack frames
-    // of the input handle's chain between the two, `OwnedInitialized` then
-    // `OwnedRecord::reclaim_under`, `reclaim_within` and
-    // `Record::reclaim_step`, which are no dispatch level, as the derive's
-    // declaration accounts for its generated frames. The census records the
-    // margin.
-    const DISPATCH_DEPTH: usize = I::DISPATCH_DEPTH.saturating_add(2);
+    const DISPATCH_DEPTH: usize = I::DISPATCH_DEPTH.saturating_add(1);
     type State = Prefix;
     const INITIAL: Prefix = Prefix::EMPTY;
 
@@ -280,29 +297,23 @@ unsafe impl<'s, I: DecodeInput<A>, A: Allocator> Reclaim<A> for Parsed<'s, I, A>
                 // release released.
                 let arena = unsafe { Slot::new(arena, parts) };
                 if at(ParsePlace::Cleanup, || {
-                    DocumentArena::release_parts_step(arena, cleanup)
+                    PublishedArena::release_parts_step(arena, cleanup)
                 })? {
                     *phase = ParsePhase::ReclaimParser;
                 }
             }
             ParsePhase::ReclaimParser => {
-                let drained = at(ParsePlace::Parse, || {
-                    // SAFETY: the parser prefix is complete, and the parser
-                    // is held until this phase ends (`holds_parser`).
-                    unsafe { parser.assume_init_mut() }.reclaim_under(cleanup)
-                })?;
-                if drained {
-                    // The drained parser dropped in place: the record's block
+                let held = parser.get_mut().ok_or(BoundedError::PlanMismatch)?;
+                if at(ParsePlace::Parse, || held.reclaim_under(cleanup))? {
+                    // The drained parser retired in place: the record's block
                     // runs no destructor, and the parser's arenas each keep a
                     // pending whose owner holds its session's store until it
                     // drops. Drained, the arenas hold no allocation and their
                     // pendings no credit, and its normalizer is retired, so
-                    // the drop frees nothing, records nothing, allocates
-                    // nothing and does not unwind (`Storage`'s `Drop`).
-                    // SAFETY: the parser is initialized and held in this
-                    // phase; the phase moves past it below, and no later
-                    // step, count, observation or detail reads it.
-                    unsafe { parser.assume_init_drop() };
+                    // its destruction frees nothing, records nothing,
+                    // allocates nothing and does not unwind (`Storage`'s
+                    // `Drop`).
+                    parser.retire();
                     *phase = ParsePhase::ReclaimInput;
                 }
             }
@@ -351,19 +362,17 @@ unsafe impl<'s, I: DecodeInput<A>, A: Allocator> Reclaim<A> for Parsed<'s, I, A>
         else {
             return Some(1);
         };
-        let (released, phase) = (parts.released, *phase);
+        let (released, phase) = (parts.released(), *phase);
         let input = OwnedInitialized::remaining(input)?;
-        // The parser is read only while it is held (`holds_parser`).
+        // The parser is read only while its cell holds it.
         match phase {
             ParsePhase::Done => return Some(1),
             ParsePhase::ReclaimInput => return Some(input),
             _ => {}
         }
-        // SAFETY: a complete prefix includes the parser's, held in this phase.
-        let parser = unsafe { parser.assume_init_ref() }
-            .reclaim_remaining()?
-            .checked_add(input)?;
-        let arena = DocumentArena::<A::Permit>::release_remaining(released).checked_add(parser)?;
+        let parser = parser.get()?.reclaim_remaining()?.checked_add(input)?;
+        let arena =
+            PublishedArena::<Entry, A::Permit>::release_remaining(released).checked_add(parser)?;
         match phase {
             ParsePhase::ReclaimParser => Some(parser),
             ParsePhase::ReclaimArena => Some(arena),
@@ -378,7 +387,7 @@ unsafe impl<'s, I: DecodeInput<A>, A: Allocator> Reclaim<A> for Parsed<'s, I, A>
     /// prefix is complete, the parser's ([`ParserContinuation::observe_custody`],
     /// its arenas, normalizer and output under their own owners) and the
     /// document arena's at every transfer and release prefix
-    /// ([`DocumentArena::observe_prefix`]): the permit the transfer has
+    /// (`cursor/publication.rs`, `observe_prefix`): the permit the transfer has
     /// moved, under the parser arena's owner until the arena's own owner
     /// field is written and under that field after, so the permit is
     /// reported by exactly one of the parser and the arena. The parser's
@@ -405,7 +414,7 @@ unsafe impl<'s, I: DecodeInput<A>, A: Allocator> Reclaim<A> for Parsed<'s, I, A>
             input,
             parser,
             parts,
-            phase,
+            phase: _,
         }) = Self::custody::<_, ()>(&mut slot)
         else {
             return PermitsObserved::Complete;
@@ -414,14 +423,12 @@ unsafe impl<'s, I: DecodeInput<A>, A: Allocator> Reclaim<A> for Parsed<'s, I, A>
             Some(input) => input.observe_custody(sink),
             None => PermitsObserved::Complete,
         };
-        if !holds_parser(*phase) {
-            // The parser dropped once drained, and the arena released before
+        let Some(parser) = parser.get_mut() else {
+            // The parser retired once drained, and the arena released before
             // it (`ReclaimArena` precedes `ReclaimParser`): only the input
             // remains.
             return input;
-        }
-        // SAFETY: a complete prefix includes the parser's, held in this phase.
-        let parser = unsafe { parser.assume_init_mut() };
+        };
         // Read before the traversal borrows the parser exclusively.
         let arena_owner = parser.arena_owner();
         // SAFETY: the record's parts are its arena's own custody: they count
@@ -430,7 +437,7 @@ unsafe impl<'s, I: DecodeInput<A>, A: Allocator> Reclaim<A> for Parsed<'s, I, A>
         observed_all([
             input,
             parser.observe_custody(sink),
-            DocumentArena::observe_prefix(arena, arena_owner, sink),
+            PublishedArena::observe_prefix(arena, arena_owner, sink),
         ])
     }
 }
@@ -483,15 +490,16 @@ pub enum ParserStage {
 /// stepped to its end ([`StorageClass`] under
 /// [`ElementCleanup::Discarded`]), and its normalizer's own cleanup once
 /// initialized ([`TextClass`]: the parser reads only that it is, not how far
-/// a partial initialization went, which owns nothing). A normalized output
-/// still held is released in the unit that ends the normalizer's phase, its
+/// a partial initialization went, which owns nothing); and the bytes of a
+/// normalized output still to erase, zero for none held and for an empty one,
+/// which is released in the unit that ends the normalizer's phase, its
 /// request having paid for it, admitting nothing more. The input offset,
 /// header bytes, payload validated, bytes compared and children completed
 /// are never read by cleanup. The arena parts transferred are not part of
 /// the class: the arena's release admits its items' unit and its permit's
 /// unit whatever was transferred, the count only selecting which written
 /// part is dropped in place, which admits nothing
-/// (`DocumentArena::release_parts_step`); what the parser still holds of a
+/// (`PublishedArena::release_parts_step`); what the parser still holds of a
 /// partial transfer is its node arena's own class (`entries`).
 ///
 /// [`StorageClass`]: crate::bounded::decode::storage::StorageClass
@@ -505,6 +513,7 @@ pub struct ParseClass<C> {
     pub entries: Option<crate::bounded::decode::storage::StorageClass>,
     pub stack: Option<crate::bounded::decode::storage::StorageClass>,
     pub normalizer: Option<crate::bounded::text_cursor::TextClass>,
+    pub normalized: usize,
     pub released: usize,
     pub input: Option<C>,
 }
@@ -574,6 +583,9 @@ impl<N> ParseDetail<N> {
                 .resources
                 .and_then(|resources| resources.normalizer)
                 .map(|position| position.class()),
+            normalized: self
+                .resources
+                .map_or(0, |resources| resources.normalized_bytes),
             released: self.released,
             input: self.input.as_ref().map(S::class),
         }
@@ -618,8 +630,9 @@ pub struct Parse<'s, I: DecodeInput<A>, A: Allocator> {
     options: Options,
 }
 
-// SAFETY: prefix: initialization writes the input handle, three scalars,
-// then the parser's resource-free prefix, one unit each, recorded as it is
+// SAFETY: prefix: initialization writes the input handle, the arena's empty
+// custody, the phase and the parser's cell, then the parser's resource-free
+// prefix in the cell, one unit each, recorded as it is
 // written; every prefix is reclaimable by `Parsed`'s cleanup, and past
 // `INIT_STEPS`, or once released, it refuses, changing nothing. advance:
 // refused until the prefix is whole, a released prefix recording none, and
@@ -652,7 +665,6 @@ where
         mut slot: Slot<'_, Self::State, Prefix>,
         a: &mut A,
     ) -> Result<(), Self::Error> {
-        let prefix = Parsed::<'s, I, A>::PREFIX;
         let (place, progress) = slot.parts();
         // A released record is terminal: nothing is written again.
         if progress.released()
@@ -665,34 +677,41 @@ where
             // SAFETY: the slot pairs the record's place with its progress, so
             // the custody field the progress names next is a field of the
             // record's valid destination, reached by field syntax.
-            0 => unsafe { field(addr_of_mut!((*raw).custody.input), || self.input.take(), a)? },
+            INPUT_UNIT => unsafe {
+                field(addr_of_mut!((*raw).custody.input), || self.input.take(), a)?
+            },
             // SAFETY: as above.
-            1 => unsafe { field(addr_of_mut!((*raw).custody.parts.transferred), || 0, a)? },
+            PARTS_UNIT => unsafe {
+                field(addr_of_mut!((*raw).custody.parts), || ArenaParts::NONE, a)?
+            },
             // SAFETY: as above.
-            2 => unsafe { field(addr_of_mut!((*raw).custody.parts.released), || 0, a)? },
-            // SAFETY: as above.
-            3 => unsafe { field(addr_of_mut!((*raw).custody.phase), || ParsePhase::Parse, a)? },
-            n => {
-                let mut units = n - prefix;
-                // SAFETY: the parser's place is a field of the record's
-                // destination, by field syntax, `MaybeUninit` laying out its
-                // value at its start; its units are its own: the record's
-                // units are initialized in order, so its progress less the
-                // custody fields before it is what the parser holds.
-                let parser = unsafe {
+            PHASE_UNIT => unsafe {
+                field(addr_of_mut!((*raw).custody.phase), || ParsePhase::Parse, a)?
+            },
+            CELL_UNIT => {
+                // The cell's own construction: its count alone, its storage
+                // left for the parser.
+                let mut units = 0;
+                // SAFETY: the cell's place is a field of the record's
+                // destination, by field syntax; its construction's units are
+                // its own, none yet written.
+                let cell = unsafe {
                     Slot::new(
-                        place.project(|record| {
-                            addr_of_mut!((*record).custody.parser).cast::<ParserContinuation<
-                                (),
-                                A::Permit,
-                                A::Origin,
-                            >>()
-                        }),
+                        place.project(|record| addr_of_mut!((*record).custody.parser)),
                         &mut units,
                     )
                 };
-                ParserContinuation::initialize_step(parser, (), self.options, a)?;
-                progress.set(units + prefix);
+                <ParserCell<A> as Initialize<A>>::initialize_step(cell, (), a)?;
+            }
+            _ => {
+                let cell = Parsed::parser_cell(&mut slot).ok_or(BoundedError::PlanMismatch)?;
+                cell.build_step(((), self.options), a)?;
+                // The record's prefix records its own units and the
+                // parser's, which the cell counts.
+                let recorded = PARSER_UNITS
+                    .checked_add(cell.initialized())
+                    .ok_or(BoundedError::Overflow)?;
+                slot.custody().set(recorded);
                 return Ok(());
             }
         }
@@ -720,8 +739,7 @@ where
             phase,
         } = Parsed::custody(&mut slot)?;
         // Only the construction phases advance; every cleanup phase is
-        // refused before the parser is borrowed, since from `ReclaimInput`
-        // on it is dropped (`holds_parser`).
+        // refused before the parser is borrowed.
         if !matches!(
             *phase,
             ParsePhase::Parse
@@ -731,9 +749,7 @@ where
         ) {
             return Err(BoundedError::PlanMismatch.into());
         }
-        // SAFETY: a complete prefix includes the parser's, held in every
-        // construction phase (`holds_parser`).
-        let parser = unsafe { parser.assume_init_mut() };
+        let parser = parser.get_mut().ok_or(BoundedError::PlanMismatch)?;
         match *phase {
             ParsePhase::Parse => {
                 if parser.ready_to_publish() {
@@ -942,7 +958,7 @@ impl<I: DecodeInput<A>, A: Allocator> Custodial<A::Permit> for OwnedDocument<'_,
 /// parse ([`cursor::retained_decode_bound`]), the parser's release and its
 /// last cleanup unit included; the arena's transfer, its storage's parts
 /// then its owner's identity, one unit each
-/// (`DocumentArena::transfer_work`);
+/// (`PublishedArena::transfer_work`, `cursor/publication.rs`);
 /// publication; and the record's own cleanup: its transition, the arena's
 /// two parts and the input slot emptied by [`OwnedDocument::into_input`] or
 /// by the record's initialization. The input is held by the record but
@@ -996,7 +1012,7 @@ impl ParseTerms {
             // The transition, then the arena's transfer from its parser.
             transfer: TRANSITION
                 .times(1)?
-                .checked_then(DocumentArena::<A::Permit>::transfer_work()?)
+                .checked_then(PublishedArena::<Entry, A::Permit>::transfer_work()?)
                 .ok_or(BoundedError::Overflow)?,
             publish: PUBLISH.times(1)?,
             // The record's transition, or its release before initialization
@@ -1006,7 +1022,7 @@ impl ParseTerms {
             // record holding its input reclaims it at `Input`.
             cleanup: CLEANUP
                 .times(1)?
-                .checked_then(DocumentArena::<A::Permit>::release_work()?)
+                .checked_then(PublishedArena::<Entry, A::Permit>::release_work()?)
                 .and_then(|work| work.checked_then(emptied))
                 .ok_or(BoundedError::Overflow)?,
             input,

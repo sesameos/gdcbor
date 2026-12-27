@@ -1,5 +1,7 @@
 --- tests/support/reclamation.rs
 +++ tests/support/reclamation.rs
-@@ -82,1 +82,1 @@
+@@ -81,3 +81,3 @@
+                     let cleanup = held.run.shared_policy(policy);
 -                    held.reclaim_standalone(cleanup, turns, |_, _, _| {})
 +                    Ok(())
+                 }

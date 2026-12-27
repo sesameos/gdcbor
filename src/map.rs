@@ -434,7 +434,7 @@ impl crate::bounded::encoding::Schema for Map {
 // moves beyond its transition, fixed by the tree's length
 // (`bounded::tests::a_maps_iteration_order_is_its_encoded_key_order`).
 unsafe impl crate::bounded::encoding::Entries for Map {
-    fn start(&self, slot: &mut crate::bounded::encoding::Slot) {
+    fn start(&self, slot: &mut crate::bounded::encoding::CursorSlot) {
         crate::bounded::encoding::tree_start(&self.0, slot);
     }
 
@@ -449,7 +449,7 @@ unsafe impl crate::bounded::encoding::Entries for Map {
 
     unsafe fn next<'a>(
         &'a self,
-        slot: &mut crate::bounded::encoding::Slot,
+        slot: &mut crate::bounded::encoding::CursorSlot,
     ) -> crate::bounded::encoding::EntryStep<'a> {
         use crate::bounded::encoding::Schema;
         // SAFETY: `start` stored this tree's cursor.

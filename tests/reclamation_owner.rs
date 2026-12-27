@@ -418,6 +418,27 @@ fn refused_allocations_conserve_construction_work() {
     });
 }
 
+/// Storage a caller supplies for a protected value.
+struct Pages(Box<[u8]>);
+
+impl dcbor::bounded::decode::construction::in_place::ProtectedStorage for Pages {
+    fn reserve(bytes: usize) -> Option<Self> {
+        Some(Self(vec![0; bytes].into_boxed_slice()))
+    }
+}
+
+impl AsRef<[u8]> for Pages {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsMut<[u8]> for Pages {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
 /// Every built-in construction is within its type's cost, built or failed:
 /// scalars, byte buffers short and spanning several copy units, multibyte
 /// text, vectors and nested vectors, fixed arrays of the right and wrong
@@ -426,7 +447,7 @@ fn refused_allocations_conserve_construction_work() {
 #[test]
 fn every_built_in_construction_is_within_its_cost() {
     use dcbor::ByteString;
-    use dcbor::bounded::decode::construction::in_place::StableOption;
+    use dcbor::bounded::decode::construction::in_place::{Protected, StableOption};
     use support::{builds_within_cost as builds, rejects_within_cost as rejects};
     let text = |text: &str| dcbor::CBOR::from(text).to_cbor_data();
     let long = "x".repeat(1000);
@@ -444,6 +465,10 @@ fn every_built_in_construction_is_within_its_cost() {
     let bytes = dcbor::CBOR::to_byte_string(vec![0x5a; 1000]).to_cbor_data();
     builds::<ByteString>(&bytes, |v| assert_eq!(v.data(), &[0x5a; 1000][..]));
     rejects::<ByteString>(&text("x"));
+    builds::<Protected<Pages>>(&bytes, |v| assert_eq!(v.content(), &[0x5a; 1000][..]));
+    rejects::<Protected<Pages>>(&text("x"));
+    builds::<Protected<Pages, str>>(&text(&multibyte), |v| assert_eq!(v.content(), multibyte));
+    rejects::<Protected<Pages, str>>(&bytes);
     let values: Vec<u64> = (0..300).collect();
     let numbers = dcbor::CBOR::from(values.clone()).to_cbor_data();
     builds::<Vec<u64>>(&numbers, |v| assert_eq!(v, &values));
@@ -479,7 +504,7 @@ fn every_built_in_construction_is_within_its_cost() {
 #[test]
 fn every_reducing_binding_is_certified_and_its_transitions_legal() {
     use dcbor::ByteString;
-    use dcbor::bounded::decode::construction::in_place::StableOption;
+    use dcbor::bounded::decode::construction::in_place::{Protected, StableOption};
     use support::legality::{buffer, optional, stable_option, written};
     use support::{certified, legal};
     let text = |text: &str| dcbor::CBOR::from(text).to_cbor_data();
@@ -495,6 +520,24 @@ fn every_reducing_binding_is_certified_and_its_transitions_legal() {
     for wire in [&[0x40][..], bytes.as_slice(), mistyped.as_slice()] {
         let name = format!("ByteString from {wire:02x?}");
         legal(&name, &certified::<ByteString>(&name, wire), &buffer());
+    }
+    // Storage its owner supplies is a byte buffer to the engine: the same
+    // relations hold of it.
+    for wire in [&[0x40][..], bytes.as_slice(), mistyped.as_slice()] {
+        let name = format!("Protected<Pages> from {wire:02x?}");
+        legal(
+            &name,
+            &certified::<Protected<Pages>>(&name, wire),
+            &buffer(),
+        );
+    }
+    for wire in texts.iter().chain([&bytes]) {
+        let name = format!("Protected<Pages, str> from {wire:02x?}");
+        legal(
+            &name,
+            &certified::<Protected<Pages, str>>(&name, wire),
+            &buffer(),
+        );
     }
     // A text, an integer and a byte string where a text is expected: each
     // rejected by the payload's own inspection.
@@ -547,13 +590,15 @@ fn every_reducing_binding_is_certified_and_its_transitions_legal() {
 
 /// A checked text's construction (one engine, its rules
 /// [`dcbor::StabilizedText`]'s and [`dcbor::AsciiText`]'s): its declared
-/// reduction, the text's, and its complete class are certified on every
-/// state it reaches ([`support::uniform`]), and every transition is in its
-/// successor relations, the check's then the text's
-/// ([`support::legality::checked`]); each `accepted` text is built, and each
-/// `refused` one and an integer where a text is expected are refused, within
-/// the cost. A refused text is dCBOR text: only the type's rule refuses it,
-/// by `refusal`'s variant naming the expected code point.
+/// reduction, the text's, is certified on every state it reaches
+/// ([`support::certified`]), and every transition is in its successor
+/// relations, the check's then the text's ([`support::legality::checked`]);
+/// each `accepted` text is built, and each `refused` one and an integer
+/// where a text is expected are refused, within the cost. A checked text
+/// declares no single complete class: its cleanup erases its text, so
+/// complete texts of different lengths differ in what cleanup reads. A
+/// refused text is dCBOR text: only the type's rule refuses it, by
+/// `refusal`'s variant naming the expected code point.
 fn checked_text_is_certified<T>(
     type_name: &str,
     text_of: fn(&T) -> &str,
@@ -562,22 +607,20 @@ fn checked_text_is_certified<T>(
     refusal: fn(&dcbor::Error) -> Option<u32>,
 ) where
     T: dcbor::bounded::decode::construction::in_place::Transferable<Limits> + 'static,
-    T::State: dcbor::bounded::decode::construction::Uniform
+    T::State: dcbor::bounded::decode::construction::reclamation::Reduction
         + dcbor::bounded::decode::construction::reclamation::Custody<
             Observation = dcbor::bounded::decode::construction::in_place::CheckedObservation,
         >,
 {
     use support::legality::checked;
-    use support::{builds_within_cost, certified, legal, rejects_within_cost, uniform};
+    use support::{builds_within_cost, certified, legal, rejects_within_cost};
     let text = |text: &str| dcbor::CBOR::from(text).to_cbor_data();
     for source in accepted {
         let wire = text(source);
         let name = format!("{type_name} from {wire:02x?}");
-        legal(&name, &uniform::<T>(&name, &wire), &checked());
+        legal(&name, &certified::<T>(&name, &wire), &checked());
         builds_within_cost::<T>(&wire, |v| assert_eq!(text_of(v), *source));
     }
-    // Nothing completes from these, so the complete class has no member to
-    // check: the reduction alone is certified.
     let mut rejected: Vec<Vec<u8>> = refused.iter().map(|(source, _)| text(source)).collect();
     rejected.push(vec![0x07]);
     for wire in &rejected {
@@ -646,6 +689,162 @@ fn an_ascii_text_is_certified_its_transitions_legal_and_within_its_cost() {
     );
 }
 
+/// Lowercase letters, digits and hyphens, one to 70 bytes: an ASCII rule
+/// declared outside the crate, as its users declare one, whose length
+/// bound lies beyond one copy unit.
+struct Identifier;
+impl dcbor::TextRule for Identifier {
+    const PERMITTED: &'static [(char, char)] = &[('-', '-'), ('0', '9'), ('a', 'z')];
+    const MIN_BYTES: usize = 1;
+    const MAX_BYTES: usize = 70;
+}
+
+/// U+00C0 to U+024F, Latin letters with diacritics, any length: a rule
+/// that is not ASCII, of two-byte scalars.
+struct Latin;
+impl dcbor::TextRule for Latin {
+    const PERMITTED: &'static [(char, char)] = &[('\u{C0}', '\u{24F}')];
+}
+
+/// [`checked_text_is_certified`] under a rule whose first scalar has ranges
+/// of its own: a capital, then lowercase letters and hyphens. Texts: the
+/// capital alone, and with a second window, whose first scalar the rule's
+/// `PERMITTED` governs; refused: another first scalar, and a capital at the
+/// second window's start.
+#[test]
+fn a_rule_applies_its_first_scalar_once_across_admission_windows() {
+    struct Name;
+    impl dcbor::TextRule for Name {
+        const FIRST: &'static [(char, char)] = &[('A', 'Z')];
+        const PERMITTED: &'static [(char, char)] = &[('-', '-'), ('a', 'z')];
+        const MIN_BYTES: usize = 1;
+    }
+    let prefix = format!("A{}", "b".repeat(63));
+    let accepted = format!("{prefix}-def");
+    let refused = format!("{prefix}Z");
+    checked_text_is_certified::<dcbor::RuledText<Name>>(
+        "initial uppercase",
+        dcbor::RuledText::as_str,
+        &["A", "Z-a", &accepted],
+        &[("-a", 0x2d), ("a", 0x61), (&refused, 0x5a)],
+        |error| match error {
+            dcbor::Error::TextOutsideRule(point) => Some(*point),
+            _ => None,
+        },
+    );
+}
+
+/// [`checked_text_is_certified`] under a rule declared outside the crate.
+/// Texts: one byte, the range edges of every range, across a copy unit, at
+/// the greatest length; refused, each by the code point naming it: a code
+/// point just outside each range edge after permitted bytes. A text whose
+/// length the rule refuses is refused within the cost, certified, by
+/// [`a_ruled_text_refuses_a_length_by_one_unit_and_no_byte`].
+#[test]
+fn a_ruled_text_is_certified_its_transitions_legal_and_within_its_cost() {
+    use dcbor::{Error, RuledText};
+    let long = "a-9z".repeat(16);
+    let greatest = "z".repeat(70);
+    checked_text_is_certified::<RuledText<Identifier>>(
+        "RuledText<Identifier>",
+        RuledText::as_str,
+        &["x", "-", "0", "9", "a", "z", &long, &greatest],
+        &[
+            ("a,", 0x2C),
+            ("a.", 0x2E),
+            ("a/", 0x2F),
+            ("a:", 0x3A),
+            ("a`", 0x60),
+            ("a{", 0x7B),
+            ("aB", 0x42),
+        ],
+        |error| match error {
+            Error::TextOutsideRule(point) => Some(*point),
+            _ => None,
+        },
+    );
+    let accented = "\u{e9}\u{24f}".repeat(20);
+    checked_text_is_certified::<RuledText<Latin>>(
+        "RuledText<Latin>",
+        RuledText::as_str,
+        &["", "\u{c0}", "\u{24f}", &accented],
+        &[("\u{e9}\u{bf}", 0xBF), ("\u{e9}\u{250}", 0x250)],
+        |error| match error {
+            Error::TextOutsideRule(point) => Some(*point),
+            _ => None,
+        },
+    );
+}
+
+/// [`checked_text_checks_every_byte_once`] under a rule declared outside the
+/// crate: one window of 1 byte for one scalar; 64 and 6 for 70 one-byte
+/// scalars, the greatest length. Refused: U+0042, outside the rule, after
+/// one permitted byte.
+#[test]
+fn a_ruled_text_checks_every_byte_once_before_building() {
+    use dcbor::RuledText;
+    checked_text_checks_every_byte_once::<RuledText<Identifier>>(
+        RuledText::as_str,
+        &[("z".to_string(), (1, 1)), ("a".repeat(70), (2, 70))],
+        "aB",
+    );
+}
+
+/// A length the rule refuses is refused by the first window's one admitted
+/// value, no byte of the text inspected and nothing allocated, whatever the
+/// text's length: the empty text, below the least length, and texts one past
+/// the greatest length and far past it each admit the session's bind unit
+/// (1, 0), the one window of no bytes (1, 0), the begin-cleanup unit (1, 0),
+/// then the buffer's one cleanup unit with nothing installed (1, 0). Each
+/// refusal names the text's length and the rule's bounds. Certified on every
+/// state it reaches, within its cost.
+#[test]
+fn a_ruled_text_refuses_a_length_by_one_unit_and_no_byte() {
+    use dcbor::RuledText;
+    use dcbor::bounded::WriteWork;
+    use support::legality::checked;
+    use support::{certified, legal, rejects_within_cost};
+    for source in [String::new(), "a".repeat(71), "a".repeat(1000)] {
+        let wire = dcbor::CBOR::from(source.as_str()).to_cbor_data();
+        let refused = support::construction::<RuledText<Identifier>>(&wire, None, |_| {});
+        assert!(refused.rejected && !refused.built, "{} bytes", source.len());
+        assert!(
+            refused.allocations.is_empty(),
+            "a length refusal of {} bytes allocated {:?}",
+            source.len(),
+            refused.allocations
+        );
+        assert_eq!(
+            refused.used,
+            WriteWork::new(4, 0),
+            "the bind, the one window of no bytes, the begin-cleanup unit, then one cleanup unit \
+             ({} bytes)",
+            source.len()
+        );
+        let name = format!("RuledText<Identifier> of {} bytes", source.len());
+        legal(
+            &name,
+            &certified::<RuledText<Identifier>>(&name, &wire),
+            &checked(),
+        );
+        rejects_within_cost::<RuledText<Identifier>>(&wire);
+        let length = source.len();
+        let built = constructed::<RuledText<Identifier>>(
+            &wire,
+            Discipline::Admitted,
+            |error| {
+                matches!(
+                    error,
+                    DecodeError::Invalid(dcbor::Error::TextLength { length: l, min: 1, max: 70 })
+                        if *l == length
+                )
+            },
+            |_| {},
+        );
+        assert!(!built, "a text of {length} bytes was built");
+    }
+}
+
 /// A fixed-length byte string's construction ([`dcbor::FixedBytes`]): its
 /// declared reduction and complete class are certified on every state it
 /// reaches ([`support::uniform`]), every transition is in its successor
@@ -703,13 +902,13 @@ fn a_fixed_byte_string_is_certified_its_transitions_legal_and_within_its_cost() 
 /// nothing; a refusal of its length is one admitted unit. The units are
 /// derived here by hand from the rule, not from the binding: at the root
 /// its session's bind unit (1, 0), then the copies, then the session's
-/// begin-cleanup unit (1, 0) and the one cleanup unit (1, 0). The copies:
+/// begin-cleanup unit (1, 0) and one wipe per copy window. The copies:
 /// one of no bytes for the empty type; one of 32; one of 64; 64 and 1 for
 /// 65; 64, 64 and 2 for 130. The refusal of 129 bytes where 130 are fixed:
 /// one unit of one value and no bytes. The copy's charge witness: a copy
 /// that wrote bytes without admitting them fails here.
 #[test]
-fn a_fixed_byte_string_copies_every_byte_once_and_allocates_nothing() {
+fn a_fixed_byte_string_copies_and_wipes_every_byte_once_without_allocation() {
     use dcbor::FixedBytes;
     use dcbor::bounded::WriteWork;
     fn charged<const N: usize>(copies: u64) {
@@ -726,9 +925,8 @@ fn a_fixed_byte_string_copies_every_byte_once_and_allocates_nothing() {
         );
         assert_eq!(
             built.used,
-            WriteWork::new(3 + copies, N as u64),
-            "FixedBytes<{N}>: the bind, {copies} copies of {N} bytes, the begin-cleanup \
-             unit, then one cleanup unit"
+            WriteWork::new(2 + 2 * copies, 2 * N as u64),
+            "FixedBytes<{N}>: bind, {copies} copies, begin cleanup and {copies} wipes"
         );
     }
     charged::<0>(1);
@@ -948,8 +1146,8 @@ fn an_ascii_text_checks_every_byte_once_before_building() {
 }
 
 /// A minimal big integer's construction ([`dcbor::MinimalBigInt`]): its
-/// declared reduction, its magnitude's, and its complete class are certified
-/// on every state it reaches ([`support::uniform`]), every transition is in
+/// declared reduction, its magnitude's, is certified on every state it
+/// reaches ([`support::certified`]), every transition is in
 /// its successor relations, the sign's then the magnitude's
 /// ([`support::legality::minimal_bigint`]), and it is built within its cost,
 /// its value encoding back to the same bytes. Accepted: plain integers at
@@ -965,7 +1163,7 @@ fn an_ascii_text_checks_every_byte_once_before_building() {
 fn a_minimal_big_integer_is_certified_its_transitions_legal_and_within_its_cost() {
     use dcbor::{Error, MinimalBigInt};
     use support::legality::minimal_bigint;
-    use support::{builds_within_cost, certified, legal, rejects_within_cost, uniform};
+    use support::{builds_within_cost, certified, legal, rejects_within_cost};
     let wide = format!("c25846{}{}", "01", "00".repeat(69));
     let accepted = [
         "00",
@@ -984,7 +1182,7 @@ fn a_minimal_big_integer_is_certified_its_transitions_legal_and_within_its_cost(
         let name = format!("MinimalBigInt from {hex}");
         legal(
             &name,
-            &uniform::<MinimalBigInt>(&name, &wire),
+            &certified::<MinimalBigInt>(&name, &wire),
             &minimal_bigint(),
         );
         builds_within_cost::<MinimalBigInt>(&wire, |v| {
@@ -1103,6 +1301,109 @@ fn every_container_observation_is_complete_and_its_transitions_legal() {
     );
 }
 
+/// A map of ruled-text keys (`CanonicalMap<K, V>`): its observation is
+/// complete for custody on every state construction reaches, cancelled at
+/// each build step ([`support::observation`]), and every transition is in
+/// the map's relations, the sequence's over two parts, the key's then the
+/// value's ([`support::legality::map`]); built within its cost in
+/// encoded-key order, refused within it by a key's rule, by a value after
+/// its key and by an array. A map over text keys declares no reduction: a
+/// complete key's cleanup erases its own length of bytes, so its older
+/// records do not clean up alike.
+#[test]
+fn a_map_of_entries_is_complete_its_transitions_legal_and_within_its_cost() {
+    use dcbor::RuledText;
+    use dcbor::bounded::decode::construction::in_place::CanonicalMap;
+    use support::legality::{buffer, checked, map, written};
+    use support::{builds_within_cost, legal, observation, rejects_within_cost};
+    type Numbers = CanonicalMap<RuledText<Identifier>, u64>;
+    type Texts = CanonicalMap<RuledText<Identifier>, String>;
+    // {"b": 1, "aa": 2}: "b" first, its encoding the shorter.
+    let ordered = [0xa2, 0x61, b'b', 0x01, 0x62, b'a', b'a', 0x02];
+    builds_within_cost::<Numbers>(&ordered, |map| {
+        let entries: Vec<(&str, u64)> = map
+            .entries()
+            .iter()
+            .map(|entry| (entry.key.as_str(), entry.value))
+            .collect();
+        assert_eq!(entries, [("b", 1), ("aa", 2)]);
+    });
+    // {"aB": 1}: the key refused at its second byte.
+    let ruled = [0xa1, 0x62, b'a', b'B', 0x01];
+    // {"a": 1, "ab": -1}: the second value refused after its key.
+    let late = [0xa2, 0x61, b'a', 0x01, 0x62, b'a', b'b', 0x20];
+    let array = [0x82, 0x61, b'a', 0x01];
+    for wire in [&ordered[..], &[0xa0], &ruled, &late, &array] {
+        let name = format!("CanonicalMap<RuledText, u64> from {wire:02x?}");
+        legal(
+            &name,
+            &observation::<Numbers, _>(&name, wire, |o| *o),
+            &map(checked(), written()),
+        );
+    }
+    for wire in [&ruled[..], &late, &array] {
+        rejects_within_cost::<Numbers>(wire);
+        let built = constructed::<Numbers>(
+            wire,
+            Discipline::RefusedFirst,
+            |error| matches!(error, DecodeError::Invalid(_)),
+            |_| panic!("{wire:02x?} was built as a map"),
+        );
+        assert!(!built, "{wire:02x?}");
+    }
+    refused_allocations_conserve_work::<Numbers>(&ordered, &|map| assert_eq!(map.len(), 2));
+    // {"a": "x", "bc": "<65 bytes>"}: text values across a copy unit.
+    let texts = dcbor::CBOR::from({
+        let mut map = dcbor::Map::new();
+        map.insert("a", "x").unwrap();
+        map.insert("bc", "y".repeat(65)).unwrap();
+        map
+    })
+    .to_cbor_data();
+    let name = "CanonicalMap<RuledText, String>";
+    legal(
+        name,
+        &observation::<Texts, _>(name, &texts, |o| *o),
+        &map(checked(), buffer()),
+    );
+    builds_within_cost::<Texts>(&texts, |map| assert_eq!(map.len(), 2));
+}
+
+/// A planted entry relation that forgets a value record's custody, the
+/// newest value's observation replaced by its initial one, the rest of the
+/// observation kept whole, merges a held value with an unbuilt one, whose
+/// cleanups release different blocks.
+#[test]
+#[should_panic(expected = "the class merges states of different custody")]
+fn an_entry_relation_forgetting_the_value_is_rejected() {
+    use dcbor::RuledText;
+    use dcbor::bounded::decode::construction::in_place::{
+        BufferObservation, CanonicalMap, ElementObservation, MapEntryObservation, SequenceCustody,
+        SequenceObservation, stage_class,
+    };
+    type Texts = CanonicalMap<RuledText<Identifier>, String>;
+    let wire = dcbor::CBOR::from({
+        let mut map = dcbor::Map::new();
+        map.insert("a", "y".repeat(65)).unwrap();
+        map
+    })
+    .to_cbor_data();
+    // The root session's class kept; the newest entry's value planted.
+    support::simulation::<Texts, _>("planted entry relation", &wire, |observation| {
+        let mut inner = observation.inner;
+        if let SequenceObservation::Held(SequenceCustody {
+            newest: Some(ElementObservation { element, .. }),
+            ..
+        }) = &mut inner
+        {
+            if let MapEntryObservation::Value(value) = element {
+                *value = BufferObservation::Unallocated;
+            }
+        }
+        (stage_class(observation.stage), inner)
+    });
+}
+
 /// Properties over counts and lengths, each domain enumerated whole, each
 /// member certified or checked complete and legal with its exact cleanup
 /// and witnessed allocations: every text length from empty through three
@@ -1194,7 +1495,10 @@ fn a_buffer_reduction_merging_payload_custody_is_rejected() {
     // The root session's class kept; the buffer's planted.
     support::simulation::<String, _>("planted buffer reduction", &planted_text(), |observation| {
         let buffer = match <State as Reduction>::class(&observation.inner) {
-            BufferClass::Written { .. } => BufferClass::Written { payload: false },
+            BufferClass::Written { wipe, .. } => BufferClass::Written {
+                payload: false,
+                wipe,
+            },
             BufferClass::Freed { .. } => BufferClass::Freed { payload: false },
             class => class,
         };
@@ -1336,6 +1640,7 @@ impl Custody for PayloadState {
 // tracked exactly; cleanup invalidates at most 64 bytes after admission, without
 // reading uninitialized storage or invoking Payload's synchronous destructor.
 unsafe impl Reclaim<Limits> for Payload {
+    const DISPATCH_DEPTH: usize = 1;
     type State = PayloadState;
     const INITIAL: PayloadState = PayloadState { initialized: 0 };
 
@@ -1617,6 +1922,24 @@ fn cancellation_reclaims_only_the_initialized_prefix() {
 }
 
 #[test]
+fn retired_fixed_bytes_resume_each_refused_wipe_after_every_build_prefix() {
+    use dcbor::FixedBytes;
+    let mut wire = vec![0x58, 130];
+    wire.extend_from_slice(&[0x5a; 130]);
+    let run = |stop| {
+        retired::<FixedBytes<130>>(&wire, stop, Discipline::RefusedFirst, |value| {
+            assert_eq!(value.as_array(), &[0x5a; 130]);
+        })
+    };
+    let end = run(usize::MAX).0.expect("fixed bytes never published");
+    support::stop_matrix("retired fixed bytes", end, |stop| {
+        let (published, reached) = run(stop);
+        assert_eq!(published.is_some(), stop == end);
+        reached
+    });
+}
+
+#[test]
 fn text_build_publication_and_cancellation_keep_per_allocation_custody() {
     // Literal canonical text containing 65 ASCII bytes crosses a copy quantum.
     let mut wire = vec![0x78, 65];
@@ -1779,18 +2102,28 @@ fn derived_newtype_uses_stable_child_construction_and_cleanup() {
 #[test]
 fn named_fields_build_in_wire_order_and_abort_missing_required_fields() {
     #[derive(dcbor::CBORBoundedDecodable)]
+    #[cbor(open)]
     struct Named {
         #[cbor(n = 9)]
         numbers: Vec<u64>,
         #[cbor(n = 1)]
         text: String,
     }
-    // Unknown key 3 is ignored. Declaration order differs from wire order.
-    let complete = &[0xa3, 1, 0x61, b'x', 3, 0xf6, 9, 0x81, 7][..];
+    // The same fields, closed by default.
+    #[derive(dcbor::CBORBoundedDecodable)]
+    struct Closed {
+        #[cbor(n = 9)]
+        numbers: Vec<u64>,
+        #[cbor(n = 1)]
+        text: String,
+    }
+    // Unknown key 3, ignored by the open record. Declaration order differs
+    // from wire order.
+    let extended = &[0xa3, 1, 0x61, b'x', 3, 0xf6, 9, 0x81, 7][..];
     let missing = &[0xa1, 1, 0x61, b'x'][..];
     // The construction's own bound covers it, and its cleanup after the
     // missing field's rejection.
-    for wire in [complete, missing] {
+    for wire in [extended, missing] {
         let built = constructed::<Named>(
             wire,
             Discipline::Admitted,
@@ -1800,8 +2133,17 @@ fn named_fields_build_in_wire_order_and_abort_missing_required_fields() {
                 assert_eq!(value.value().numbers, [7]);
             },
         );
-        assert_eq!(built, wire == complete, "{wire:02x?}");
+        assert_eq!(built, wire == extended, "{wire:02x?}");
     }
+    // The closed record refuses the unknown key, its cleanup within the
+    // construction's own bound.
+    let built = constructed::<Closed>(
+        extended,
+        Discipline::Admitted,
+        |error| matches!(error, DecodeError::Invalid(dcbor::Error::UnknownMapKey)),
+        |_| panic!("an unknown key was admitted by a closed record"),
+    );
+    assert!(!built, "the closed record was built");
 }
 
 #[cfg(feature = "derive")]

@@ -1,20 +1,20 @@
---- src/bounded/encoding.rs
-+++ src/bounded/encoding.rs
-@@ -822,13 +822,13 @@
-     rule: Forfeit,
- ) {
+--- src/bounded/encoding/window.rs
++++ src/bounded/encoding/window.rs
+@@ -115,13 +115,13 @@
+         invalidate_windows(owner);
+     }
      windows.for_each_mut(|part| {
--        if let WindowPart::Credit(window) = part {
--            settle_window_credit(window, Some(rule), by);
+-        if let WindowPart::Credit(credit) = part {
+-            settle_credit(credit, Some(rule), by);
 +        if let WindowPart::Acquisition(acquisition) = part {
-+            end_window_acquisition(acquisition, by);
++            end_acquisition(acquisition, by);
          }
      });
      windows.for_each_mut(|part| {
 -        if let WindowPart::Acquisition(acquisition) = part {
--            end_window_acquisition(acquisition, by);
-+        if let WindowPart::Credit(window) = part {
-+            settle_window_credit(window, Some(rule), by);
+-            end_acquisition(acquisition, by);
++        if let WindowPart::Credit(credit) = part {
++            settle_credit(credit, Some(rule), by);
          }
      });
  }

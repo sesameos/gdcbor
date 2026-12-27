@@ -8,8 +8,8 @@ use super::support::{
 use dcbor::bounded::{
     BoundedError, Family,
     encoding::{
-        Instruction, Preparation, Schema,
-        buckets::{BucketCursor, BucketPosition, BucketStep},
+        BUCKET_WINDOW, Instruction, Preparation, Schema,
+        buckets::{BucketEnumeration, BucketStep},
     },
 };
 use hashbrown::HashTable;
@@ -28,7 +28,10 @@ fn vacant_bucket_batches_retain_exact_positions_and_bound_total_steps() {
     };
     let mut table = HashTable::<(u64, u64)>::with_capacity(capacity);
     let buckets = table.num_buckets();
-    assert!(buckets > 64, "the scan must cross a vacant window");
+    assert!(
+        buckets > BUCKET_WINDOW,
+        "the scan must cross a vacant window"
+    );
     let last = buckets as u64 - 1;
     // Hashed to itself: its home bucket is the last, free as it is inserted.
     table.insert_unique(last, (last, last), |pair| pair.0);
@@ -38,39 +41,34 @@ fn vacant_bucket_batches_retain_exact_positions_and_bound_total_steps() {
     budget_suite(&mut budgets, &key, POOL, |run, policy| {
         let owner = run.with_policy(policy, |m| m.owner().expect("the meter makes an owner"));
         run.holding(
-            EnumerationCustody {
-                enumeration: (BucketPosition::new(), None, None),
-                owner,
-            },
+            BucketEnumeration::<Family>::new(owner),
             Retirement::Released,
             &Unwitnessed,
             |enumeration| {
                 enumeration.with_policy(policy, |enumeration, m| {
-                    let owner = &enumeration.owner;
-                    let (position, window, acquisition) = &mut enumeration.enumeration;
-                    let mut cursor = BucketCursor::new(position, window, acquisition);
-                    for start in (0..buckets).step_by(64) {
+                    for start in (0..buckets).step_by(BUCKET_WINDOW) {
                         let call = m.attempts();
                         refuse(m, Refusal::For(call, LimitRefusal::Work));
                         assert!(matches!(
-                            cursor.step(&table, owner, m),
+                            enumeration.step(&table, m),
                             Err(BoundedError::Refused(LimitRefusal::Work))
                         ));
                         assert_eq!(m.first_refusal(), Some((call, LimitRefusal::Work)));
-                        assert_eq!(cursor.position(), start);
-                        assert_eq!(cursor.held(), 0, "a refused window's credit was kept");
+                        assert_eq!(enumeration.position().index(), start);
+                        assert_eq!(enumeration.held(), 0, "a refused window's credit was kept");
                         m.fail_call(None);
                         m.turn();
-                        let outcome = cursor.step(&table, owner, m).map_err(|error| {
+                        let outcome = enumeration.step(&table, m).map_err(|error| {
                             Finding::Driver(format!("the window at {start} failed: {error:?}"))
                         })?;
+                        let end = (start + BUCKET_WINDOW).min(buckets);
                         match outcome {
                             BucketStep::Entry { index, .. } => {
-                                assert!(start + 64 >= buckets, "an entry before the last window");
+                                assert_eq!(end, buckets, "an entry before the last window");
                                 assert_eq!(index, buckets - 1);
                             }
                             BucketStep::Vacant { index } => {
-                                assert!(start + 64 < buckets, "the last window yielded no entry");
+                                assert!(end < buckets, "the last window yielded no entry");
                                 assert_eq!(index, start);
                             }
                             BucketStep::Complete | BucketStep::Finished => {
@@ -79,13 +77,13 @@ fn vacant_bucket_batches_retain_exact_positions_and_bound_total_steps() {
                                 ));
                             }
                         }
-                        assert_eq!(cursor.position(), (start + 64).min(buckets));
+                        assert_eq!(enumeration.position().index(), end);
                     }
                     // Every control admitted once, one value per window.
                     assert_eq!(m.used().bytes, buckets as u64);
-                    assert_eq!(m.used().values, buckets.div_ceil(64) as u64);
+                    assert_eq!(m.used().values, buckets.div_ceil(BUCKET_WINDOW) as u64);
                     assert!(matches!(
-                        cursor.step(&table, owner, m),
+                        enumeration.step(&table, m),
                         Ok(BucketStep::Complete)
                     ));
                     Ok(())

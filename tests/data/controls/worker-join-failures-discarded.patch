@@ -1,6 +1,8 @@
 --- tests/support/lifecycle.rs
 +++ tests/support/lifecycle.rs
-@@ -2049,1 +2049,2 @@
+@@ -2048,3 +2048,4 @@
+     });
 -    failures
 +    failures.clear();
 +    failures
+ }

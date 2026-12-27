@@ -40,6 +40,7 @@ unsafe impl<A: Allocator> Reclaim<A> for BeyondLimit {
 
 unsafe impl<A: Allocator> InPlace<A> for BeyondLimit {
     const COST: ConstructionCost = ConstructionCost::fixed(dcbor::const_cost!(unit(0).checked_mul(2)));
+    const WIRE: dcbor::bounded::decode::Options = dcbor::bounded::decode::Options::SCALAR;
 
     fn build_step<'b>(ctx: BindingContext<'b, '_, '_, '_, Self, A>, a: &mut A) -> ConstructResult<Building<'b, Self>, A> {
         step(a)?;

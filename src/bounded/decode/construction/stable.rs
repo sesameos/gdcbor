@@ -300,16 +300,45 @@ pub enum Admitted {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Ticket(core::num::NonZeroU64);
 
-/// Whether a [`Pending`]'s owner has been made, kept apart from whether it
-/// records: an owner made under an ordinary budget is initialized, and its
-/// unobserved identity never makes it eligible for replacement. A custody
-/// whose owner is minted when the custody is made starts initialized; one
-/// made with no budget at hand (an arena) starts uninitialized, and its
-/// first acquisition entry, under any budget, makes and stores the owner
-/// ([`Pending::bind`]), which every later entry validates against.
-pub(crate) enum OwnerState {
-    Uninitialized,
-    Initialized(Owner),
+/// A custody's owner, made once: whether it has been made is kept apart from
+/// whether it records, so an owner made under an ordinary budget is made,
+/// and its unobserved identity never makes it eligible for replacement. A
+/// custody whose owner is minted when the custody is made starts made
+/// ([`Self::made`]); one made with no budget at hand (an arena, a
+/// preparation's windows) starts unmade ([`Self::UNMADE`]), and its first
+/// acquisition entry, under any budget, makes and stores the owner
+/// ([`Self::get_or_make`]), which every later entry validates against. The
+/// one definition of that lifecycle: once made, never replaced.
+pub(crate) struct OwnerState(Option<Owner>);
+
+impl OwnerState {
+    /// No owner made yet.
+    pub(crate) const UNMADE: Self = Self(None);
+
+    /// The owner its custody minted when it was made.
+    pub(crate) const fn made(owner: Owner) -> Self {
+        Self(Some(owner))
+    }
+
+    /// The owner, once made.
+    pub(crate) fn get(&self) -> Option<&Owner> {
+        self.0.as_ref()
+    }
+
+    /// The made owner's identity, minting nothing; none before it is made.
+    pub(crate) fn id(&self) -> Option<Identity> {
+        self.get().map(Owner::id)
+    }
+
+    /// The owner, made now under `a` if it is not yet made, then kept: a
+    /// refused making leaves it unmade, nothing changed.
+    pub(crate) fn get_or_make<B: Budget>(&mut self, a: &mut B) -> BoundedResult<&Owner, B> {
+        let owner = match self.0.take() {
+            Some(owner) => owner,
+            None => a.owner().map_err(BoundedError::Refused)?,
+        };
+        Ok(self.0.insert(owner))
+    }
 }
 
 /// What a [`Pending`] holds besides its owner and its credit, written in
@@ -435,10 +464,7 @@ pub(crate) unsafe fn initialize_pending<O: Origin, A: Allocator>(
         match unit {
             0 => field(
                 ptr::addr_of_mut!((*raw).owner),
-                || match owner {
-                    Some(owner) => OwnerState::Initialized(owner),
-                    None => OwnerState::Uninitialized,
-                },
+                || owner.map_or(OwnerState::UNMADE, OwnerState::made),
                 a,
             ),
             1 => field(ptr::addr_of_mut!((*raw).head), || PendingHead::IDLE, a),
@@ -503,7 +529,7 @@ impl<O: Origin> Pending<O> {
     #[cfg(test)]
     pub(crate) const fn new(owner: Owner) -> Self {
         Self {
-            owner: OwnerState::Initialized(owner),
+            owner: OwnerState::made(owner),
             head: PendingHead::IDLE,
             grant: None,
             release: None,
@@ -515,7 +541,7 @@ impl<O: Origin> Pending<O> {
     /// ([`Self::bind`]).
     pub(crate) const fn deferred() -> Self {
         Self {
-            owner: OwnerState::Uninitialized,
+            owner: OwnerState::UNMADE,
             head: PendingHead::IDLE,
             grant: None,
             release: None,
@@ -527,21 +553,16 @@ impl<O: Origin> Pending<O> {
         self.owner_ref().ok_or(BoundedError::PlanMismatch)
     }
 
-    /// The owner, once made; none while it is not yet made
-    /// ([`OwnerState::Uninitialized`]). The one read of the stored owner.
+    /// The owner, once made ([`OwnerState::get`]).
     pub(crate) fn owner_ref(&self) -> Option<&Owner> {
-        match &self.owner {
-            OwnerState::Initialized(owner) => Some(owner),
-            OwnerState::Uninitialized => None,
-        }
+        self.owner.get()
     }
 
     /// The identity of this pending's owner, the custody whose acquisitions
-    /// it holds, read from the owner it stores ([`Owner::id`]); none while
-    /// the owner is not yet made ([`OwnerState::Uninitialized`]). Minting
+    /// it holds ([`OwnerState::id`]); none while it is not yet made. Minting
     /// nothing: the observation key of this custody's held obligations.
     pub(crate) fn owner_id(&self) -> Option<Identity> {
-        self.owner_ref().map(Owner::id)
+        self.owner.id()
     }
 
     /// Whether no acquisition is bound and no credit held: what publication
@@ -568,8 +589,8 @@ impl<O: Origin> Pending<O> {
     /// accounting unchanged and no ticket issued, while recording validity
     /// becomes sticky-invalid.
     ///
-    /// A pending whose owner is not yet made ([`OwnerState::Uninitialized`])
-    /// has it made by its first new bind, under whatever budget performs it,
+    /// A pending whose owner is not yet made ([`OwnerState::UNMADE`]) has it
+    /// made by its first new bind ([`OwnerState::get_or_make`]), under whatever budget performs it,
     /// and stored before the acquisition is minted under it: an ordinary
     /// budget makes an initialized ordinary owner, never later replaced, so a
     /// later recorded budget is refused by its validation as any crossing is.
@@ -602,12 +623,8 @@ impl<O: Origin> Pending<O> {
                     .ok_or(BoundedError::Overflow)?;
                 let ticket =
                     Ticket(core::num::NonZeroU64::new(issued).ok_or(BoundedError::Overflow)?);
-                if let OwnerState::Uninitialized = self.owner {
-                    self.owner = OwnerState::Initialized(a.owner().map_err(BoundedError::Refused)?);
-                }
-                let acquisition = a
-                    .acquisition(self.owner()?)
-                    .map_err(BoundedError::Refused)?;
+                let owner = self.owner.get_or_make(a)?;
+                let acquisition = a.acquisition(owner).map_err(BoundedError::Refused)?;
                 self.head.issued = issued;
                 self.head.active = Some(Binding {
                     ticket,
@@ -711,7 +728,7 @@ impl<O: Origin> Pending<O> {
     }
 
     /// This pending's custody, one group under its stored owner (`None`
-    /// while the owner is not yet made, [`OwnerState::Uninitialized`]): each
+    /// while the owner is not yet made, [`OwnerState::UNMADE`]): each
     /// obligation it owns and still holds work for, as its custody
     /// observation ([`Retained::observation`]), its grant's write, then its
     /// release. A pending owns no permit: the permit its grant makes is its
@@ -938,11 +955,26 @@ pub(crate) const fn release_cost<P>() -> ResourceBound {
 /// first, so a pointer to the block is a pointer to the value's first field.
 #[repr(C)]
 pub(crate) struct Held<M, P> {
-    pub(crate) value: M,
+    value: M,
     permit: P,
 }
 
 impl<M, P> Held<M, P> {
+    /// The value's place in the block `held` points to, by field projection
+    /// alone: no reference to the block or its value is formed, so its
+    /// holder's raw accesses keep their own provenance. The one way code
+    /// outside this module reaches a block's value, so the field stays
+    /// private to the module that allocates and frees blocks.
+    ///
+    /// # Safety
+    /// `held` points to an allocation of a `Held<M, P>`, valid for the
+    /// projection.
+    pub(crate) const unsafe fn value_of(held: *mut Self) -> *mut M {
+        // SAFETY: forwarded from the caller; field syntax on the raw
+        // pointer forms no reference.
+        unsafe { ptr::addr_of_mut!((*held).value) }
+    }
+
     pub(crate) fn permit(&self) -> &P {
         &self.permit
     }
@@ -1252,8 +1284,16 @@ pub(crate) unsafe fn uninstall<M, P>(slot: &mut Option<Installed<M, P>>) {
 /// One child custody record: the child's own construction state, typed by
 /// the engine that pushed it, and the record before it.
 pub(crate) struct Child<S, P> {
-    pub(crate) state: S,
+    state: S,
     previous: Option<NonNull<Held<Child<S, P>, P>>>,
+}
+
+impl<S, P> Child<S, P> {
+    /// The child's construction state, exclusively: the one access its
+    /// engine has; the chain link stays this module's.
+    pub(crate) fn state_mut(&mut self) -> &mut S {
+        &mut self.state
+    }
 }
 
 /// Last-in-first-out custody records for the children of one construction.

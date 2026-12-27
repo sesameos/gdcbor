@@ -1,12 +1,12 @@
---- src/bounded/encoding.rs
-+++ src/bounded/encoding.rs
-@@ -2788,7 +2788,8 @@
+--- src/bounded/encoding/shape.rs
++++ src/bounded/encoding/shape.rs
+@@ -182,7 +182,8 @@
  /// levels a merge of `n` entries passes (`ceil(log2 n)`), and the probes a
  /// binary lookup among them makes.
- fn levels<R>(n: u64) -> Result<u64, BoundedError<R>> {
+ pub(super) fn levels<R>(n: u64) -> Result<u64, BoundedError<R>> {
 -    add(u64::from(n.max(1).ilog2()), 1)
 +    // Planted: one level more than floor(log2 n) + 1.
 +    add(u64::from(n.max(1).ilog2()), 2)
  }
-
- /// The [`ResourceBound`] of a [`Preparation`] of a source of `shape`, from
+ 
+ /// One family of the values a shape's walk admits, named by the instructions

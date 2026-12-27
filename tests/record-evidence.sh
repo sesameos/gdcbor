@@ -7,6 +7,23 @@
 # recorded (`gate costs`, which stages every leg's records and publishes
 # them only after all eight legs pass, reuses a completed run's legs, and
 # prunes or names the records no matrix produces). This script launches it.
+#
+# What each mode takes, from the run it was measured on; a mode no whole run
+# has been timed on says so. Every run prints its own time when it ends
+# (`time_run`, tests/gate-common.sh), and whoever runs a mode whole replaces
+# its line with that.
+#   record-fast     37m58s (2026-12-27): 96 fast budgets, each recorded then
+#                   checked, then the factors and traces of four variants.
+#   record-budgets  UNMEASURED alone; at the fast layer, part of record-fast.
+#   record-costs    UNMEASURED whole: eight legs, four variants at two layers.
+#                   Legs timed 2026-12-25 to 12-26, before that run was
+#                   stopped: fast 23m and 24m, exhaustive 6h30m, one of four.
+#   check-costs     UNMEASURED: the legs of record-costs, or a completed
+#                   run's reused.
+#   record          UNMEASURED: record-fast's work at the layer DCBOR_RIGOR
+#                   names, then record-costs'.
+#   check           UNMEASURED: builds the gate tool and reads records; runs
+#                   no test.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # shellcheck source=tests/gate-common.sh
@@ -19,9 +36,9 @@ if (($# > 2)) || [[ -n "$resume" && "$mode" != record-costs && "$mode" != check-
     exit 2
 fi
 case "$mode" in
-    check | record | record-budgets | check-costs | record-costs) ;;
+    check | record | record-fast | record-budgets | check-costs | record-costs) ;;
     *)
-        echo "usage: bash tests/record-evidence.sh [check|record|record-budgets|check-costs|record-costs]" >&2
+        echo "usage: bash tests/record-evidence.sh [check|record|record-fast|record-budgets|check-costs|record-costs]" >&2
         exit 2
         ;;
 esac
@@ -30,6 +47,10 @@ esac
 unset DCBOR_RECORD_FACTORS DCBOR_RECORD_TRACES DCBOR_COST_MODE DCBOR_COST_DIRECTORY DCBOR_COST_VARIANT DCBOR_CLASS_COVERAGE DCBOR_RECORD_BUDGETS
 : "${DCBOR_CONFIGURATION:?the development shell must identify the configuration}"
 export DCBOR_RIGOR="${DCBOR_RIGOR:-fast}"
+if [[ "$mode" == record-fast && "$DCBOR_RIGOR" != fast ]]; then
+    echo "record-fast requires DCBOR_RIGOR=fast" >&2
+    exit 2
+fi
 case "$DCBOR_RIGOR" in
     fast | exhaustive) ;;
     *)
@@ -37,6 +58,7 @@ case "$DCBOR_RIGOR" in
         exit 2
         ;;
 esac
+time_run "record-evidence.sh $*, rigor $DCBOR_RIGOR, $DCBOR_CONFIGURATION"
 gate_prepare
 
 # The record variants, from their one definition (tests/gate, `records`):
@@ -88,9 +110,9 @@ esac
 # finalized exactly once. One run records one layer, so the exhaustive
 # layer's records are recorded only where its execution is authorized; the
 # inventory is held by both layers' runs together. `record-budgets` exits
-# after its layer; the evidence gate (`gate evidence`, which `check` and
-# `record` reach below) refuses any record of the inventory missing.
-if [[ "$mode" == record || "$mode" == record-budgets ]]; then
+# after its layer; the evidence gate (`gate evidence`, below) holds a
+# recording to its layer and `check` to the whole inventory.
+if [[ "$mode" == record || "$mode" == record-fast || "$mode" == record-budgets ]]; then
     budget_logs="$(mktemp -d "${TMPDIR:?required: budget execution logs}/dcbor-budgets.XXXXXXXX")"
     echo "budget execution logs: $budget_logs"
     # `record` runs the family's test with DCBOR_RECORD_BUDGETS naming its one
@@ -159,7 +181,7 @@ if [[ "$mode" == record || "$mode" == record-budgets ]]; then
     fi
 fi
 
-if [[ "$mode" == record ]]; then
+if [[ "$mode" == record || "$mode" == record-fast ]]; then
     for index in "${!suffixes[@]}"; do
         echo "record evidence: ${suffixes[index]:-default}, rigor=$DCBOR_RIGOR"
         DCBOR_RECORD_FACTORS=1 "${confined[@]}" cargo test -p dcbor --no-default-features \
@@ -168,10 +190,20 @@ if [[ "$mode" == record ]]; then
             --features "${features[index]}" --test resumable_contract \
             every_baseline_admits_exactly_its_recorded_calls -- --nocapture
     done
-    costs record
+    # The cost matrix includes exhaustive runs even when DCBOR_RIGOR is fast.
+    if [[ "$mode" == record ]]; then
+        costs record
+    fi
+    # Every record this run wrote, present and current: every variant's
+    # traces and ratios, and this layer's budgets. The other layer's are
+    # `check`'s to refuse.
+    gate evidence "$PWD" "$DCBOR_RIGOR"
+    echo "evidence current at the $DCBOR_RIGOR layer; tests/record-evidence.sh check holds both layers"
+    exit 0
 fi
 
-# Every trace and tightness record of every variant, present and current
-# (tests/gate, `evidence`, which holds the family inventory). Detailed row
-# validation remains in the Rust recorders, the single schema owners.
+# `check`: every trace, tightness and budget record of every variant and both
+# layers, present and current (tests/gate, `evidence`, which holds the family
+# inventory). Detailed row validation remains in the Rust recorders, the
+# single schema owners.
 gate evidence "$PWD"

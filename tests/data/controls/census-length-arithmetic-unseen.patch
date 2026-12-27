@@ -1,0 +1,12 @@
+--- tests/unsafe_census.rs
++++ tests/unsafe_census.rs
+@@ -215,7 +215,8 @@
+             matches!(
+                 binary.op,
+                 BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_) | BinOp::Div(_) | BinOp::Rem(_)
+-            ) && (measures(&binary.left) || measures(&binary.right))
++            ) && false
++            // Planted: a length within arithmetic is no measure.
+         }
+         syn::Expr::Reference(reference) => measures(&reference.expr),
+         syn::Expr::Paren(paren) => measures(&paren.expr),

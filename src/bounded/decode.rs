@@ -28,6 +28,7 @@ pub mod cursor;
 mod decode_proofs;
 pub mod header;
 pub(crate) mod initialization;
+pub mod project;
 pub mod storage;
 pub mod string_cursor;
 mod utf8;
@@ -229,16 +230,19 @@ enum StoredKind {
 
 impl StoredKind {
     // The parser supplies the position immediately following the payload.
-    fn retain(kind: Kind<'_>, end: usize) -> Self {
-        match kind {
+    // None for a payload longer than that position: a text's range is what
+    // the unchecked conversion in `borrow` reads, so it is never a wrapped
+    // one.
+    fn retain(kind: Kind<'_>, end: usize) -> Option<Self> {
+        Some(match kind {
             Kind::Unsigned(n) => Self::Unsigned(n),
             Kind::Negative(n) => Self::Negative(n),
             Kind::Bytes(bytes) => Self::Bytes {
-                start: end - bytes.len(),
+                start: end.checked_sub(bytes.len())?,
                 end,
             },
             Kind::Text(text) => Self::Text {
-                start: end - text.len(),
+                start: end.checked_sub(text.len())?,
                 end,
             },
             Kind::Array(n) => Self::Array(n),
@@ -247,7 +251,7 @@ impl StoredKind {
             Kind::Bool(value) => Self::Bool(value),
             Kind::Null => Self::Null,
             Kind::Float(value) => Self::Float(value),
-        }
+        })
     }
 
     fn borrow(self, input: &[u8]) -> Kind<'_> {
@@ -273,42 +277,35 @@ impl StoredKind {
 /// One node of a document's arena: plain data, so an arena of them is
 /// discarded in one admitted unit (`Storage::reclaim_copy_step`).
 #[derive(Clone, Copy)]
-struct Entry {
+pub(crate) struct Entry {
     kind: StoredKind,
     start: usize,
     end: usize,
     next: usize,
 }
 
+impl storage::Element for Entry {}
+
 /// Owns the node arena and its reservations, while borrowing the original input.
 ///
-/// The document outlives the decode that produced it, so it carries the
-/// identity of the owner whose acquisition granted its arena's permit: fixed
-/// when the decode publishes it, from that decode's stored owner, never
-/// changed, `None` exactly when the arena never allocated. Observational
-/// identity only: no capability, no settlement authority.
+/// The document outlives the decode that produced it, so its arena carries
+/// the identity of the owner whose acquisition granted its permit
+/// ([`PublishedArena`]).
 pub struct Document<'a, P> {
     input: &'a [u8],
-    entries: Owned<Entry, P>,
-    owner: Option<Identity>,
+    arena: PublishedArena<Entry, P>,
 }
 
-/// Borrow-free arena retained by an owned decoding record, with the owner
-/// its permit was granted under, as [`Document`] carries it: written by the
-/// transfer's last unit. A record-held arena may be partly transferred, so
-/// its one traversal reads its prefix (`DocumentArena::observe_prefix`,
-/// `cursor/publication.rs`), never the whole arena.
-pub(crate) struct DocumentArena<P> {
-    entries: Owned<Entry, P>,
-    owner: Option<Identity>,
-}
-
-impl<P> DocumentArena<P> {
+/// The node arena of a document, borrow-free: what an owned decoding record
+/// retains, its owner written by the transfer's last unit. A record-held
+/// arena may be partly transferred, so its one traversal there reads its
+/// prefix (`cursor/publication.rs`, `observe_prefix`), never the whole arena.
+impl<P> PublishedArena<Entry, P> {
     /// The root value of this arena over its own input.
     pub(crate) fn root<'d, 'a>(&'d self, input: &'a [u8]) -> Node<'d, 'a> {
         Node {
             input,
-            entries: self.entries.as_slice(),
+            entries: self.as_slice(),
             index: 0,
         }
     }
@@ -324,44 +321,35 @@ impl<P> DocumentArena<P> {
         // its borrow cannot escape this call through R.
         let view = core::mem::ManuallyDrop::new(Document {
             input,
-            entries: unsafe { core::ptr::read(&self.entries) },
-            owner: self.owner,
+            arena: unsafe { core::ptr::read(self) },
         });
         f(&view)
     }
 }
+
+/// The document's custody: its arena's ([`PublishedArena`]'s traversal).
 impl<P> Custodial<P> for Document<'_, P> {
     fn observe_custody(&mut self, sink: &mut dyn CustodySink<P>) -> PermitsObserved {
         <&Self as Custodial<P>>::observe_custody(&mut &*self, sink)
     }
 }
 
+/// The document's custody on a shared borrow: its arena's.
 impl<P> Custodial<P> for &Document<'_, P> {
-    /// The document's custody ([`CustodySink`]): its arena's permit, if it
-    /// allocated, under the owner it was granted under, one group; nothing
-    /// otherwise. It owns no shared queue, so the observation is whole.
     fn observe_custody(&mut self, sink: &mut dyn CustodySink<P>) -> PermitsObserved {
-        if let Some(permit) = self.entries.permit() {
-            sink.begin(self.owner);
-            sink.permit(permit, None);
-            sink.end();
-        }
-        PermitsObserved::Complete
+        (&self.arena).observe_custody(sink)
     }
 }
 
 impl<'a, P> Document<'a, P> {
     /// The single validated top-level value.
     pub fn root(&self) -> Node<'_, 'a> {
-        Node {
-            input: self.input,
-            entries: self.entries.as_slice(),
-            index: 0,
-        }
+        self.arena.root(self.input)
     }
+
     /// Number of values in the flat arena, including keys and container nodes.
     pub fn node_count(&self) -> usize {
-        self.entries.len()
+        self.arena.len()
     }
 }
 
@@ -426,6 +414,8 @@ struct Frame {
     key: bool,
     previous_key: Option<(usize, usize)>,
 }
+
+impl storage::Element for Frame {}
 
 /// Decode exactly one canonical item. No symbolic CBOR nodes, strings, or map
 /// keys are allocated. All arena/stack/normalization allocations are fallible
@@ -519,11 +509,37 @@ where
     A: Allocator,
     A::Permit: Send,
 {
+    scoped_decode_bound::<ByteString, T, A, R>(len, construction::copy_bound::<A, R>(len)?)
+}
+
+/// The borrowed record holds the original slice through publication and
+/// cleanup. Its acquisition is independent of the length; parsing is not.
+pub fn decode_borrowed_bound<T, A, R>(len: u64) -> Result<ResourceBound, BoundedError<R>>
+where
+    T: construction::in_place::InPlace<A>,
+    A: Allocator,
+    A::Permit: Send,
+{
+    scoped_decode_bound::<construction::Borrowed<'_>, T, A, R>(
+        len,
+        construction::borrow_bound::<A, R>()?,
+    )
+}
+
+fn scoped_decode_bound<I, T, A, R>(
+    len: u64,
+    acquisition: ResourceBound,
+) -> Result<ResourceBound, BoundedError<R>>
+where
+    I: construction::DecodeInput<A>,
+    T: construction::in_place::InPlace<A>,
+    A: Allocator,
+    A::Permit: Send,
+{
     let scope = construction::scope_bound::<A, R>()?;
-    let copy = construction::copy_bound::<A, R>(len)?;
-    let typed = construction::typed_decode_bound::<ByteString, T, A, R>(len)?;
+    let typed = construction::typed_decode_bound::<I, T, A, R>(len)?;
     scope
-        .checked_then(copy)
+        .checked_then(acquisition)
         .and_then(|acquired| acquired.checked_then(typed))
         .ok_or(BoundedError::Overflow)
 }
@@ -694,13 +710,15 @@ mod construction_tests {
         let capacity = items.len();
         Document {
             input: &[],
-            entries: Owned {
-                items,
-                capacity,
-                permit: None,
-            },
             // No permit, so no owner it was granted under.
-            owner: None,
+            arena: PublishedArena::new(
+                Owned {
+                    items,
+                    capacity,
+                    permit: None,
+                },
+                None,
+            ),
         }
     }
 
@@ -752,6 +770,23 @@ mod construction_tests {
         );
         assert_eq!(limits.live_bytes(), 0);
         (built, committed, records)
+    }
+
+    /// A payload's range ends where the parser says and starts its length
+    /// before: one longer than its end, which no parse produces, has none,
+    /// so no range the unchecked conversion reads can wrap.
+    #[test]
+    fn a_payload_longer_than_its_end_has_no_range() {
+        assert!(matches!(
+            StoredKind::retain(Kind::Text("abc"), 5),
+            Some(StoredKind::Text { start: 2, end: 5 })
+        ));
+        assert!(matches!(
+            StoredKind::retain(Kind::Bytes(&[1, 2]), 2),
+            Some(StoredKind::Bytes { start: 0, end: 2 })
+        ));
+        assert!(StoredKind::retain(Kind::Text("abc"), 2).is_none());
+        assert!(StoredKind::retain(Kind::Bytes(&[1, 2]), 1).is_none());
     }
 
     /// A node holding exactly its count builds, the control both refusals

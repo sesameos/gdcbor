@@ -118,10 +118,7 @@ fn every_derived_construction_is_within_its_cost() {
         assert_eq!((v.before, v.required, v.after.as_deref()), (None, 7, None));
         assert!(v.list.is_empty());
     });
-    // An unknown key is skipped; a missing required field fails.
-    builds::<Fields>(&[0xa3, 1, 7, 3, 0x80, 9, 0xf5], |v| {
-        assert_eq!(v.required, 7)
-    });
+    rejects::<Fields>(&[0xa3, 1, 7, 3, 0x80, 9, 0xf5]);
     rejects::<Fields>(&[0xa1, 3, 0x80]);
     rejects::<Fields>(&[0xa2, 1, 0x61, b'x', 3, 0x80]);
     builds::<Tagged>(&[0xd8, 42, 0xa1, 0, 7], |v| assert_eq!(v.number, 7));
@@ -315,11 +312,13 @@ fn an_unknown_key_takes_exactly_the_declared_entry() {
     use dcbor::bounded::decode::construction::in_place::STEP_COST;
     use dcbor::bounded::decode::construction::in_place::fields;
     #[derive(dcbor::CBORBoundedDecodable)]
+    #[cbor(open)]
     struct One {
         #[cbor(n = 1)]
         a: Option<u64>,
     }
     #[derive(dcbor::CBORBoundedDecodable)]
+    #[cbor(open)]
     struct Four {
         #[cbor(n = 1)]
         a: Option<u64>,
@@ -389,6 +388,7 @@ fn search_path(keys: &[u64], key: Option<u64>) -> u64 {
 fn every_key_position_takes_its_search_path_within_the_declared_entry() {
     use dcbor::bounded::decode::construction::in_place::fields;
     #[derive(dcbor::CBORBoundedDecodable)]
+    #[cbor(open)]
     struct Five {
         #[cbor(n = 2)]
         a: Option<u64>,
@@ -432,7 +432,7 @@ fn every_key_position_takes_its_search_path_within_the_declared_entry() {
 }
 
 /// A text whose every copy backs off to a scalar boundary is within its
-/// cost, and the per-byte copy term is exactly what its copies require: the
+/// cost. The per-byte term pays for erasure as well as copies: the
 /// values a copy charges for every sixty-fourth's share of the fewest bytes
 /// a copy but the last covers, both measured from the construction (the
 /// copied count it observes between copy calls, and the meter's values per
@@ -510,15 +510,33 @@ fn a_text_whose_every_copy_backs_off_is_within_its_cost() {
         copies.iter().all(|(_, values)| *values == charged),
         "every copy charges alike: {copies:?}"
     );
-    assert_eq!(
-        <String as InPlace<Limits>>::COST.per_byte.values,
-        charged * PER_BYTE_SCALE.div_ceil(fewest),
-        "the per-byte copy term against the fewest bytes a copy covered ({fewest})"
-    );
     let declared = driver
         .remaining()
         .expect("a text's cleanup count fits in u64");
-    reclaims_as_declared("a text", declared, || driver.reclaim_step(&mut a).unwrap());
+    let mut left = text.len();
+    reclaims_as_declared("a text", declared, || {
+        let before = a.used();
+        let step = driver.reclaim_step(&mut a).unwrap();
+        if let BufferObservation::Held(BufferCustody {
+            phase: BufferPhase::Wiping,
+            copied,
+            ..
+        }) = driver.observe().inner
+        {
+            let width = left.min(64);
+            assert_eq!(copied, left - width);
+            assert_eq!(a.used().bytes - before.bytes, width as u64);
+            assert_eq!(a.used().values - before.values, 1);
+            left = copied;
+        }
+        step
+    });
+    assert_eq!(left, 0, "every copied byte erased");
+    assert_eq!(
+        <String as InPlace<Limits>>::COST.per_byte.values,
+        charged * PER_BYTE_SCALE.div_ceil(fewest) + PER_BYTE_SCALE.div_ceil(64),
+        "scalar-aligned copies and whole-quantum erasure"
+    );
     assert_eq!(a.live_bytes(), 0);
 }
 
@@ -535,6 +553,7 @@ fn derived_container_transitions_are_legal() {
     use support::legality::{buffer, enumeration, fields, opaque, sequence};
     use support::{legal, observation};
     #[derive(dcbor::CBORBoundedDecodable)]
+    #[cbor(open)]
     struct Fields {
         #[cbor(n = 0)]
         before: Option<u64>,

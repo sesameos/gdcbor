@@ -247,10 +247,10 @@ cargo test --features derive,hashbrown --test resumable_contract
 cargo test --workspace --features derive,hashbrown,multithreaded,num-bigint
 cargo clippy --workspace --all-targets --features derive,hashbrown,multithreaded,num-bigint -- -D warnings
 cargo fmt --all --check
-./run_tests.sh
+./run_tests.sh --long
 ```
 
-`run_tests.sh` tests and lints the crate under every stock feature set, then every workspace
+`run_tests.sh --long` tests and lints the crate under every stock feature set, then every workspace
 member's own targets, then checks formatting; any failing test, any clippy warning and any
 formatting difference fails the run. Code compiled only under some features, and the single
 admission route (`clippy.toml`), are thereby checked in every build that compiles them. It runs from
@@ -284,7 +284,8 @@ process of its own, under strict provenance and both Stacked and Tree Borrows. `
 `DCBOR_CLASS_COVERAGE` and `DCBOR_WITNESS` reach the interpreted test only through Miri's
 `-Zmiri-env-forward`, one flag per variable (`tests/gate-common.sh`), and the classes each model
 reaches must equal the native run's. Its selection (`tests/miri-suites.txt`) is held by the reach
-map (`tests/reach-map.sh`): every function of a module holding `unsafe` is reached by a test Miri
+map (`tests/reach-map.sh`): every function of a module within an unsafe trust boundary (the census's
+`tainted`, `tests/unsafe_census.rs`) is reached by a test Miri
 runs, and the minimal witness sizes Miri runs execute every region the full sizes do. The separate
 fuzz workspace must be built and executed with coverage instrumentation and sanitizers using the
 commands in `fuzz/README.md`; `fuzz/smoke.sh` and `fuzz/qualify.sh` run every target.

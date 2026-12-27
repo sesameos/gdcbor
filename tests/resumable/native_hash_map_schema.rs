@@ -1,8 +1,8 @@
 use super::harness::*;
 use super::support::{refusal_matrix, rigor::rigor, shape};
 use dcbor::bounded::{
-    encoding::{Instruction, Schema},
     BoundedError,
+    encoding::{Instruction, Schema},
 };
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -57,7 +57,7 @@ fn keyed(first: Number, second: Number) -> HashMap<Number, u64, BuildHasherDefau
 /// equal pair is refused by the merge (`encoding/maps/order.rs`, `Compare`)
 /// as an invalid input (`DuplicateKey`, `Class::Invalid`), its comparison of
 /// merge candidates recorded as a merge-order collision; across every refusal and
-/// cancellation schedule too. The predecessor check (`encoding/dynamic.rs`,
+/// cancellation schedule too. The predecessor check (`encoding/preparation/dynamic.rs`,
 /// `key-order`) is reached by the ordered path's claimed tree
 /// (`native_schema_encoding.rs`).
 #[test]
@@ -84,7 +84,10 @@ fn distinct_keys_encode_and_record_their_order_on_the_hash_path() {
     let map = keyed(Number::Integer(10), Number::Float(10.5));
     let expected = [0xa2, 0x0a, 0x01, 0xf9, 0x49, 0x40, 0x02];
     let reached = key_order(&map, Ok(&expected));
-    assert!(reached.contains(MERGE_AFTER), "no merge-order past recorded");
+    assert!(
+        reached.contains(MERGE_AFTER),
+        "no merge-order past recorded"
+    );
     assert!(
         !reached.contains(MERGE_COLLISION),
         "distinct keys recorded a collision"
@@ -112,14 +115,16 @@ fn an_entry_offered_to_a_field_map_is_refused() {
     // The malformed source reaches only the map opener and its entry. A
     // valid one-entry map includes that prefix plus key and value
     // preparation, ordering and publication, so its production bound covers
-    // the rejection without asking the shape walker to accept the protocol.
+    // the rejection without asking the measurement to accept the protocol.
     let mut valid = HashMap::new();
     valid.insert(0u64, 0u64);
     let bound = shape(&valid);
     for counted in [true, false] {
         let source = Misplaced(counted);
-        refusal_matrix(&format!("entry in a field map, counted {counted}"), rigor(), |fault| {
-            prepare_run(&source, &Err(BoundedError::PlanMismatch), fault, bound)
-        });
+        refusal_matrix(
+            &format!("entry in a field map, counted {counted}"),
+            rigor(),
+            |fault| prepare_run(&source, &Err(BoundedError::PlanMismatch), fault, bound),
+        );
     }
 }

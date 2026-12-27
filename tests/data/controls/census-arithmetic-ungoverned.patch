@@ -1,0 +1,16 @@
+--- tests/unsafe_census.rs
++++ tests/unsafe_census.rs
+@@ -192,12 +192,7 @@
+         BinOp::Le(_) => "<=",
+         BinOp::Gt(_) => ">",
+         BinOp::Ge(_) => ">=",
+-        BinOp::Add(_) => "+",
+-        BinOp::Sub(_) => "-",
+-        BinOp::Mul(_) => "*",
+-        BinOp::AddAssign(_) => "+=",
+-        BinOp::SubAssign(_) => "-=",
+-        BinOp::MulAssign(_) => "*=",
++        // Planted: plain arithmetic, assigning or not, never governed.
+         BinOp::Eq(_) if measures(&expr.left) || measures(&expr.right) => "==",
+         BinOp::Ne(_) if measures(&expr.left) || measures(&expr.right) => "!=",
+         _ => return None,

@@ -10,10 +10,11 @@
 //! prepares its encoding with the retained engine
 //! ([`encoding::Preparation`]):
 //!
-//! 1. [`prepare`] walks the value's shape ([`encoding::Shape::of`]), then
-//!    steps the engine to its plan: the encoding in one arena, capped at
-//!    the shape's extent, with a gap only where a map's count is not known
-//!    when its head is due. Every unit of work is reported to the caller's
+//! 1. [`prepare`] steps the engine to its plan: its first pass measures the
+//!    value's shape ([`encoding::Shape`]) through the same traversal, its
+//!    second writes the encoding in one arena, capped at the measured
+//!    extent, with a gap only where a map's count is not known when its
+//!    head is due. Every unit of work is reported to the caller's
 //!    [`Budget`] and every allocation requested from its [`Allocator`]
 //!    before it is done; storage is released when freed ([`Owned`]).
 //! 2. [`Prepared::publish`] closes the gaps in place and publishes the arena
@@ -166,11 +167,7 @@ import_stdlib!();
 use half::f16;
 
 pub use crate::varint::{Argument, MAX_HEAD_LEN, MajorType, head_len};
-use crate::{
-    ByteString,
-    float::{Numeric, convert_f16, convert_f32, convert_f64},
-    varint::write_argument,
-};
+use crate::{ByteString, float::Numeric, varint::write_argument};
 
 /// The places a summed bound charges, each named once: the enum and its
 /// [`Place::ALL`] come from the one list.
@@ -242,13 +239,9 @@ pub(crate) fn at<P: Place, T>(place: P, f: impl FnOnce() -> T) -> T {
 
 /// Admit `values` and `bytes` at `place`: the one admission route. In this
 /// crate's own test builds the admission is marked as routed, and the
-/// attribution ledger refuses any that is not. Once the policy admits, its
-/// disposition is reported ([`Credit::Admit`]): `held`, the part prepaid
-/// for an obligation the caller's custody now holds, at most the whole
-/// admission, and the rest consumed. A held part is given its identity
-/// before it is admitted, minted by the budget ([`Budget::identify`]), and
-/// returned in its custody ([`Retained`]); every later spend or forfeit of
-/// it names that identity ([`Retained::spend`], [`Retained::forfeit`]). A
+/// attribution ledger refuses any that is not. Its two callers report the
+/// admission's disposition once the policy admits ([`Credit::Admit`]): all
+/// of it consumed ([`admit_at`]), or part of it held ([`admit_held_at`]). A
 /// refused admission reports nothing.
 #[expect(
     clippy::disallowed_methods,
@@ -344,8 +337,8 @@ pub(crate) const fn write_extent(bytes: usize) -> u64 {
 /// The symbolic nesting profile: the most frames a value nests, the root
 /// and each array element, map key, map value and tagged item one frame
 /// deeper than its parent, so a scalar inside 127 arrays is 128 frames. The
-/// one limit of every symbolic traversal: the bounded encoder's shape walk
-/// and its preparation refuse a deeper value
+/// one limit of every symbolic traversal: the bounded encoder's preparation
+/// refuses a deeper value in its measurement, before any plan byte
 /// ([`BoundedError::DepthLimit`]), and so does the symbolic decoder
 /// ([`crate::Error::DepthLimit`]). A value built deeper still serializes
 /// through [`CBOR::to_cbor_data`](crate::CBOR::to_cbor_data), which applies
@@ -737,6 +730,7 @@ pub(crate) mod proof_budget;
 /// `cargo kani`.
 #[cfg(kani)]
 mod proofs;
+mod terminal;
 pub mod text;
 pub mod text_cursor;
 pub use encoding::Tagged;
@@ -747,6 +741,7 @@ pub use policy::{
     Admission, AdmissionTrace, Answer, Call, Ceilings, Credits, Event, Family, HistoryCounts,
     LimitRefusal, Limits, RecordStage, Recovery, Reservation, TURN, TransferRefusal, Unreadable,
 };
+pub use terminal::TerminalAllocator;
 
 /// Why a bounded preparation or write stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1357,6 +1352,11 @@ pub trait CustodySink<P> {
     /// [`RecordStage::Reclaimed`] is never reported at a quiescent point:
     /// a record's cleanup completes and frees its block in one unit.
     fn permit(&mut self, permit: &P, record: Option<RecordStage>);
+    /// A recursive block's full local observation, immediately before its
+    /// permit. Nested blocks report their own observations in traversal order.
+    /// The borrow ends before traversal descends. Collectors interested only
+    /// in accounting can ignore this projection; it confers no extra permit.
+    fn boxed(&mut self, _permit: &P, _observation: &dyn fmt::Debug) {}
     fn end(&mut self);
     /// Custody held jointly by several holders and by none alone, named by
     /// `custody`, the identity of the permit it is held under: a decode
@@ -1571,7 +1571,7 @@ pub enum Obligation {
     /// rules as the release beside it.
     Grant,
     /// A bucket window's controls, admitted with the window
-    /// (`encoding::buckets::BucketCursor`, where hash tables are built) and
+    /// (`encoding::buckets::BucketEnumeration`, where hash tables are built) and
     /// held until each is inspected.
     BucketWindow,
 }
@@ -1752,27 +1752,6 @@ pub trait Allocator: Releasing {
     /// Admit an allocation of `bytes` requested capacity bytes. This excludes
     /// allocator metadata and allocator rounding; it is not an RSS bound.
     fn allocate(&mut self, bytes: u64) -> Result<Self::Permit, Self::Refusal>;
-}
-
-/// A policy that can finish a decode scope after its scheduler has gone away.
-/// Credit its holder can no longer reach a policy to settle is settled by
-/// the holder's own [`Retained`] custody into its origin, not through this
-/// trait.
-///
-/// # Safety
-/// An implementation keeps four obligations, and the `// SAFETY:` comment on
-/// it names each as `label:` (`tests/unsafe_census.rs`, `UNSAFE_TRAITS`,
-/// which lists every implementation):
-///
-/// - *terminal*: `terminal` and dropping its result neither allocate nor
-///   unwind.
-/// - *traverse*: the returned policy's `traverse` and `reclaim` always
-///   succeed, do bounded allocation-free work, and never unwind.
-/// - *allocate*: the returned policy's `allocate` allocates nothing:
-///   reclamation is forbidden from requesting new storage.
-/// - *borrow*: the returned policy does not borrow `permit`.
-pub unsafe trait TerminalAllocator: Allocator + Sized {
-    fn terminal(permit: &Self::Permit) -> Self;
 }
 
 impl<B: Budget + ?Sized> Budget for &mut B {
@@ -2238,6 +2217,170 @@ impl<T, P> Default for Owned<T, P> {
     }
 }
 
+/// An arena and the identity of the owner its allocation's acquisitions
+/// were bound under: an [`Owned`] with its custody's owner beside it.
+///
+/// An [`Owned`] cannot carry its owner within one write extent
+/// ([`Owned::reserve`]), so the owner travels beside it here, `None` exactly
+/// when the arena holds no allocation. Every allocation it holds was granted
+/// under that one owner: one published by the engine keeps the owner its
+/// custody stored, and a holder growing it ([`Self::reserve`]) binds its
+/// first growth's owner and refuses a growth under any other, so the owner
+/// is never replaced while a permit is held. Observational identity only:
+/// no capability, no settlement authority. The one form of an arena held
+/// with its owner, a document's, a plan's, a prepared text's and any
+/// holder's alike, and its one custody traversal.
+///
+/// Fields drop in declaration order: the storage frees its allocation, then
+/// releases its permit ([`Owned`]); the owner is plain data.
+pub struct PublishedArena<T, P> {
+    storage: Owned<T, P>,
+    owner: Option<Identity>,
+}
+
+impl<T, P> PublishedArena<T, P> {
+    /// `storage` published under `owner`, the identity its custody stored
+    /// for its growths, carried only while the storage holds a permit.
+    pub(crate) fn new(storage: Owned<T, P>, owner: Option<Identity>) -> Self {
+        Self {
+            owner: storage.permit().and(owner),
+            storage,
+        }
+    }
+
+    /// Make room for `additional` more elements, each growth an acquisition
+    /// of `owner` ([`Owned::reserve`]), the owner the arena then carries.
+    ///
+    /// # Errors
+    /// [`BoundedError::PlanMismatch`] when the arena's allocation was
+    /// granted under another owner, before anything is admitted; otherwise
+    /// [`Owned::reserve`]'s, which keep the allocation held and its owner.
+    pub fn reserve<A: Allocator<Permit = P>>(
+        &mut self,
+        additional: usize,
+        allocator: &mut A,
+        owner: &Owner,
+    ) -> BoundedResult<(), A> {
+        self.bound_to(owner)?;
+        let grown = self.storage.reserve(additional, allocator, owner);
+        self.owner = self.storage.permit().and(Some(owner.id()));
+        grown
+    }
+
+    /// Append `item`, growing the arena by an acquisition of `owner` when it
+    /// is full ([`Self::reserve`]).
+    ///
+    /// # Errors
+    /// As [`Self::reserve`]; the arena is unchanged.
+    pub fn push<A: Allocator<Permit = P>>(
+        &mut self,
+        item: T,
+        allocator: &mut A,
+        owner: &Owner,
+    ) -> BoundedResult<(), A> {
+        self.reserve(1, allocator, owner)?;
+        self.storage.items.push(item);
+        Ok(())
+    }
+
+    /// Refused unless the arena holds nothing granted under an owner other
+    /// than `owner`.
+    fn bound_to<R>(&self, owner: &Owner) -> Result<(), BoundedError<R>> {
+        match self.owner {
+            Some(held) if held != owner.id() => Err(BoundedError::PlanMismatch),
+            _ => Ok(()),
+        }
+    }
+
+    /// The arena's custody as a sink of permits of `Q` reads it: its permit,
+    /// projected by `permit`, under the owner it was granted under, one
+    /// group; an arena holding no allocation reports nothing. The one
+    /// traversal, for a holder whose permits wrap the ones its sink reports
+    /// ([`Custodial`] for the identity projection). It owns no shared queue,
+    /// so the observation is whole.
+    pub fn observe_custody_as<Q>(
+        &self,
+        sink: &mut dyn CustodySink<Q>,
+        permit: impl FnOnce(&P) -> &Q,
+    ) -> PermitsObserved {
+        if let Some(held) = self.storage.permit() {
+            sink.begin(self.owner);
+            sink.permit(permit(held), None);
+            sink.end();
+        }
+        PermitsObserved::Complete
+    }
+
+    /// The elements.
+    pub fn as_slice(&self) -> &[T] {
+        self.storage.as_slice()
+    }
+
+    /// The elements held.
+    pub fn len(&self) -> usize {
+        self.storage.len()
+    }
+
+    /// Whether no element is held.
+    pub fn is_empty(&self) -> bool {
+        self.storage.is_empty()
+    }
+
+    /// The permit of the arena's allocation, read-only; none while it holds
+    /// no allocation.
+    pub fn permit(&self) -> Option<&P> {
+        self.storage.permit()
+    }
+
+    /// The identity of the owner the arena's permit was granted under, none
+    /// while it holds no allocation.
+    pub fn owner(&self) -> Option<Identity> {
+        self.owner
+    }
+
+    /// The storage, for the engine that publishes it in place (an
+    /// encoding's truncation over its plan's bytes, a release).
+    pub(crate) fn storage_mut(&mut self) -> &mut Owned<T, P> {
+        &mut self.storage
+    }
+
+    /// Free the arena's allocation, then release its permit, a release its
+    /// growth paid for, so nothing is admitted ([`Owned::release`]); the
+    /// owner goes with it. False when it holds neither.
+    pub(crate) fn release(&mut self) -> bool {
+        let released = self.storage.release();
+        if released {
+            self.owner = None;
+        }
+        released
+    }
+}
+
+impl<T, P> Default for PublishedArena<T, P> {
+    /// An arena holding nothing, under no owner.
+    fn default() -> Self {
+        Self::new(Owned::new(), None)
+    }
+}
+
+/// The arena's custody, defined on a shared borrow so an arena lent to a
+/// reader is observed by its holder meanwhile: its one traversal
+/// ([`PublishedArena::observe_custody_as`]), its permits reported as they
+/// are.
+impl<T, P> Custodial<P> for &PublishedArena<T, P> {
+    fn observe_custody(&mut self, sink: &mut dyn CustodySink<P>) -> PermitsObserved {
+        self.observe_custody_as(sink, |permit| permit)
+    }
+}
+
+/// An arena held as a value: its shared borrow's traversal, the one
+/// implementation.
+impl<T, P> Custodial<P> for PublishedArena<T, P> {
+    fn observe_custody(&mut self, sink: &mut dyn CustodySink<P>) -> PermitsObserved {
+        <&Self as Custodial<P>>::observe_custody(&mut &*self, sink)
+    }
+}
+
 /// What one [`Owned`] reports and holds, at most, over a life in which it
 /// holds at most a given number of elements at once ([`owned_growth`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2401,6 +2544,20 @@ pub fn storage_growth<R>(
         decode::storage::Storage::<u8, (), ()>::growth_work(growths)?,
     ])
     .ok_or(BoundedError::Overflow)?;
+    Ok((growth, work))
+}
+
+/// [`storage_growth`] of an arena of payload (`decode::storage::Element`):
+/// each relocated element's old slot is erased in the unit that moves it, so
+/// its growths report every byte they copy once more.
+pub(crate) fn payload_growth<R>(
+    elements: u64,
+    element_size: u64,
+) -> Result<(Growth, WriteWork), BoundedError<R>> {
+    let (growth, work) = storage_growth(elements, element_size)?;
+    let work = work
+        .checked_then(WriteWork::new(0, growth.copied))
+        .ok_or(BoundedError::Overflow)?;
     Ok((growth, work))
 }
 
@@ -2708,6 +2865,12 @@ pub use encoding::{Prepared, Schema, encode_bound};
 /// storage. No API separates the vector from its permit. Fields drop in order:
 /// the allocation is freed before its reservation is released.
 ///
+/// The bytes are the caller's payload, which may be secret: dropping the
+/// encoding erases them before the allocation is freed. The drop has no
+/// policy to admit that work, which is linear in the encoding; the engine
+/// erases an encoding it holds itself in admitted windows first
+/// (`Encoded::erase_step`).
+///
 /// The output outlives the operation that produced it, so it carries the
 /// identity of the owner whose acquisition granted its permit: fixed at
 /// construction from that acquisition's stored owner, never changed, and
@@ -2732,6 +2895,19 @@ impl<P> Encoded<P> {
     pub fn owner(&self) -> Identity {
         self.owner
     }
+
+    /// One admitted erasure window of the encoding's newest bytes, dropped
+    /// from it: an encoding stepped until empty is freed with nothing left
+    /// to erase. A refusal changes nothing.
+    pub(crate) fn erase_step<B: Budget>(&mut self, budget: &mut B) -> BoundedResult<(), B> {
+        decode::storage::erase_newest(&mut self.bytes, 0, budget)
+    }
+}
+
+impl<P> Drop for Encoded<P> {
+    fn drop(&mut self) {
+        <u8 as decode::storage::Element>::erase(&mut self.bytes);
+    }
 }
 
 /// The encoding's custody ([`CustodySink`]): one group, its permit under the
@@ -2752,34 +2928,32 @@ impl<P> AsRef<[u8]> for Encoded<P> {
     }
 }
 
-/// Prepare `value`'s encoding in one call under `allocator`: its shape
-/// walked first ([`encoding::Shape::of`]), every instruction and text byte
-/// admitted, then the retained engine ([`encoding::Preparation`]) stepped to
-/// its plan, its arena capped at the shape's extent and a widest head per
-/// map, so the plan it publishes holds the encoding, its gaps and no more.
-/// Every allocation is requested from `allocator` before it is made; on
-/// every error the preparation's storage is released with it. The bound of
-/// both is [`encode_bound`]'s. The preparation takes at most the steps its
-/// shape's bound allows ([`ResourceBound::steps`]); one that does not
-/// complete within them has diverged from its plan
+/// Prepare `value`'s encoding in one call under `allocator`: a retained
+/// [`encoding::Preparation`] stepped to its plan. The preparation measures
+/// the value first through its one traversal, every instruction and text
+/// byte admitted, then prepares the plan with its arena capped at the
+/// measured extent and a widest head per map, so the plan it publishes
+/// holds the encoding, its gaps and no more. Every allocation is requested
+/// from `allocator` before it is made; on every path the preparation's drop
+/// releases its traversal storage, releases its acquisitions paid for, so a
+/// refusal ends the call with nothing admitted after it. The bound of both
+/// passes is [`encoding::prepare_bound`]'s. The plan pass takes at most the
+/// steps the measured shape's bound allows ([`ResourceBound::steps`]); one
+/// that does not complete within them has diverged from its measurement
 /// ([`BoundedError::PlanMismatch`]), whatever its policy admits.
 pub fn prepare<T: Schema + ?Sized, A: Allocator>(
     value: &T,
     allocator: &mut A,
 ) -> BoundedResult<Prepared<A::Permit>, A> {
     let source: &dyn Schema = &value;
-    let shape = encoding::Shape::of(source, allocator)?;
-    let cap = usize::try_from(shape.appended()?).map_err(|_| BoundedError::Overflow)?;
-    let steps = encoding::prepare_bound::<A::Permit, A::Origin, A::Refusal>(shape)?.steps()?;
-    let mut preparation = encoding::Preparation::<A::Permit, A::Origin>::capped(source, cap);
-    for _ in 0..steps {
+    let mut preparation = encoding::Preparation::<A::Permit, A::Origin>::new(source);
+    loop {
         match preparation.step(allocator)? {
             Step::Progress => {}
             Step::Complete(prepared) => return Ok(prepared),
             Step::Finished => return Err(BoundedError::PlanMismatch),
         }
     }
-    Err(BoundedError::PlanMismatch)
 }
 
 /// Prepare `value`'s encoding ([`prepare`]) and publish its plan in place as
@@ -4510,6 +4684,12 @@ pub(crate) mod places {
         monotone("header_bound", sizes(), decode::header::header_bound);
         monotone("emit_bound", sizes(), |n| {
             encoding::emit_bound::<()>(n).unwrap()
+        });
+        monotone("publish_bound in its length", sizes(), |n| {
+            encoding::publish_bound::<()>(n, 100).unwrap()
+        });
+        monotone("publish_bound in its omitted bytes", sizes(), |n| {
+            encoding::publish_bound::<()>(100, n).unwrap()
         });
         monotone("owned_emit_bound", sizes(), |n| {
             encoding::owned_emit_bound::<Reservation, ()>(n).unwrap()

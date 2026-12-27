@@ -1,11 +1,11 @@
---- src/bounded/encoding.rs
-+++ src/bounded/encoding.rs
-@@ -4122,7 +4122,7 @@
-         S: decode::construction::Reduction<Observation = O>,
+--- src/bounded/encoding/owned/task.rs
++++ src/bounded/encoding/owned/task.rs
+@@ -85,7 +85,7 @@
+         S: Reduction<Observation = O>,
      {
          PlanClass {
--            record: self.phase.map(|phase| match phase {
-+            record: self.phase.filter(|_| false).map(|phase| match phase {
-                 PlanPhase::Prepare | PlanPhase::Published => PlanStage::Active,
-                 PlanPhase::ReclaimPreparation => PlanStage::ReclaimPreparation,
-                 PlanPhase::ReclaimSource => PlanStage::ReclaimSource,
+-            record: self.phase.map(PlanStage::from),
++            record: self.phase.filter(|_| false).map(PlanStage::from),
+             preparation: self.preparation.as_ref().map(Position::class),
+             source: self.source.as_ref().map(ConstructDetail::class::<D, S>),
+         }

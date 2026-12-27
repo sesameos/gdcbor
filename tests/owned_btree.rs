@@ -355,7 +355,7 @@ where
     use TreePhase::{
         Allocate, AllocateRelease, AllocateWrite, Complete, Entry, Expand, Gather, Header, Height,
         Key, Link, PlanRoot, Publish, ReclaimEntry, ReclaimKey, ReclaimValue, ReleaseArenas,
-        ReleaseNodes, Scratch, Seal, Sort, SortStart, SortWrite, Store, Value,
+        ReleaseNodes, Scratch, Seal, Sort, SortLeft, SortRight, SortStart, Store, Value,
     };
     // The metadata's units, each initialized in a step of its own: the
     // phase, four arenas of `ARENA` units each, and eleven plain fields
@@ -422,11 +422,13 @@ where
                     }
                     (Gather, Gather | Scratch) => kept && moved(&[0]),
                     (Scratch, Scratch | Gather) => kept && moved(&[1]),
-                    (Sort, Sort) | (SortWrite, SortWrite) => kept && moved(&[0, 1]),
+                    (Sort, Sort) | (SortLeft, SortLeft) | (SortRight, SortRight) => {
+                        kept && moved(&[0, 1])
+                    }
                     (Gather, SortStart)
                     | (SortStart, Sort | Height)
-                    | (Sort, SortStart | SortWrite)
-                    | (SortWrite, Sort)
+                    | (Sort, SortStart | SortLeft | SortRight)
+                    | (SortLeft | SortRight, Sort)
                     | (Height, PlanRoot)
                     | (PlanRoot, Publish | AllocateWrite)
                     | (AllocateWrite, AllocateRelease)
@@ -565,7 +567,14 @@ where
                         kept && !held.pending_node && !held.pending_permit && from == to
                     }
                     (ReleaseArenas, ReleaseArenas) => {
-                        kept && one_arena(&from, &to, &[0, 1, 2, 3], storage_clean)
+                        // The index arenas hold plain numbers, cleared at
+                        // once; the nodes' and entries' were drained before.
+                        let released = |arenas: &[usize], plain| {
+                            one_arena(&from, &to, arenas, |before, after| {
+                                storage_clean(before, after, plain)
+                            })
+                        };
+                        kept && (released(&[0, 1], true) || released(&[2, 3], false))
                     }
                     _ => false,
                 }

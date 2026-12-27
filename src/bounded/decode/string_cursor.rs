@@ -2,6 +2,7 @@
 use super::cursor::Decoder;
 use super::*;
 use crate::bounded::Custodial;
+use crate::bounded::boundary::{Bound, Predicate};
 
 places! {
     /// The places a [`StringDecoder`] charges, one term of [`string_bound`]
@@ -344,8 +345,11 @@ impl<P, O: Origin> StringDecoder<'_, P, O> {
             }
             Phase::Copy => {
                 let start = self.value.len();
-                let mut end =
-                    start + (self.source.len() - start).min(super::construction::stable::QUANTUM);
+                // The window: at most a quantum of what remains, clamped
+                // through the seam as every windowed copy is.
+                let mut end = start
+                    + Bound::new(Predicate::Quantum, super::construction::stable::QUANTUM)
+                        .clamp(allocator, self.source.len() - start);
                 // A UTF-8 boundary is at most three bytes before this endpoint.
                 while !self.source.is_char_boundary(end) {
                     end -= 1;

@@ -1,13 +1,16 @@
---- src/bounded/encoding.rs
-+++ src/bounded/encoding.rs
-@@ -1610,7 +1610,9 @@
-                     self.text_source = None;
-                     // Published: its output moved out, its arenas drained;
-                     // what remains is its owners, destroyed with it.
--                    self.retire_text();
-+                    // Planted: the published continuation marked for its next
-+                    // initialization without being destroyed.
-+                    self.text_init = 0;
-                 }
-                 Step::Finished => return Err(BoundedError::PlanMismatch),
-             }
+--- src/bounded/decode/initialization.rs
++++ src/bounded/decode/initialization.rs
+@@ -372,11 +372,8 @@
+     /// construction. A cell holding no value is unchanged but for its count,
+     /// cleared: a partial prefix owns nothing.
+     pub(crate) fn retire(&mut self) {
+-        if self.present() {
+-            // SAFETY: present (above); the count is cleared below, so no
+-            // read, step or later drop reaches the destroyed value.
+-            unsafe { self.value.assume_init_drop() };
+-        }
++        // Planted: the value marked for its next construction without being
++        // destroyed, its owners left holding their session.
+         self.units = 0;
+     }
+ }

@@ -29,6 +29,7 @@ unsafe impl<A: Allocator> InPlace<A> for Fails {
     // Two build units, the second failing, and one cleanup unit.
     const COST: ConstructionCost =
         ConstructionCost::fixed(dcbor::const_cost!(unit(0).checked_mul(3)));
+    const WIRE: dcbor::bounded::decode::Options = dcbor::bounded::decode::Options::SCALAR;
 
     /// A third-party binding admits its own work through the one route
     /// ([`admit`]), as `InPlace` documents.
@@ -54,6 +55,7 @@ unsafe impl<A: Allocator> InPlace<A> for Fails {
 // SAFETY: no child resources; explicit cleanup invalidates the initialized ZST
 // exactly once and never invokes its synchronous destructor.
 unsafe impl<A: Allocator> Reclaim<A> for Fails {
+    const DISPATCH_DEPTH: usize = 1;
     type State = Written;
     const INITIAL: Written = Written::Empty;
 

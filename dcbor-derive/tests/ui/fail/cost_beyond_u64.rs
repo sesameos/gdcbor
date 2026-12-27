@@ -15,6 +15,7 @@ use dcbor::bounded::{Allocator, BoundedResult, CustodySink, Limits, PermitsObser
 struct Overflowing;
 
 unsafe impl<A: Allocator> Reclaim<A> for Overflowing {
+    const DISPATCH_DEPTH: usize = 1;
     type State = Written;
     const INITIAL: Written = Written::Empty;
 
@@ -41,6 +42,7 @@ unsafe impl<A: Allocator> InPlace<A> for Overflowing {
     const COST: ConstructionCost = dcbor::const_cost!(
         <huge::Huge as InPlace<A>>::COST.checked_add(ConstructionCost::fixed(unit(0)))
     );
+    const WIRE: dcbor::bounded::decode::Options = dcbor::bounded::decode::Options::SCALAR;
 
     fn build_step<'b>(
         ctx: BindingContext<'b, '_, '_, '_, Self, A>,

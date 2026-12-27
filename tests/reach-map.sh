@@ -20,9 +20,9 @@
 # runtime requires the compiler's counter relocation for it
 # (`-runtime-counter-relocation`, compiler-rt InstrProfilingFile.c), passed
 # to every crate this build compiles. The census (tests/unsafe_census.rs)
-# names the trust boundaries: every function of a module holding `unsafe`,
-# or of a descendant, outside test code (`cfg(test)`, never mutated), must be
-# reached by some test Miri runs, or the map fails.
+# names the trust boundaries (`tainted`): every function of a module within
+# one, outside test code (`cfg(test)`, never mutated), must be reached by
+# some test Miri runs, or the map fails.
 #
 # Each test also runs at the full witness sizes the native layers run
 # (DCBOR_WITNESS=full): its minimal run must execute every region of this

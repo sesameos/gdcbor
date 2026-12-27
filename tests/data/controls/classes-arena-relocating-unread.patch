@@ -1,6 +1,6 @@
 --- src/bounded/decode/storage.rs
 +++ src/bounded/decode/storage.rs
-@@ -243,7 +243,7 @@
+@@ -258,7 +258,7 @@
          );
          let held = self.initialized + self.relocating_remaining;
          StorageClass {
@@ -8,4 +8,4 @@
 +            relocating: false,
              elements: match cleanup {
                  ElementCleanup::Discarded if !relocating => Elements::Any(held > 0),
-                 ElementCleanup::Dropped | ElementCleanup::Discarded => Elements::Each(held),
+                 ElementCleanup::Erased if !relocating => Elements::Erased(held),

@@ -1,0 +1,13 @@
+--- tests/unsafe_census.rs
++++ tests/unsafe_census.rs
+@@ -198,8 +198,8 @@
+         BinOp::AddAssign(_) => "+=",
+         BinOp::SubAssign(_) => "-=",
+         BinOp::MulAssign(_) => "*=",
+-        BinOp::Eq(_) if measures(&expr.left) || measures(&expr.right) => "==",
+-        BinOp::Ne(_) if measures(&expr.left) || measures(&expr.right) => "!=",
++        // Planted: a length tested for equality never governed.
++        BinOp::Eq(_) if false && measures(&expr.left) => "==",
+         _ => return None,
+     })
+ }

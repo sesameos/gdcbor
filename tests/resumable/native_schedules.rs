@@ -4,14 +4,20 @@ use super::support::{
     self, Fault, Finding, RefusalRun, Retirement, Stopped,
     pipeline::{Refusal, Unwitnessed},
     recorded_run, refusal_matrix,
-    rigor::rigor,
+    rigor::{Rigor, rigor},
 };
+use dcbor::ByteString;
+use dcbor::bounded::decode::construction::{Construction, DecodeOwner, DocumentDecoder};
+use dcbor::bounded::decode::cursor::{Decoder, Phase};
 use dcbor::bounded::decode::{DecodeError, Options};
-use dcbor::bounded::{BoundedError, Custodial, Step};
+use dcbor::bounded::text_cursor::pipeline::TextPreparation;
+use dcbor::bounded::{BoundedError, Custodial, PublishedArena, Step, WriteWork};
+use dcbor_refinement::{At, Divergence, Rule};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use unicode_normalization::{IsNormalized, is_nfc_quick};
 
 #[test]
 fn header_and_first_payload_admissions_are_separately_observed() {
-    use dcbor::bounded::decode::cursor::Phase;
     let mut wire = vec![0x78, 0x18];
     wire.extend_from_slice(b"abcdefghijklmnopqrstuvwx");
     let baseline = retained_case(
@@ -87,7 +93,6 @@ fn header_and_first_payload_admissions_are_separately_observed() {
 
 #[test]
 fn constructor_failure_at_every_callback_never_touches_parser_storage() {
-    use dcbor::bounded::decode::construction::{Construction, DecodeOwner, DocumentDecoder};
     let wire = text_wire("q\u{301}\u{1f600}");
     // Each run parses its own document under `parser`, then constructs from
     // it under its own policy. Construction owns the document: through every
@@ -190,9 +195,6 @@ fn constructor_failure_at_every_callback_never_touches_parser_storage() {
 /// ([`support::rigor`]).
 #[test]
 fn quick_only_matches_upstream_for_all_scalars_and_cross_character_cases() {
-    use dcbor::bounded::decode::cursor::Decoder;
-    use support::rigor::Rigor;
-    use unicode_normalization::{IsNormalized, is_nfc_quick};
     fn check(text: &str) {
         let wire = text_wire(text);
         suite(|run, policy| {
@@ -267,7 +269,6 @@ fn quick_only_matches_upstream_for_all_scalars_and_cross_character_cases() {
 /// so the run holds every custody it makes.
 #[test]
 fn writer_refusals_preserve_literal_prefix_guards_and_plan_ownership() {
-    use dcbor::bounded::text_cursor::pipeline::TextPreparation;
     let source = "a\u{301}";
     let expected = [0x62, 0xc3, 0xa1];
     refusal_matrix("text writer", rigor(), |fault: Fault| {
@@ -331,7 +332,6 @@ fn writer_refusals_preserve_literal_prefix_guards_and_plan_ownership() {
 
 #[test]
 fn emission_is_bounded_independently_of_preparation() {
-    use dcbor::bounded::text_cursor::pipeline::TextPreparation;
     let source = "x".repeat(65536);
     let mut budgets = budgets("emission", &["text/65536/prepare-emit"]);
     budgets.run("text/65536/prepare-emit", |run| {
@@ -429,7 +429,6 @@ fn capacity_pool_survives_concurrent_success_and_every_refused_constructor() {
 
 #[test]
 fn storage_refusal_holds_a_retained_decode_until_another_thread_releases_capacity() {
-    use dcbor::ByteString;
     let payload = vec![0x5a; 65536];
     let wire = dcbor::CBOR::to_byte_string(&payload).to_cbor_data();
     let turns = typed_turns::<ByteString>(wire.len());
@@ -437,7 +436,7 @@ fn storage_refusal_holds_a_retained_decode_until_another_thread_releases_capacit
     // most it held at once: its scope, its copied input and its output.
     let (baseline, peak) = suite(|run, policy| {
         let trace = run.holding(
-            dcbor::bounded::decode::construction::DecodeOwner::new(),
+            DecodeOwner::new(),
             Retirement::Scope,
             &Unwitnessed,
             |owner| {
@@ -463,7 +462,7 @@ fn storage_refusal_holds_a_retained_decode_until_another_thread_releases_capacit
     // The bytes the decode holds after its first step, probed.
     let held = suite(|run, policy| {
         run.holding(
-            dcbor::bounded::decode::construction::DecodeOwner::new(),
+            DecodeOwner::new(),
             Retirement::Scope,
             &Unwitnessed,
             |owner| {
@@ -511,7 +510,7 @@ fn storage_refusal_holds_a_retained_decode_until_another_thread_releases_capacit
         let decoding = run.shared_policy(pool);
         let other = run.with_policy(pool, |pool| pool.owner().expect("a recorded owner"));
         run.holding(
-            dcbor::bounded::decode::construction::DecodeOwner::new(),
+            DecodeOwner::new(),
             Retirement::Scope,
             &Unwitnessed,
             |owner| {
@@ -643,7 +642,7 @@ fn storage_refusal_holds_a_retained_decode_until_another_thread_releases_capacit
         // The whole capacity is reacquired exactly, through the same
         // acquisitions, and one byte more is refused.
         run.holding(
-            dcbor::bounded::decode::construction::DecodeOwner::new(),
+            DecodeOwner::new(),
             Retirement::Scope,
             &Unwitnessed,
             |owner| {
@@ -686,7 +685,7 @@ fn storage_refusal_holds_a_retained_decode_until_another_thread_releases_capacit
 /// borrowed by another thread and retired by the parent while the decode stays held.
 struct Blocked<D> {
     decode: D,
-    tenant: Option<Tenant<{ 32 * 1024 }>>,
+    tenant: Option<PublishedArena<[u8; 32 * 1024], Reservation>>,
 }
 
 impl<D: Custodial<Reservation>> Custodial<Reservation> for Blocked<D> {
@@ -736,9 +735,6 @@ impl<D: dcbor::bounded::Resumable<Limits>> dcbor::bounded::Resumable<Limits> for
     reason = "the oversized unit assert_units must reject"
 )]
 fn bound_assertion_rejects_oversized_instrumentation() {
-    use dcbor::bounded::{Budget, Call, WriteWork};
-    use dcbor_refinement::{At, Divergence, Rule};
-    use std::panic::{AssertUnwindSafe, catch_unwind};
     super::support::recorded_control(
         Divergence {
             at: At::End,

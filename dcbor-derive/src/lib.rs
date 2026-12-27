@@ -23,8 +23,8 @@
 //! Fields of type `Option<T>` are omitted from the map when `None`.
 //! Decoding refuses a required field's absence (`MissingMapKey`) and a
 //! present field of another type, an optional one included (its error,
-//! never `None`), and ignores keys no field names unless the record is
-//! closed (below). Each field's value is moved out of the decoded map into
+//! never `None`), and refuses unknown keys unless the record explicitly
+//! declares `#[cbor(open)]`. Each field's value is moved out of the decoded map into
 //! its conversion, never copied.
 //!
 //! ```
@@ -73,12 +73,12 @@
 //!
 //! # Closed records
 //!
-//! `#[cbor(closed)]` on a record, or on an enum with named variants, closes
-//! each of its maps: a key no field names is refused as `UnknownMapKey` by
+//! Records and named variants are closed by default. `#[cbor(closed)]`
+//! states this explicitly. A key no field names is refused as `UnknownMapKey` by
 //! the symbolic decoder, by the bounded decoder in the step that searched
 //! for it, and by the type's CDDL, which has no open member. A closed
-//! record's wire profile is its fields' (`InPlace::WIRE`), where an open
-//! record's is unrestricted, since its unknown keys may hold any value. On a
+//! record's wire profile is its fields' (`InPlace::WIRE`). `#[cbor(open)]`
+//! admits arbitrary extensions in this type's own maps only. On a
 //! type that decodes no map of its own, a newtype, a unit struct or an enum
 //! of no named variant, the attribute is a compile error.
 //!
@@ -210,9 +210,9 @@
 //! let encoded = encode(&value, &mut Limits::unlimited()).unwrap();
 //! assert_eq!(encoded.as_ref(), [0xa2, 0x00, 0xf5, 0x01, 0x18, 0x18]);
 //!
-//! // The shape walk allocates nothing; preparation refuses at its first
-//! // allocation when no storage is allowed: a request beyond the whole
-//! // ceiling, which no release makes room for.
+//! // Preparation refuses at its first allocation, its measurement's first
+//! // traversal frame, when no storage is allowed: a request beyond the
+//! // whole ceiling, which no release makes room for.
 //! assert!(matches!(
 //!     prepare(&value, &mut Limits::new(1_000, 1_000, 0)).map(|prepared| prepared.len()),
 //!     Err(BoundedError::Refused(LimitRefusal::TooLarge))
@@ -265,6 +265,20 @@ pub fn derive_cbor_codable(input: TokenStream) -> TokenStream {
 
 /// Derive `dcbor::bounded::encoding::Schema`, the bounded encoding, from the
 /// same schema as the symbolic conversions.
+///
+/// A recursive field may omit its where predicate. The field must still
+/// support transfer of every retained cursor, even when it is `Sync`.
+///
+/// ```compile_fail,E0277
+/// use dcbor::bounded::encoding::{Instruction, Schema};
+/// use dcbor_derive::CBORBoundedEncodable;
+/// struct Local;
+/// impl Schema for Local {
+///     fn instruction(&self, _: usize) -> Instruction<'_> { Instruction::End }
+/// }
+/// #[derive(CBORBoundedEncodable)]
+/// struct Envelope(#[cbor(omit_bounds)] Local);
+/// ```
 #[proc_macro_derive(CBORBoundedEncodable, attributes(cbor))]
 pub fn derive_cbor_bounded_encodable(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -277,8 +291,8 @@ pub fn derive_cbor_bounded_encodable(input: TokenStream) -> TokenStream {
 /// Derive retained in-place construction
 /// (`dcbor::bounded::decode::construction::in_place::InPlace` and
 /// `reclamation::Reclaim`) from the same schema as `TryFrom<CBOR>`: the same
-/// field keys, optional-field omission, unknown keys ignored or, for a
-/// closed record, refused, discriminants and tag, read from a strictly
+/// field keys, optional-field omission, unknown keys refused unless explicitly
+/// open, discriminants and tag, read from a strictly
 /// decoded document without a symbolic tree, and the type's wire profile
 /// (`InPlace::WIRE`) composed from its parts. The one typed-construction
 /// engine: `decode_typed` drives it to completion.
@@ -308,18 +322,38 @@ pub fn derive_cbor_cddl(input: TokenStream) -> TokenStream {
 // Attribute parsing
 // ---------------------------------------------------------------------------
 
-/// The `n = N` of a `#[cbor(...)]` attribute among `attrs`, or `None` when
-/// there is no `cbor` attribute.
+/// The `n = N` of a variant's `#[cbor(...)]` attribute among `attrs`, or
+/// `None` when there is no `cbor` attribute.
 fn parse_n(attrs: &[syn::Attribute]) -> Result<Option<(u64, proc_macro2::Span)>> {
+    parse_keyed(attrs, false).map(|(key, _)| key)
+}
+
+/// The `n = N` of a named field's `#[cbor(...)]` attribute among `attrs`,
+/// and whether it declares `omit_bounds` ([`omits_bounds`]); `None` for the
+/// key when there is no `cbor` attribute.
+fn parse_field(attrs: &[syn::Attribute]) -> Result<(Option<(u64, proc_macro2::Span)>, bool)> {
+    parse_keyed(attrs, true)
+}
+
+/// The one `#[cbor(...)]` attribute of a keyed item, a named field or a
+/// variant: its key, required once present, and, where `omittable` (a
+/// field), the `omit_bounds` flag, each at most once.
+fn parse_keyed(
+    attrs: &[syn::Attribute],
+    omittable: bool,
+) -> Result<(Option<(u64, proc_macro2::Span)>, bool)> {
     let mut key = None;
+    let mut omit = false;
+    let mut seen = false;
     for attr in attrs {
         if attr.path().is_ident("cbor") {
-            if key.is_some() {
+            if seen {
                 return Err(Error::new_spanned(
                     attr,
                     "repeated #[cbor(n = N)] attribute",
                 ));
             }
+            seen = true;
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("n") {
                     if key.is_some() {
@@ -329,6 +363,10 @@ fn parse_n(attrs: &[syn::Attribute]) -> Result<Option<(u64, proc_macro2::Span)>>
                     let lit: syn::LitInt = value.parse()?;
                     key = Some((lit.base10_parse::<u64>()?, lit.span()));
                     Ok(())
+                } else if omittable && meta.path.is_ident("omit_bounds") {
+                    omit_bounds(&meta, &mut omit)
+                } else if omittable {
+                    Err(meta.error("expected `n = N` or `omit_bounds`"))
                 } else {
                     Err(meta.error("expected `n = N`"))
                 }
@@ -338,17 +376,59 @@ fn parse_n(attrs: &[syn::Attribute]) -> Result<Option<(u64, proc_macro2::Span)>>
             }
         }
     }
-    Ok(key)
+    Ok((key, omit))
+}
+
+/// The `omit_bounds` flag of one meta item, recorded in `omit`: taking no
+/// value, at most once.
+fn omit_bounds(meta: &syn::meta::ParseNestedMeta<'_>, omit: &mut bool) -> Result<()> {
+    if *omit {
+        return Err(meta.error("repeated `omit_bounds`"));
+    }
+    if meta.input.peek(syn::Token![=]) || meta.input.peek(syn::token::Paren) {
+        return Err(meta.error("`omit_bounds` takes no value"));
+    }
+    *omit = true;
+    Ok(())
+}
+
+/// Whether `field` declares `#[cbor(omit_bounds)]`: its type stated in no
+/// generated where clause, as rkyv's
+/// `#[rkyv(omit_bounds)]` (`rkyv_derive/src/attributes.rs:212–214,255–257`).
+/// A field whose type reaches the deriving type, directly or through other
+/// types, declares it: its bound would require the impl being proven, an
+/// overflow in the trait solver. The generated body still uses the field
+/// through its trait, so the compiler checks it there, where the impl
+/// exists. The attribute was validated when the schema was parsed
+/// ([`parse_field`], [`reject_tuple_attributes`]).
+fn omits_bounds(field: &syn::Field) -> bool {
+    field
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("cbor"))
+        .any(|attr| {
+            let mut omit = false;
+            attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("omit_bounds") {
+                    omit = true;
+                } else if meta.path.is_ident("n") {
+                    meta.value()?.parse::<syn::LitInt>()?;
+                }
+                Ok(())
+            })
+            .is_ok()
+                && omit
+        })
 }
 
 /// A type's own `#[cbor(...)]` attributes: its tag, and whether its maps
-/// are closed, with the span of the `closed` that declared it.
+/// are closed, with the span of the explicit policy when present.
 struct TypeAttributes {
     tag: Option<u64>,
-    closed: Option<proc_macro2::Span>,
+    closed: Option<(bool, proc_macro2::Span)>,
 }
 
-/// The `tag = N` and `closed` of the type's `#[cbor(...)]` attributes, in
+/// The tag and map policy of the type's `#[cbor(...)]` attributes, in
 /// one attribute or several, each at most once.
 fn parse_type_attributes(input: &DeriveInput) -> Result<TypeAttributes> {
     use syn::spanned::Spanned;
@@ -369,27 +449,46 @@ fn parse_type_attributes(input: &DeriveInput) -> Result<TypeAttributes> {
                 let lit: syn::LitInt = value.parse()?;
                 tag = Some(lit.base10_parse::<u64>()?);
                 Ok(())
-            } else if meta.path.is_ident("closed") {
-                if closed.is_some() {
-                    return Err(meta.error("repeated `closed`"));
+            } else if meta.path.is_ident("closed") || meta.path.is_ident("open") {
+                let policy = meta.path.is_ident("closed");
+                let name = if policy { "closed" } else { "open" };
+                if let Some((previous, _)) = closed {
+                    if previous != policy {
+                        return Err(meta.error("`open` and `closed` are mutually exclusive"));
+                    }
+                    return Err(meta.error(format!("repeated `{name}`")));
                 }
                 if meta.input.peek(syn::Token![=]) || meta.input.peek(syn::token::Paren) {
-                    return Err(meta.error("`closed` takes no value"));
+                    return Err(meta.error(format!("`{name}` takes no value")));
                 }
-                closed = Some(meta.path.span());
+                closed = Some((policy, meta.path.span()));
                 Ok(())
             } else {
-                Err(meta.error("expected `tag = N` or `closed`"))
+                Err(meta.error("expected `tag = N`, `closed` or `open`"))
             }
         })?;
         if !named {
             return Err(Error::new_spanned(
                 attr,
-                "missing `tag = N` or `closed` in #[cbor(...)]",
+                "missing `tag = N`, `closed` or `open` in #[cbor(...)]",
             ));
         }
     }
     Ok(TypeAttributes { tag, closed })
+}
+
+/// The `T` of a field type `Option<T>`, as written: what an optional map
+/// field holds when present. `None` for any other type.
+fn option_inner(ty: &Type) -> Option<&Type> {
+    if let Type::Path(path) = ty
+        && let Some(segment) = path.path.segments.last()
+        && segment.ident == "Option"
+        && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
+        && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
+    {
+        return Some(inner);
+    }
+    None
 }
 
 fn is_option(ty: &Type) -> bool {
@@ -401,14 +500,23 @@ fn is_option(ty: &Type) -> bool {
     false
 }
 
+/// Tuple fields carry no key or tag; `#[cbor(omit_bounds)]`
+/// ([`omits_bounds`]) is the one option a tuple field takes, at most once.
 fn reject_tuple_attributes(fields: &syn::FieldsUnnamed) -> Result<()> {
     for field in &fields.unnamed {
+        let mut omit = false;
         for attr in &field.attrs {
             if attr.path().is_ident("cbor") {
-                return Err(Error::new_spanned(
-                    attr,
-                    "tuple fields do not have CBOR keys or tags",
-                ));
+                attr.parse_nested_meta(|meta| {
+                    if meta.path.is_ident("omit_bounds") {
+                        omit_bounds(&meta, &mut omit)
+                    } else {
+                        Err(Error::new_spanned(
+                            attr,
+                            "tuple fields do not have CBOR keys or tags",
+                        ))
+                    }
+                })?;
             }
         }
     }
@@ -434,7 +542,8 @@ impl MapFields {
     fn parse(fields: &syn::FieldsNamed) -> Result<Self> {
         let mut parsed: Vec<MapField> = Vec::new();
         for field in &fields.named {
-            let (key, span) = parse_n(&field.attrs)?
+            let (key, span) = parse_field(&field.attrs)?
+                .0
                 .ok_or_else(|| Error::new_spanned(field, "missing #[cbor(n = N)] attribute"))?;
             if let Some(earlier) = parsed.iter().find(|earlier| earlier.key == key) {
                 return Err(Error::new(
@@ -490,9 +599,7 @@ enum Shape {
 }
 
 /// A derive input parsed and validated once; every derive generates from
-/// it. `closed` holds for a record, or an enum's named variants, declared
-/// `#[cbor(closed)]`: each of its maps refuses a key no field names, where
-/// an open one ignores it.
+/// it. Only an explicit `open` admits keys outside the declared fields.
 struct Schema<'a> {
     input: &'a DeriveInput,
     tag: Option<u64>,
@@ -569,9 +676,15 @@ impl<'a> Schema<'a> {
             Shape::Newtype | Shape::Unit => false,
         };
         let closed = match closed {
-            None => false,
-            Some(_) if has_map => true,
-            Some(span) => {
+            None => has_map,
+            Some((policy, _)) if has_map => policy,
+            Some((false, span)) => {
+                return Err(Error::new(
+                    span,
+                    "`open` requires a record or an enum with named variants",
+                ));
+            }
+            Some((true, span)) => {
                 return Err(Error::new(
                     span,
                     "`closed` applies to a record or an enum with named variants: it refuses \
@@ -608,7 +721,15 @@ impl<'a> Schema<'a> {
 
     /// Bounds apply to the representation's field types, not indiscriminately
     /// to every type parameter. Optional map entries encode their inner type.
+    /// A field declaring `#[cbor(omit_bounds)]` ([`omits_bounds`]) is not
+    /// among them.
     fn field_types(&self) -> Vec<&Type> {
+        self.representation_types(false)
+    }
+
+    /// Ordinary predicates and recursive transfer checks must select the
+    /// same representation for optional map fields.
+    fn representation_types(&self, omitted: bool) -> Vec<&Type> {
         let groups: Vec<&Fields> = match &self.input.data {
             Data::Struct(data) => vec![&data.fields],
             Data::Enum(data) => data.variants.iter().map(|v| &v.fields).collect(),
@@ -616,17 +737,11 @@ impl<'a> Schema<'a> {
         };
         let mut types = Vec::new();
         for fields in groups {
-            for field in fields {
-                let mut ty = &field.ty;
-                if matches!(fields, Fields::Named(_))
-                    && is_option(ty)
-                    && let Type::Path(path) = ty
-                    && let Some(segment) = path.path.segments.last()
-                    && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
-                    && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
-                {
-                    ty = inner;
-                }
+            for field in fields.iter().filter(|field| omits_bounds(field) == omitted) {
+                let ty = match (fields, option_inner(&field.ty)) {
+                    (Fields::Named(_), Some(inner)) => inner,
+                    _ => &field.ty,
+                };
                 types.push(ty);
             }
         }
@@ -639,32 +754,6 @@ impl<'a> Schema<'a> {
     /// it, so the bound is the impl's to state.
     fn mentions_parameter(&self, ty: &Type) -> bool {
         use quote::ToTokens;
-        fn walk(tokens: proc_macro2::TokenStream, names: &[String], lifetimes: &[String]) -> bool {
-            let mut lifetime = false;
-            for token in tokens {
-                match token {
-                    proc_macro2::TokenTree::Group(group) => {
-                        if walk(group.stream(), names, lifetimes) {
-                            return true;
-                        }
-                        lifetime = false;
-                    }
-                    proc_macro2::TokenTree::Punct(punct) => {
-                        lifetime = punct.as_char() == '\'';
-                    }
-                    proc_macro2::TokenTree::Ident(ident) => {
-                        let ident = ident.to_string();
-                        let pool = if lifetime { lifetimes } else { names };
-                        if pool.contains(&ident) {
-                            return true;
-                        }
-                        lifetime = false;
-                    }
-                    proc_macro2::TokenTree::Literal(_) => lifetime = false,
-                }
-            }
-            false
-        }
         let mut names = Vec::new();
         let mut lifetimes = Vec::new();
         for param in &self.input.generics.params {
@@ -674,7 +763,7 @@ impl<'a> Schema<'a> {
                 syn::GenericParam::Lifetime(p) => lifetimes.push(p.lifetime.ident.to_string()),
             }
         }
-        walk(ty.to_token_stream(), &names, &lifetimes)
+        names_any(ty.to_token_stream(), &names, &lifetimes)
     }
 
     /// The field types ([`Self::field_types`]) a where clause bounds: those
@@ -713,6 +802,35 @@ impl<'a> Schema<'a> {
             })
             .collect()
     }
+}
+
+/// Whether `tokens` name any of `names`, or, after a `'`, any of
+/// `lifetimes`, at any depth of grouping ([`Schema::mentions_parameter`]).
+fn names_any(tokens: proc_macro2::TokenStream, names: &[String], lifetimes: &[String]) -> bool {
+    let mut lifetime = false;
+    for token in tokens {
+        match token {
+            proc_macro2::TokenTree::Group(group) => {
+                if names_any(group.stream(), names, lifetimes) {
+                    return true;
+                }
+                lifetime = false;
+            }
+            proc_macro2::TokenTree::Punct(punct) => {
+                lifetime = punct.as_char() == '\'';
+            }
+            proc_macro2::TokenTree::Ident(ident) => {
+                let ident = ident.to_string();
+                let pool = if lifetime { lifetimes } else { names };
+                if pool.contains(&ident) {
+                    return true;
+                }
+                lifetime = false;
+            }
+            proc_macro2::TokenTree::Literal(_) => lifetime = false,
+        }
+    }
+    false
 }
 
 /// An item asserting that each of `types`, field types naming no generic
@@ -1201,6 +1319,106 @@ mod tests {
     }
 
     #[test]
+    fn only_an_explicit_open_map_accepts_extensions() -> Result<()> {
+        for (input, closed) in [
+            (
+                syn::parse_quote!(
+                    struct Record {}
+                ),
+                true,
+            ),
+            (
+                syn::parse_quote!(
+                    #[cbor(closed)]
+                    struct Record {}
+                ),
+                true,
+            ),
+            (
+                syn::parse_quote!(
+                    #[cbor(open)]
+                    struct Record {}
+                ),
+                false,
+            ),
+            (
+                syn::parse_quote!(
+                    enum Event {
+                        #[cbor(n = 0)]
+                        Named {},
+                    }
+                ),
+                true,
+            ),
+            (
+                syn::parse_quote!(
+                    #[cbor(tag = 42, open)]
+                    enum Event {
+                        #[cbor(n = 0)]
+                        Named {},
+                    }
+                ),
+                false,
+            ),
+        ] {
+            assert_eq!(Schema::parse(&input)?.closed, closed);
+        }
+        for input in [
+            syn::parse_quote!(
+                #[cbor(open, closed)]
+                struct Record {}
+            ),
+            syn::parse_quote!(
+                #[cbor(closed)]
+                #[cbor(open)]
+                struct Record {}
+            ),
+        ] {
+            assert_eq!(
+                rejected(input),
+                "`open` and `closed` are mutually exclusive"
+            );
+        }
+        assert_eq!(
+            rejected(syn::parse_quote!(
+                #[cbor(open, open)]
+                struct Record {}
+            )),
+            "repeated `open`"
+        );
+        assert_eq!(
+            rejected(syn::parse_quote!(
+                #[cbor(open = true)]
+                struct Record {}
+            )),
+            "`open` takes no value"
+        );
+        for input in [
+            syn::parse_quote!(
+                #[cbor(open)]
+                struct Unit;
+            ),
+            syn::parse_quote!(
+                #[cbor(open)]
+                struct Wrapper(u64);
+            ),
+            syn::parse_quote!(
+                #[cbor(open)]
+                enum Event {
+                    #[cbor(n = 0)]
+                    Empty,
+                }
+            ),
+        ] {
+            assert_eq!(
+                rejected(input),
+                "`open` requires a record or an enum with named variants"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn duplicate_discriminants_are_refused() {
         let message = rejected(syn::parse_quote! {
             enum Twice {
@@ -1279,6 +1497,85 @@ mod tests {
             .collect();
         assert_eq!(keys, [0, 24, 256]);
         assert!(fields.0[2].optional);
+        Ok(())
+    }
+
+    /// `#[cbor(omit_bounds)]` is accepted on a named field beside its key
+    /// and alone on a tuple field, and the field leaves the bounded field
+    /// types; repeated, given a value, or on a variant it is refused, and a
+    /// tuple field still takes no key.
+    #[test]
+    fn omitted_bounds_are_declared_per_field() -> Result<()> {
+        use quote::ToTokens;
+        let input: DeriveInput = syn::parse_quote! {
+            struct Node<T> {
+                #[cbor(n = 0)]
+                value: T,
+                #[cbor(n = 1, omit_bounds)]
+                next: Option<Box<Node<T>>>,
+            }
+        };
+        let schema = Schema::parse(&input)?;
+        let types: Vec<String> = schema
+            .generic_field_types()
+            .into_iter()
+            .map(|ty| ty.to_token_stream().to_string())
+            .collect();
+        assert_eq!(types, ["T"]);
+        let omitted = schema.representation_types(true);
+        assert_eq!(omitted.len(), 1);
+        assert_eq!(
+            omitted[0].to_token_stream().to_string(),
+            "Box < Node < T > >"
+        );
+        let input: DeriveInput = syn::parse_quote! {
+            enum Chain<T> {
+                #[cbor(n = 0)]
+                End(T),
+                #[cbor(n = 1)]
+                Link(#[cbor(omit_bounds)] Box<Chain<T>>),
+            }
+        };
+        let schema = Schema::parse(&input)?;
+        let types: Vec<String> = schema
+            .generic_field_types()
+            .into_iter()
+            .map(|ty| ty.to_token_stream().to_string())
+            .collect();
+        assert_eq!(types, ["T"]);
+        assert_eq!(
+            rejected(syn::parse_quote! {
+                struct Twice {
+                    #[cbor(n = 0, omit_bounds, omit_bounds)]
+                    field: u64,
+                }
+            }),
+            "repeated `omit_bounds`"
+        );
+        assert_eq!(
+            rejected(syn::parse_quote! {
+                struct Valued {
+                    #[cbor(n = 0, omit_bounds = true)]
+                    field: u64,
+                }
+            }),
+            "`omit_bounds` takes no value"
+        );
+        assert_eq!(
+            rejected(syn::parse_quote! {
+                struct Keyed(#[cbor(n = 0)] u64);
+            }),
+            "tuple fields do not have CBOR keys or tags"
+        );
+        assert_eq!(
+            rejected(syn::parse_quote! {
+                enum Event {
+                    #[cbor(n = 0, omit_bounds)]
+                    Empty,
+                }
+            }),
+            "expected `n = N`"
+        );
         Ok(())
     }
 }

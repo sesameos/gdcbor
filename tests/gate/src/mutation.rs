@@ -15,7 +15,7 @@
 //! rejected: equivalence is a claim to reconcile, never a silent exemption.
 //!
 //! A native run cannot see undefined behavior, so a survivor in a module
-//! that holds `unsafe`, or in a descendant of one (`dcbor_census`), is
+//! within an unsafe trust boundary (`dcbor_census`, `tainted`), is
 //! judged under Miri, both aliasing models, on exactly the tests whose
 //! execution reaches its mutated span (`reach`, `tests/miri-owned.sh
 //! --judge`). Its judgement ([`Judgement`]) is caught or missed under Miri,

@@ -12,19 +12,19 @@
     "domain": "all-features",
     "file": "src/bounded/decode/construction/in_place/text.rs",
     "mutation": "replace - with +",
-    "source": "const COPIED: u64 = COPY.cap() - (char::MAX.len_utf8() as u64 - 1);",
-    "mutated": "const COPIED: u64 = COPY.cap() - (char::MAX.len_utf8() as u64 + /* ~ changed by cargo-mutants ~ */ 1);",
-    "rationale": "COPIED's only use is PER_BYTE_SCALE.div_ceil(COPIED) in buffer_cost; this makes COPIED 59 for 61, and div_ceil(64, c) is 2 for every c from 33 to 63, so the cost is unchanged.",
-    "scope": "COPIED with a 64-byte quantum and PER_BYTE_SCALE of 64; a change to either reopens it."
+    "source": "cap - (char::MAX.len_utf8() as u64 - 1)",
+    "mutated": "cap - (char::MAX.len_utf8() as u64 + /* ~ changed by cargo-mutants ~ */ 1)",
+    "rationale": "scalar_window's only uses are COPIED and CHECKED, each used only as PER_BYTE_SCALE.div_ceil of it (buffer_cost, checked_cost); this makes each 59 for 61, and div_ceil(64, c) is 2 for every c from 33 to 63, so both costs are unchanged.",
+    "scope": "scalar_window of a 64-byte cap with PER_BYTE_SCALE of 64; a change to either, or another use of it, reopens it."
   },
   {
     "domain": "all-features",
     "file": "src/bounded/decode/construction/in_place/text.rs",
     "mutation": "replace - with /",
-    "source": "const COPIED: u64 = COPY.cap() - (char::MAX.len_utf8() as u64 - 1);",
-    "mutated": "const COPIED: u64 = COPY.cap() - (char::MAX.len_utf8() as u64 / /* ~ changed by cargo-mutants ~ */ 1);",
-    "rationale": "COPIED's only use is PER_BYTE_SCALE.div_ceil(COPIED) in buffer_cost; this makes COPIED 60 for 61, and div_ceil(64, c) is 2 for every c from 33 to 63, so the cost is unchanged.",
-    "scope": "COPIED with a 64-byte quantum and PER_BYTE_SCALE of 64; a change to either reopens it."
+    "source": "cap - (char::MAX.len_utf8() as u64 - 1)",
+    "mutated": "cap - (char::MAX.len_utf8() as u64 / /* ~ changed by cargo-mutants ~ */ 1)",
+    "rationale": "scalar_window's only uses are COPIED and CHECKED, each used only as PER_BYTE_SCALE.div_ceil of it (buffer_cost, checked_cost); this makes each 60 for 61, and div_ceil(64, c) is 2 for every c from 33 to 63, so both costs are unchanged.",
+    "scope": "scalar_window of a 64-byte cap with PER_BYTE_SCALE of 64; a change to either, or another use of it, reopens it."
   },
   {
     "domain": "no_std",

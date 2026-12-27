@@ -1091,6 +1091,7 @@ fn budget_recording_requires_one_receipt_in_each_phase() {
     scratch.executable(
         "tests/gate-common.sh",
         r#"own_process_group() { :; }
+time_run() { :; }
 gate_prepare() { confined=(); }
 gate() {
     case "$1" in

@@ -3,7 +3,7 @@
 //! ownership part per admitted unit: the node storage's parts, the permit
 //! last among them, then the identity of the owner the parser's arena
 //! stored (`cursor/publication.rs`, `publish_arena_step`). Its custody is
-//! reported once at every prefix (`DocumentArena::observe_prefix`): by the
+//! reported once at every prefix (`PublishedArena::observe_prefix`): by the
 //! parser before the permit moves, by the record's arena under the parser's
 //! owner from the permit's part until the owner is written, and under the
 //! arena's own owner field after; its cleanup destroys the vector, then

@@ -1,6 +1,8 @@
 --- tests/support/reclamation.rs
 +++ tests/support/reclamation.rs
-@@ -136,1 +136,2 @@
+@@ -135,3 +135,4 @@
+         let turned = if failure.is_none() {
 -            turned.observed(m, at, |result| observe(custody, m, result))
 +            observe(custody, m, &result);
 +            turned
+         } else {

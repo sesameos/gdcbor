@@ -50,12 +50,15 @@ pub const DOMAINS: &[Domain] = &[
     },
     // The crate's default build: std with no bucket access and no forked
     // collections, whose preparation charges no bucket traversal
-    // (`encoding::bucket_work`) and retains no bucket cursor, code no other
-    // domain compiles.
+    // (`encoding::bounds::bucket_work`) and retains no bucket cursor
+    // (`encoding::preparation::fetch`), code no other domain compiles.
     Domain {
         name: "std",
         features: &["--no-default-features", "--features", "std"],
-        files: &["src/bounded/encoding.rs"],
+        files: &[
+            "src/bounded/encoding/bounds.rs",
+            "src/bounded/encoding/preparation/fetch.rs",
+        ],
         tests: &["--package", "dcbor", "--all-targets"],
     },
 ];

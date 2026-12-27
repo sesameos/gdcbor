@@ -1,6 +1,6 @@
 --- src/bounded/encoding/writer.rs
 +++ src/bounded/encoding/writer.rs
-@@ -104,7 +104,8 @@
+@@ -113,7 +113,8 @@
              .bytes
              .get(at.source..at.source + count)
              .ok_or(BoundedError::PlanMismatch)?;

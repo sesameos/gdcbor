@@ -583,6 +583,7 @@ enum BytesVariant {
 }
 
 #[derive(Debug, CBORCodable)]
+#[cbor(open)]
 struct BytesRecord {
     #[cbor(n = 0)]
     bytes: ByteString,
@@ -812,6 +813,7 @@ fn bounded<T: Schema + CBOREncodable>(value: &T) -> Vec<u8> {
 /// Keys declared out of order, including keys whose encodings are two
 /// bytes wide, and optional fields both ways.
 #[derive(Clone, Debug, PartialEq, CBORCodable, CBORBoundedEncodable, CBORBoundedDecodable)]
+#[cbor(open)]
 struct Record {
     #[cbor(n = 300)]
     wide: u64,
@@ -871,7 +873,7 @@ enum Reason {
 }
 
 #[derive(Clone, Debug, PartialEq, CBORCodable, CBORBoundedEncodable, CBORBoundedDecodable)]
-#[cbor(tag = 42)]
+#[cbor(tag = 42, open)]
 struct Labelled {
     #[cbor(n = 0)]
     data: Vec<u8>,
@@ -1085,7 +1087,7 @@ struct TaggedBytes(ByteString);
 
 /// The derive composes each type's wire profile (`InPlace::WIRE`) as its
 /// encoding nests its parts: a unit struct is `null`, a scalar; a newtype
-/// is its field's; a record accepts unknown keys, any value under them, so
+/// is its field's; an open record accepts unknown keys, any value under them, so
 /// it is unrestricted, tagged or not; a unit-only enum is a bare
 /// discriminant; a tuple variant is one array level over its discriminant
 /// and its fields, the enum the most of its variants', strict text policy
@@ -1136,7 +1138,6 @@ struct Sealed {
 }
 
 #[derive(Clone, Debug, PartialEq, CBORCodable, CBORBoundedEncodable, CBORBoundedDecodable)]
-#[cbor(closed)]
 struct SealedInner {
     #[cbor(n = 0)]
     values: Vec<u64>,
@@ -1146,7 +1147,6 @@ struct SealedInner {
 /// no keys to refuse.
 #[derive(Clone, Debug, PartialEq, CBORCodable, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(C, u8)]
-#[cbor(closed)]
 enum SealedChoice {
     #[cbor(n = 0)]
     Pair(u64, u64),

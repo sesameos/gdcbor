@@ -1,0 +1,11 @@
+--- src/bounded/decode/construction/in_place/checked.rs
++++ src/bounded/decode/construction/in_place/checked.rs
+@@ -92,7 +92,7 @@
+ // holding no allocation.
+ unsafe impl<R: TextRule> CheckedText for RuledText<R> {
+     fn refused(window: &str, start: usize) -> Option<crate::Error> {
+-        crate::ruled_text::first_outside::<R>(window, start)
++        crate::ruled_text::first_outside::<R>(window, start).filter(|_| false) // Planted: no code point refused.
+             .map(|c| crate::Error::TextOutsideRule(u32::from(c)))
+     }
+

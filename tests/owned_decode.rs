@@ -344,6 +344,8 @@ unsafe impl InPlace<Limits> for StableProbe {
             unit(core::mem::size_of::<usize>()).checked_add(unit(0))
         ))
     ));
+    /// Built from any one scalar, whose value it does not read.
+    const WIRE: dcbor::bounded::decode::Options = dcbor::bounded::decode::Options::TEXT;
 
     /// A third-party binding admits its own construction through the one
     /// route ([`admit`]), as `InPlace` documents.
@@ -388,6 +390,7 @@ unsafe impl InPlace<Limits> for StableProbe {
 // SAFETY: the probe's fields are plain bytes and an address; one admitted
 // unit invalidates whatever prefix the state records, without Drop.
 unsafe impl Reclaim<Limits> for StableProbe {
+    const DISPATCH_DEPTH: usize = 1;
     type State = ProbeState;
     const INITIAL: ProbeState = ProbeState {
         chunks: 0,

@@ -96,7 +96,7 @@ impl fmt::Display for Outcome {
 }
 
 /// What the Miri layer decided of a mutant that both native layers missed
-/// in a module holding `unsafe`.
+/// in a module within an unsafe trust boundary (`dcbor_census`, `tainted`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Judgement {
     /// A test reaching it failed under Miri, under either aliasing model.

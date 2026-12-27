@@ -8,9 +8,14 @@
 //! first byte before overwriting any byte and closes using that saved byte.
 //! Each destination is written once. Binary lookup costs O(log(entries)) per
 //! moved byte; byte movement is linear, but total lookup work is not.
-use super::*;
-use crate::bounded::boundary::boundary;
-use maps::order::Entry;
+use super::maps::order::Entry;
+use super::units::PreparationPlace;
+use crate::bounded::boundary::{Bound, Predicate, boundary};
+use crate::bounded::decode::construction::reclamation::{self, Cleanup};
+use crate::bounded::decode::construction::stable::QUANTUM;
+use crate::bounded::decode::initialization::in_place;
+use crate::bounded::decode::storage::{Element, Storage};
+use crate::bounded::{Allocator, BoundedError, BoundedResult, Capped, Origin, Owned, Unit, at};
 
 #[cfg(test)]
 mod tests;
@@ -25,19 +30,13 @@ pub(super) const OFFSET: Unit<PreparationPlace> = Unit::new(
 
 /// Filling the visited bitmap with zeros: one value and at most a quantum of
 /// bytes; one unit of none once it is filled.
-pub(super) const FILL: Capped<PreparationPlace> = Capped::new(
-    PreparationPlace::Permutation,
-    1,
-    decode::construction::stable::QUANTUM as u64,
-);
+pub(super) const FILL: Capped<PreparationPlace> =
+    Capped::new(PreparationPlace::Permutation, 1, QUANTUM as u64);
 
 /// Scanning the bitmap for the next cycle's start: one value and at most a
 /// quantum of bytes.
-pub(super) const SCAN: Capped<PreparationPlace> = Capped::new(
-    PreparationPlace::Permutation,
-    1,
-    decode::construction::stable::QUANTUM as u64,
-);
+pub(super) const SCAN: Capped<PreparationPlace> =
+    Capped::new(PreparationPlace::Permutation, 1, QUANTUM as u64);
 
 /// One probe of a byte's source entry: the entry's start, end and output.
 pub(super) const LOOKUP: Unit<PreparationPlace> = Unit::new(
@@ -83,53 +82,55 @@ pub struct PermutationPosition {
     pub bitmap_bytes: usize,
 }
 
+/// Eight payload positions' visited bits: bookkeeping, not payload bytes, so
+/// its arena erases nothing ([`Element`]).
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(super) struct Visited(u8);
+
+impl Element for Visited {}
+
+/// The in-place permutation: its visited bitmap and its cycle's saved byte,
+/// private to it, so only its own steps change them; its holder reads them
+/// through [`Self::reclaim_remaining`], [`Self::observe_custody`],
+/// [`Self::visited_position`] and [`Self::saved`].
 pub(super) struct Permutation<P, O: Origin> {
-    pub(super) visited: Storage<u8, P, O>,
+    visited: Storage<Visited, P, O>,
     position: PermutationPosition,
-    pub(super) saved: u8,
+    saved: u8,
+}
+
+in_place! {
+    /// The bitmap arena, then each field of the position, which exceeds one
+    /// admitted write, and the saved byte: the empty permutation
+    /// [`Permutation::new`] builds.
+    impl<P, O: Origin> InitSteps for Permutation<P, O> {}
+    // SAFETY: each unit is one admitted write through the slot's place, a
+    // unit of the bitmap arena or one field by field syntax, the count
+    // advanced by one after it; every factory builds resource-free metadata,
+    // so an incomplete prefix owns nothing. Refused once built.
+    unsafe impl<P, O: Origin, A: Allocator<Permit = P, Origin = O>> Initialize<A>
+        for Permutation<P, O>
+    {
+        fn initialize_step((): ()) {
+            parts(visited = ());
+            fields(
+                position.phase = PermutationPhase::default,
+                position.entry = || 0,
+                position.offset = || 0,
+                position.cycle = || 0,
+                position.current = || 0,
+                position.source = || 0,
+                position.low = || 0,
+                position.high = || 0,
+                position.bitmap_bytes = || 0,
+                saved = || 0,
+            );
+        }
+    }
 }
 
 impl<P, O: Origin> Permutation<P, O> {
-    /// Every unit of [`Self::initialize_step`]: the bitmap arena, the nine
-    /// position fields, and the saved byte. The position exceeds one admitted
-    /// write, so its fields are written separately.
-    pub const INIT_STEPS: usize = Storage::<u8, P, O>::INIT_STEPS + 10;
-
-    /// Initialize one unit of the empty permutation [`Self::new`] builds in
-    /// `slot`, its destination paired with its units initialized: the bitmap
-    /// arena, then one field per unit. An incomplete prefix owns nothing.
-    /// Refused once initialized.
-    pub fn initialize_step<A: Allocator<Permit = P, Origin = O>>(
-        mut slot: reclamation::Slot<'_, Self, usize>,
-        a: &mut A,
-    ) -> BoundedResult<bool, A> {
-        use decode::initialization::{init_field, init_part};
-        let storage = Storage::<u8, P, O>::INIT_STEPS;
-        let units = *slot.custody();
-        if Bound::new(Predicate::Prefix, storage).below(a, units) {
-            init_part!(slot, visited, 0, a, |visited| Storage::initialize_step(
-                visited, a
-            )?);
-            return Ok(false);
-        }
-        match *slot.custody() - storage {
-            0 => init_field!(slot, position.phase, PermutationPhase::default, a)?,
-            1 => init_field!(slot, position.entry, || 0, a)?,
-            2 => init_field!(slot, position.offset, || 0, a)?,
-            3 => init_field!(slot, position.cycle, || 0, a)?,
-            4 => init_field!(slot, position.current, || 0, a)?,
-            5 => init_field!(slot, position.source, || 0, a)?,
-            6 => init_field!(slot, position.low, || 0, a)?,
-            7 => init_field!(slot, position.high, || 0, a)?,
-            8 => init_field!(slot, position.bitmap_bytes, || 0, a)?,
-            9 => init_field!(slot, saved, || 0, a)?,
-            _ => return Err(BoundedError::PlanMismatch),
-        }
-        let units = slot.custody();
-        *units += 1;
-        Ok(*units == Self::INIT_STEPS)
-    }
-
     /// Whether the visited bitmap holds nothing.
     pub fn is_released(&self) -> bool {
         self.visited.is_released()
@@ -143,6 +144,31 @@ impl<P, O: Origin> Permutation<P, O> {
         cleanup: &mut Cleanup<'_, A>,
     ) -> BoundedResult<bool, A> {
         self.visited.reclaim_copy_step(cleanup)
+    }
+
+    /// The calls releasing the visited bitmap still takes, none once
+    /// released; `None` when the count does not fit in `u64`.
+    pub fn reclaim_remaining(&self) -> Option<u64> {
+        self.visited.unreleased_remaining()
+    }
+
+    /// The visited bitmap's custody, one group under its own owner.
+    pub fn observe_custody(
+        &self,
+        sink: &mut dyn crate::bounded::CustodySink<P>,
+    ) -> crate::bounded::PermitsObserved {
+        self.visited.observe_custody(sink)
+    }
+
+    /// The visited bitmap's held storage, as its holder's position reports
+    /// it.
+    pub fn visited_position(&self) -> crate::bounded::decode::storage::HeldPosition {
+        self.visited.held_position()
+    }
+
+    /// The current cycle's saved byte.
+    pub fn saved(&self) -> u8 {
+        self.saved
     }
 
     pub fn new() -> Self {
@@ -163,9 +189,9 @@ impl<P, O: Origin> Permutation<P, O> {
     /// The visited bitmap, settled; or, while it relocates, one unit of its
     /// relocation as the step's work and `None`.
     fn settled<'s, A: Allocator<Permit = P, Origin = O>>(
-        visited: &'s mut Storage<u8, P, O>,
+        visited: &'s mut Storage<Visited, P, O>,
         a: &mut A,
-    ) -> BoundedResult<Option<&'s mut Owned<u8, P>>, A> {
+    ) -> BoundedResult<Option<&'s mut Owned<Visited, P>>, A> {
         at(PreparationPlace::Visited, || visited.settle_step(a))
     }
 
@@ -211,11 +237,10 @@ impl<P, O: Origin> Permutation<P, O> {
                     };
                     // A grant holds fewer than `count`: the bitmap is short.
                     let amount =
-                        Bound::new(Predicate::Quantum, decode::construction::stable::QUANTUM)
-                            .clamp(a, count - spare.len());
+                        Bound::new(Predicate::Quantum, QUANTUM).clamp(a, count - spare.len());
                     let amount = Bound::new(Predicate::ArenaLength, spare.room()).clamp(a, amount);
                     FILL.admit(a, amount as u64)?;
-                    spare.extend(&[0; decode::construction::stable::QUANTUM][..amount], a);
+                    spare.extend(&[Visited(0); QUANTUM][..amount], a);
                 } else {
                     FILL.admit(a, 0)?;
                     p.cycle = base;
@@ -229,13 +254,12 @@ impl<P, O: Origin> Permutation<P, O> {
                 let visited = visited.as_slice();
                 // `p.cycle` starts at `base` and never passes the payload's
                 // end: the window is at most a quantum of what remains.
-                let count = Bound::new(Predicate::Quantum, decode::construction::stable::QUANTUM)
-                    .clamp(a, bytes.len() - p.cycle);
+                let count = Bound::new(Predicate::Quantum, QUANTUM).clamp(a, bytes.len() - p.cycle);
                 SCAN.admit(a, count as u64)?;
                 let end = p.cycle + count;
                 for (cycle, &byte) in (p.cycle..end).zip(&bytes[p.cycle..end]) {
                     let bit = cycle - base;
-                    if visited[bit / 8] & (1 << (bit % 8)) == 0 {
+                    if visited[bit / 8].0 & (1 << (bit % 8)) == 0 {
                         self.saved = byte;
                         p.cycle = cycle;
                         p.current = cycle;
@@ -275,13 +299,14 @@ impl<P, O: Origin> Permutation<P, O> {
                 };
                 MOVE.admit(a)?;
                 let value = if p.source == p.cycle {
-                    self.saved
+                    // The cycle closes: its saved byte is payload, moved out.
+                    core::mem::take(&mut self.saved)
                 } else {
                     bytes[p.source]
                 };
                 bytes[p.current] = value;
                 let bit = p.current - base;
-                visited.as_mut_slice()[bit / 8] |= 1 << (bit % 8);
+                visited.as_mut_slice()[bit / 8].0 |= 1 << (bit % 8);
                 if p.source == p.cycle {
                     p.cycle += 1;
                     p.phase = PermutationPhase::FindCycle;

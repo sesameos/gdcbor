@@ -183,7 +183,7 @@ cleanup at its own place, accounted by the other operation's bound.
 | `DocumentDecoder`  | `parse_bound(len, options)`: the retained parse, the arena's transfer, publication, and the record's cleanup, an emptied input slot included |
 | `Construction`     | `construction_bound(len)`: `InPlace::COST`, detachment, publication, and the record's cleanup, its emptied slots included                    |
 | `TypedDecoder`     | `typed_decode_bound(len)`: `parse_bound(len, T::WIRE)`, then `construction_bound(len)`                                                       |
-| `OwnedPreparation` | `encoding::owned_prepare_bound(shape)`, from `encoding::Shape::of` the value                                                                 |
+| `OwnedPreparation` | `encoding::owned_prepare_bound(shape)`: its measurement and plan passes, from the value's `encoding::Shape::of`                              |
 
 ## Borrowed interfaces
 

@@ -1,11 +1,11 @@
---- src/bounded/encoding.rs
-+++ src/bounded/encoding.rs
-@@ -569,7 +569,7 @@
-             windows: position.window_storage.class(Dropped),
-             entries: position.dynamic.entry_storage.class(Discarded),
-             merge: position.dynamic.merge_storage.class(Discarded),
--            bitmap: position.dynamic.bitmap_storage.class(Discarded),
-+            bitmap: position.dynamic.bitmap_storage.class(Discarded).filter(|_| false),
+--- src/bounded/encoding/position.rs
++++ src/bounded/encoding/position.rs
+@@ -130,7 +130,7 @@
+             windows: self.window_storage.class(Dropped),
+             entries: self.dynamic.entry_storage.class(Discarded),
+             merge: self.dynamic.merge_storage.class(Discarded),
+-            bitmap: self.dynamic.bitmap_storage.class(Discarded),
++            bitmap: self.dynamic.bitmap_storage.class(Discarded).filter(|_| false),
          }
      }
- }
+ 

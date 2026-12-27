@@ -14,11 +14,13 @@ pub(super) fn cost(
     positional: bool,
     field: &TokenStream2,
     a: &Ident,
+    composed: super::Composed,
 ) -> TokenStream2 {
+    let constant = composed.cost();
     quote! {
         dcbor::const_cost!(dcbor::bounded::decode::construction::in_place::fields::cost::<#field, <#a as dcbor::bounded::Releasing>::Permit>(
             #positional,
-            &[#(<#types as dcbor::bounded::decode::construction::in_place::InPlace<#a>>::COST),*],
+            &[#(<#types as dcbor::bounded::decode::construction::in_place::InPlace<#a>>::#constant),*],
         ))
     }
 }
@@ -54,12 +56,16 @@ pub(super) fn expand_fields(
     // helpers, emitted into one anonymous constant, are distinct.
     let state_name = schema.fresh(&format!("__DcborFieldState{name}"));
     let observation_name = schema.fresh(&format!("__DcborFieldObservation{name}"));
-    let depth = super::dispatch_depth(schema, &a);
+    let depth = super::dispatch_depth(schema, &a, super::Composed::Whole);
+    let level_depth = super::dispatch_depth(schema, &a, super::Composed::Level);
     let mut generics = schema.input.generics.clone();
     generics
         .params
         .push(syn::parse_quote!(#a: dcbor::bounded::Allocator));
-    for field in &fields.named {
+    // Every field type is bound but one declaring `#[cbor(omit_bounds)]`
+    // (`omits_bounds`): a recursive field's bound would require the impl
+    // being proven; the generated body checks it against that impl.
+    for field in fields.named.iter().filter(|field| !omits_bounds(field)) {
         let ty = &field.ty;
         generics
             .make_where_clause()
@@ -74,8 +80,9 @@ pub(super) fn expand_fields(
         .named
         .iter()
         .map(|field| {
-            let key = parse_n(&field.attrs)
+            let key = parse_field(&field.attrs)
                 .expect("validated field attribute")
+                .0
                 .expect("required field key")
                 .0;
             (key, field)
@@ -315,17 +322,12 @@ pub(super) fn expand_fields(
         return callbacks;
     }
     let field = field_state(&quote!(#name #tg), &a);
-    let cost = cost(
-        &ordered
-            .iter()
-            .map(|(_, field)| &field.ty)
-            .collect::<Vec<_>>(),
-        positional,
-        &field,
-        &a,
-    );
+    let types: Vec<_> = ordered.iter().map(|(_, field)| &field.ty).collect();
+    let level_cost = cost(&types, positional, &field, &a, super::Composed::Level);
+    let cost = cost(&types, positional, &field, &a, super::Composed::Whole);
     let constructors = super::constructors(schema);
-    let wire = super::wire(schema, &a);
+    let level_wire = super::wire(schema, &a, super::Composed::Level);
+    let wire = super::wire(schema, &a, super::Composed::Whole);
     quote! {
         const _: () = {
             #callbacks
@@ -344,6 +346,8 @@ pub(super) fn expand_fields(
             unsafe impl #ig dcbor::bounded::decode::construction::in_place::InPlace<#a> for #name #tg #wc {
                 const COST: dcbor::bounded::decode::construction::in_place::ConstructionCost = #cost;
                 const WIRE: dcbor::bounded::decode::Options = #wire;
+                const LEVEL_COST: dcbor::bounded::decode::construction::in_place::ConstructionCost = #level_cost;
+                const LEVEL_WIRE: dcbor::bounded::decode::Options = #level_wire;
 
                 fn build_step<'__dcbor_brand>(
                     __dcbor_ctx: dcbor::bounded::decode::construction::in_place::BindingContext<'__dcbor_brand, '_, '_, '_, Self, #a>,
@@ -363,11 +367,11 @@ pub(super) fn expand_fields(
             // never unwinding. done: `Done` once every field record is
             // reclaimed and the metadata released. order: a step after `Done`
             // reports `Done`; the count and observation read only recorded
-            // fields. depth: the deepest field's plus the generated frames'
-            // levels (`depth`), the census recording the margin. count:
+            // fields. depth: one level over the deepest field's. count:
             // `fields::remaining`, every recorded field's and the engine's.
             unsafe impl #ig dcbor::bounded::decode::construction::reclamation::Reclaim<#a> for #name #tg #wc {
                 const DISPATCH_DEPTH: usize = #depth;
+                const LEVEL_DEPTH: usize = #level_depth;
                 type State = dcbor::bounded::decode::construction::in_place::fields::State<
                     #field,
                     <#a as dcbor::bounded::Releasing>::Permit,

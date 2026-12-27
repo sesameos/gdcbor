@@ -125,13 +125,7 @@ impl<const N: usize> crate::CBOREncodable for FixedBytes<N> {
 /// as a [`crate::ByteString`] is written.
 impl<const N: usize> crate::bounded::encoding::Schema for FixedBytes<N> {
     fn instruction(&self, index: usize) -> crate::bounded::encoding::Instruction<'_> {
-        use crate::bounded::encoding::Instruction;
-        use crate::bounded::{Argument, MajorType};
-        match index {
-            0 => Instruction::Head(MajorType::ByteString, Argument::Shortest(N as u64)),
-            1 => Instruction::Bytes(&self.0),
-            _ => Instruction::End,
-        }
+        crate::bounded::encoding::byte_string(&self.0, index)
     }
 }
 

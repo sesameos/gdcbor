@@ -360,7 +360,7 @@ mod ordered {
 ///   pair is refused by the merge (`encoding/maps/order.rs`, `Compare`);
 /// - [`Claimed`], the same tree claiming canonical order, whose keys the
 ///   engine checks each against the one before it instead of sorting
-///   (`encoding/dynamic.rs`, `Verify`), the path a `dcbor::Map` takes, which
+///   (`encoding/preparation/dynamic.rs`, `Verify`), the path a `dcbor::Map` takes, which
 ///   itself can no longer hold two keys of one canonical encoding.
 ///
 /// Either refuses an equal pair as `DuplicateKey`. The merge records its run
@@ -368,7 +368,7 @@ mod ordered {
 /// keys' as `key-order`: two events, two predicates.
 mod key_order {
     use super::*;
-    use dcbor::bounded::encoding::{Entries, EntryStep, Slot};
+    use dcbor::bounded::encoding::{CursorSlot, Entries, EntryStep};
     use std::collections::BTreeMap;
 
     /// A tree whose entries are claimed to come in canonical order. Its
@@ -392,7 +392,7 @@ mod key_order {
     // `next` reads back as the same type; only `ordered` differs, a claim the
     // engine verifies key by key.
     unsafe impl Entries for Claimed {
-        fn start(&self, slot: &mut Slot) {
+        fn start(&self, slot: &mut CursorSlot) {
             self.0.start(slot);
         }
 
@@ -404,7 +404,7 @@ mod key_order {
             true
         }
 
-        unsafe fn next<'a>(&'a self, slot: &mut Slot) -> EntryStep<'a> {
+        unsafe fn next<'a>(&'a self, slot: &mut CursorSlot) -> EntryStep<'a> {
             // SAFETY: `start` stored the tree's cursor in `slot`.
             unsafe { self.0.next(slot) }
         }

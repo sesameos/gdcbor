@@ -3,7 +3,9 @@
 //! [`emit_bound`] covers what the one segment routine
 //! ([`PlanView::segment`], shared by the borrowed writer, the owned writer
 //! and publication in place) admits over a whole emission, and the emission
-//! completes within the bound's steps.
+//! completes within the bound's steps. The erasure publication adds after its
+//! segments ([`publish_bound`]) is checked by its own native test
+//! (`writer/tests.rs`).
 //!
 //! Domain, stated: every well-formed plan of at most [`BYTES`] plan bytes
 //! and at most [`GAPS`] header gaps, every gap position and width. A plan
@@ -59,8 +61,9 @@
 //!
 //! Compiled only under `cfg(kani)`.
 
-use super::super::super::proof_budget::{Counting, Permit};
 use super::*;
+use crate::bounded::encoding::plan::{Completed, PlanOwners};
+use crate::bounded::proof_budget::{Counting, Permit};
 
 /// The most plan bytes of the domain: past two quanta.
 const BYTES: usize = 130;
@@ -78,12 +81,12 @@ fn the_emission_bound_covers_every_emission() {
     let bytes = [0u8; BYTES];
     let length: usize = kani::any();
     kani::assume(length <= BYTES);
-    let holes: [(usize, usize); GAPS] = kani::any();
+    let gaps: [(usize, usize); GAPS] = kani::any();
     let count: usize = kani::any();
     kani::assume(count <= GAPS);
     let mut previous_end = 0usize;
     let mut skipped = 0usize;
-    for &(start, skip) in &holes[..count] {
+    for &(start, skip) in &gaps[..count] {
         kani::assume(start >= previous_end && start <= length);
         kani::assume(skip <= length - start);
         // A gap precedes a head byte of its own.
@@ -94,7 +97,7 @@ fn the_emission_bound_covers_every_emission() {
     let len = length - skipped;
     let view = PlanView {
         bytes: &bytes[..length],
-        holes: &holes[..count],
+        gaps: &gaps[..count],
         len,
     };
     let bound = emit_bound::<()>(len as u64).expect("the bound of the domain fits");
@@ -154,12 +157,12 @@ fn any_index() -> Option<u64> {
 fn the_owned_emission_bound_covers_every_owned_write() {
     let length: usize = kani::any();
     kani::assume(length <= OWNED_BYTES);
-    let holes: [(usize, usize); GAPS] = kani::any();
+    let drawn: [(usize, usize); GAPS] = kani::any();
     let count: usize = kani::any();
     kani::assume(count <= GAPS);
     let mut previous_end = 0usize;
     let mut skipped = 0usize;
-    for &(start, skip) in &holes[..count] {
+    for &(start, skip) in &drawn[..count] {
         kani::assume(start >= previous_end && start <= length);
         kani::assume(skip <= length - start);
         // A gap precedes a head byte of its own.
@@ -181,17 +184,21 @@ fn the_owned_emission_bound_covers_every_owned_write() {
             .expect("an unrefusing planner grants the plan");
     }
     let mut gaps: Owned<(usize, usize), Permit> = Owned::new();
-    for &hole in &holes[..count] {
-        gaps.push(hole, &mut planner, &owner)
+    for &gap in &drawn[..count] {
+        gaps.push(gap, &mut planner, &owner)
             .expect("an unrefusing planner grants the gaps");
     }
-    let plan = Prepared {
-        bytes,
-        holes: gaps,
+    // The plan as a completed preparation hands it over: its arenas moved
+    // in, their owners unnamed.
+    let plan = Prepared::from_completed(Completed {
+        bytes: &mut bytes,
+        gaps: &mut gaps,
         len,
-        bytes_owner: None,
-        holes_owner: None,
-    };
+        owners: PlanOwners {
+            bytes: None,
+            gaps: None,
+        },
+    });
     let bound = owned_emit_bound::<Permit, ()>(len as u64).expect("the domain's bound fits");
     let mut policy = Counting::scheduled(any_index(), any_index());
     let written = plan.encode_owned(&mut policy);

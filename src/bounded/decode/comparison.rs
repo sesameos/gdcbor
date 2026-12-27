@@ -94,17 +94,19 @@ impl<'a> KeyComparison<'a> {
         self.position
     }
 
-    /// Admission bound of the next turn, absent after completion.
+    /// Admission bound of the next turn, absent after completion, and absent
+    /// where the turn would be refused before admitting anything: a position
+    /// past the shorter key ([`BoundedError::PlanMismatch`]).
     pub fn next_work(&self) -> Option<WriteWork> {
         if self.finished {
-            None
-        } else {
-            let remaining = (self.left.len().min(self.right.len()) - self.position) as u64;
-            Some(WriteWork::new(
-                COMPARE.values(),
-                remaining.min(COMPARE.cap()),
-            ))
+            return None;
         }
+        let shorter = self.left.len().min(self.right.len());
+        let remaining = shorter.checked_sub(self.position)? as u64;
+        Some(WriteWork::new(
+            COMPARE.values(),
+            remaining.min(COMPARE.cap()),
+        ))
     }
 
     pub fn step<B: Budget>(
@@ -219,3 +221,37 @@ pub(crate) fn compare_step<B: Budget>(
 /// `cargo kani`.
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bounded::Limits;
+
+    /// The next turn's bound is what the turn admits: the shorter key's
+    /// pairs left, at most a quantum, none once finished. At a position past
+    /// the shorter key, which no turn reaches, there is no next turn: the
+    /// bound is none and the step refused, nothing admitted.
+    #[test]
+    fn the_next_turns_bound_is_what_the_turn_admits() {
+        let (left, right) = ([7u8; 70], [7u8; 100]);
+        let mut comparison = KeyComparison::new(&left, &right);
+        let mut a = Limits::unlimited();
+        for bytes in [64, 6] {
+            assert_eq!(comparison.next_work(), Some(WriteWork::new(1, bytes)));
+            let used = a.used().bytes;
+            comparison.step(&mut a).unwrap();
+            assert_eq!(a.used().bytes - used, bytes);
+        }
+        assert_eq!(comparison.next_work(), None, "finished");
+        let mut past = KeyComparison {
+            left: &left,
+            right: &right,
+            position: 71,
+            finished: false,
+        };
+        assert_eq!(past.next_work(), None);
+        let attempts = a.attempts();
+        assert!(matches!(past.step(&mut a), Err(BoundedError::PlanMismatch)));
+        assert_eq!(a.attempts(), attempts, "a refused turn admitted work");
+    }
+}

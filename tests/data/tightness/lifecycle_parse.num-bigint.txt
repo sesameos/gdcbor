@@ -4,5 +4,5 @@
 5	5	measured	observed	published	-	parse: Transfer values
 40	40	measured	observed	invalid	-	truncated parse: Cleanup bytes
 4	4	measured	observed	invalid	-	truncated parse: Cleanup values
-24	24	measured	observed	invalid	-	truncated parse: Input bytes
-1	1	measured	observed	invalid	-	truncated parse: Input values
+171	171	measured	observed	invalid	-	truncated parse: Input bytes
+4	4	measured	observed	invalid	-	truncated parse: Input values

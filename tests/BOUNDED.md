@@ -166,7 +166,7 @@ deployment-level cgroup/systemd checks and does not establish an exact RSS bound
 
 ## Feature selection and measured effectiveness
 
-`run_tests.sh` checks `DCBOR_RIGOR` before running commands. In fast mode,
+`run_tests.sh --long` checks `DCBOR_RIGOR` before running commands. In fast mode,
 the feature-local derive/hashbrown/bigint legs omit only `normalization` and
 `version-numbers`: Unicode normalization has no behavior selected by those
 features, and version synchronization is package metadata. All other test
@@ -223,10 +223,10 @@ unknown domain, and a declared mutant some layer catches each fail the run.
 Evidence applies only to the measured domains.
 
 A native run cannot observe undefined behavior, so a mutant both layers miss
-in a module that holds `unsafe`, or in a descendant of one, is decided under
-Miri. `tests/unsafe_census.rs` finds those modules from the parsed source (a
-module's own `unsafe` tokens, or a crate `macro_rules!` holding `unsafe`
-that it invokes). Each suite of the Miri gate's selection
+in a module within an unsafe trust boundary is decided under Miri.
+`tests/unsafe_census.rs` defines those boundaries from the parsed source
+(its module documentation and `tainted`): the privacy scope of the state
+unsafe code relies on, not only the files holding the keyword. Each suite of the Miri gate's selection
 (`tests/miri-suites.txt`) names its mutation domain and is built and run in
 that domain's features, so the `no_std` domain's code (the decode scope's
 abort) is judged by `no_std` builds; an `abort` suite's scenarios each end

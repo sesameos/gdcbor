@@ -27,7 +27,9 @@
 //! an oracle independent of the decoder's own tables. Integers are their
 //! ranges, text `tstr`, an ASCII text ([`crate::AsciiText`]) `tstr .regexp
 //! "[\u0000-\u007F]*"`, which the validator matches against the whole text
-//! with its own regular-expression engine, byte strings `bstr`, a
+//! with its own regular-expression engine, a ruled text
+//! ([`crate::RuledText`]) the class of its rule's declared ranges, its
+//! length bounds a `.size` intersected with it, byte strings `bstr`, a
 //! fixed-length byte string
 //! ([`crate::FixedBytes`]) `bstr .size N`, sequences arrays of their
 //! element, maps tables of their key and value, a [`CBOR`] value `any`. The
@@ -283,9 +285,89 @@ impl Cddl for crate::AsciiText {
     }
 }
 
+/// A ruled text ([`crate::RuledText`]): a text matched as a whole by the XSD
+/// class of its rule's ranges (RFC 8610, section 3.8.3), and, where the rule
+/// bounds its length, of that many bytes (`.size`, section 3.8.1, which
+/// counts a text string's bytes), the two intersected by `.and` (section
+/// 3.8.5). The ranges are the rule's declaration, as the ASCII range is an
+/// ASCII text's, not a table generated from data, and the validator checks
+/// every code point and the length with its own engine, independent of the
+/// decoder's lookup and comparison.
+impl<R: crate::TextRule> Cddl for crate::RuledText<R> {
+    fn cddl(_: &mut Rules) -> String {
+        let () = Self::WELL_FORMED;
+        let rest = character_class(R::PERMITTED);
+        let expression = if R::FIRST == R::PERMITTED {
+            format!("{rest}*")
+        } else {
+            let first = character_class(R::FIRST);
+            if R::MIN_BYTES == 0 {
+                format!("({first}{rest}*)?")
+            } else {
+                format!("{first}{rest}*")
+            }
+        };
+        let pattern = format!("tstr .regexp \"{expression}\"");
+        if R::MIN_BYTES == 0 && R::MAX_BYTES == usize::MAX {
+            pattern
+        } else {
+            format!(
+                "(tstr .size ({}..{})) .and ({pattern})",
+                R::MIN_BYTES,
+                R::MAX_BYTES
+            )
+        }
+    }
+}
+
+fn character_class(ranges: &[(char, char)]) -> String {
+    let mut class = String::from("[");
+    for &(start, end) in ranges {
+        class_member(&mut class, start);
+        if start != end {
+            class.push('-');
+            class_member(&mut class, end);
+        }
+    }
+    class.push(']');
+    class
+}
+
+/// `c` as one member of an XSD character class inside a CDDL text string:
+/// a class metacharacter (`\`, `[`, `]`, `-`, `^`) escaped for the regular
+/// expression (XML Schema Part 2, Appendix F, `SingleCharEsc`), its
+/// backslash itself escaped for the CDDL string (RFC 8610, section 3.1); a
+/// control character, a C1 control or `"` as a CDDL `\u` escape, which the
+/// CDDL string resolves to the code point itself; any other code point as
+/// itself, CDDL text being UTF-8.
+fn class_member(class: &mut String, c: char) {
+    match c {
+        '\\' => class.push_str(r"\\\\"),
+        '[' | ']' | '-' | '^' => {
+            class.push_str(r"\\");
+            class.push(c);
+        }
+        '"' | '\u{0}'..='\u{1F}' | '\u{7F}'..='\u{9F}' => {
+            class.push_str(&format!("\\u{:04X}", u32::from(c)));
+        }
+        _ => class.push(c),
+    }
+}
+
 impl Cddl for ByteString {
     fn cddl(_: &mut Rules) -> String {
         "bstr".to_string()
+    }
+}
+
+/// Its content's: where a value is held is no part of its wire form.
+impl<S, T> Cddl for crate::bounded::decode::construction::in_place::Protected<S, T>
+where
+    S: crate::bounded::decode::construction::in_place::ProtectedStorage,
+    T: crate::bounded::decode::construction::in_place::text::Content + ?Sized,
+{
+    fn cddl(_: &mut Rules) -> String {
+        T::CDDL.to_string()
     }
 }
 
@@ -385,6 +467,52 @@ mod tests {
             "{ * tstr => uint }"
         );
         assert!(rules.rules.is_empty(), "a primitive defined a rule");
+    }
+
+    /// A ruled text's expression: its ranges as one class, every class
+    /// metacharacter and CDDL string metacharacter escaped, a single code
+    /// point as itself; its length bounds intersected with it, and no
+    /// `.size` for a rule bounding no length.
+    #[test]
+    fn optional_empty_text_does_not_make_the_initial_scalar_optional_in_nonempty_text() {
+        struct Code;
+        impl crate::TextRule for Code {
+            const FIRST: &'static [(char, char)] = &[('A', 'Z')];
+            const PERMITTED: &'static [(char, char)] = &[('0', '9')];
+        }
+        assert_eq!(
+            crate::RuledText::<Code>::cddl(&mut Rules::new()),
+            r#"tstr .regexp "([A-Z][0-9]*)?""#
+        );
+    }
+
+    #[test]
+    fn a_ruled_text_names_its_rules_ranges_and_lengths() {
+        struct Identifier;
+        impl crate::TextRule for Identifier {
+            const PERMITTED: &'static [(char, char)] = &[('-', '-'), ('0', '9'), ('a', 'z')];
+            const MIN_BYTES: usize = 1;
+            const MAX_BYTES: usize = 63;
+        }
+        struct Escaped;
+        impl crate::TextRule for Escaped {
+            const PERMITTED: &'static [(char, char)] = &[
+                ('\u{0}', '\u{1F}'),
+                ('"', '"'),
+                ('[', '^'),
+                ('\u{E9}', '\u{E9}'),
+            ];
+        }
+        let mut rules = Rules::new();
+        assert_eq!(
+            crate::RuledText::<Identifier>::cddl(&mut rules),
+            r#"(tstr .size (1..63)) .and (tstr .regexp "[\\-0-9a-z]*")"#
+        );
+        assert_eq!(
+            crate::RuledText::<Escaped>::cddl(&mut rules),
+            "tstr .regexp \"[\\u0000-\\u001F\\u0022\\\\[-\\\\^\u{E9}]*\""
+        );
+        assert!(rules.rules.is_empty(), "a ruled text defined a rule");
     }
 
     /// The derive's forms: a map's members in the order given, an open

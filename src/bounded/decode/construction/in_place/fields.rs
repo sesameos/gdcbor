@@ -209,7 +209,7 @@ impl<F: Custody, P> Custody for State<F, P> {
             low: meta.low,
             high: meta.high,
             records: meta.children.len(),
-            newest: meta.children.top().map(|child| child.state.observe()),
+            newest: meta.children.top().map(|child| child.state_mut().observe()),
         })
     }
 }
@@ -305,7 +305,7 @@ unsafe fn newest<'b, 'c, 'x, 'a, T: Fields<A>, A: Allocator>(
             let (place, state) = slot.into_parts();
             let meta = state.meta.as_mut().ok_or(BoundedError::PlanMismatch)?.get();
             let child = meta.children.top().ok_or(BoundedError::PlanMismatch)?;
-            Ok(Slot::new(place, &mut child.state))
+            Ok(Slot::new(place, child.state_mut()))
         })
     }
 }
@@ -606,7 +606,7 @@ pub fn reclaim<T: Fields<A>, A: Allocator>(
             // the same step, a release its push paid for.
             // SAFETY: the record's root place, and the state of the field its
             // record names.
-            let field = unsafe { Slot::new(place, &mut child.state) };
+            let field = unsafe { Slot::new(place, child.state_mut()) };
             if T::reclaim_field(field, a)? == Reclaimed::Done {
                 meta.children.pop();
             }

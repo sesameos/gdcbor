@@ -175,17 +175,10 @@ fn sparse_hash_map_iteration_is_admitted() {
         "an empty map ends at its head"
     );
     let mut limits = Limits::unlimited();
-    let owner = limits.owner().expect("an ordinary owner");
-    let (mut position, mut window, mut acquisition) =
-        (encoding::buckets::BucketPosition::new(), None, None);
-    let mut cursor =
-        encoding::buckets::BucketCursor::new(&mut position, &mut window, &mut acquisition);
+    let mut enumeration =
+        encoding::buckets::BucketEnumeration::new(limits.owner().expect("an ordinary owner"));
     assert!(matches!(
-        cursor.step(
-            &empty as &dyn encoding::buckets::Buckets,
-            &owner,
-            &mut limits
-        ),
+        enumeration.step(&empty as &dyn encoding::buckets::Buckets, &mut limits),
         Ok(encoding::buckets::BucketStep::Complete)
     ));
     assert_eq!(

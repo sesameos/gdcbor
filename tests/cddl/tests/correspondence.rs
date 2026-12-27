@@ -24,8 +24,10 @@
 //! a generic type at two instantiations (alone and side by side in one
 //! document), integer ranges at both ends of `i64` and of the unsigned
 //! widths, text, ASCII text (`tstr .regexp "[\u0000-\u007F]*"`, required
-//! and optional), byte strings, fixed-length byte strings (`bstr .size N`,
-//! required and optional), booleans and a table.
+//! and optional), ruled text (a class of the rule's ranges, a metacharacter
+//! escaped, `.and` its length bounds' `.size`, required and optional), byte
+//! strings, fixed-length byte strings (`bstr .size N`, required and
+//! optional), booleans and a table.
 //!
 //! Planted controls (`tests/data/controls/cddl-*.patch`), each in the
 //! generator or the CDDL forms: a field optional in the decoders rendered
@@ -39,11 +41,15 @@ use dcbor::bounded::decode::construction::in_place::Transferable;
 use dcbor::bounded::decode::decode_typed;
 use dcbor::cddl::document;
 use dcbor::prelude::*;
-use dcbor::{AsciiText, CBORBoundedDecodable, CBORCddl, CBORCodable, FixedBytes, InlineText};
+use dcbor::{
+    AsciiText, CBORBoundedDecodable, CBORCddl, CBORCodable, FixedBytes, InlineText, RuledText,
+    TextRule,
+};
 use dcbor_cddl_check::{Decoder, findings, mutations};
 use std::collections::BTreeMap;
 
 #[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
+#[cbor(open)]
 struct Inner {
     #[cbor(n = 0)]
     flag: bool,
@@ -52,6 +58,7 @@ struct Inner {
 }
 
 #[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
+#[cbor(open)]
 struct Record {
     #[cbor(n = 0)]
     name: String,
@@ -66,7 +73,7 @@ struct Record {
 }
 
 #[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
-#[cbor(tag = 40000)]
+#[cbor(tag = 40000, open)]
 struct Stamped {
     #[cbor(n = 0)]
     at: u64,
@@ -74,6 +81,7 @@ struct Stamped {
 
 #[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
 #[repr(u8)]
+#[cbor(open)]
 enum Shape {
     #[cbor(n = 0)]
     Point,
@@ -95,6 +103,7 @@ struct Wrapper(Vec<u8>);
 struct Unit;
 
 #[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
+#[cbor(open)]
 struct Pair<A, B> {
     #[cbor(n = 0)]
     first: A,
@@ -104,6 +113,7 @@ struct Pair<A, B> {
 
 /// Both instantiations of one generic type in one document: one rule each.
 #[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
+#[cbor(open)]
 struct Pairs {
     #[cbor(n = 0)]
     small: Pair<u8, String>,
@@ -125,7 +135,6 @@ struct Sealed {
 }
 
 #[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
-#[cbor(closed)]
 struct SealedInner {
     #[cbor(n = 0)]
     flag: bool,
@@ -142,7 +151,6 @@ struct SealedStamp {
 /// A closed enum: its named variant's map is closed.
 #[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
 #[repr(u8)]
-#[cbor(closed)]
 enum SealedShape {
     #[cbor(n = 0)]
     Point,
@@ -157,7 +165,6 @@ enum SealedShape {
 
 /// A closed record of no fields: the empty map alone.
 #[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
-#[cbor(closed)]
 struct SealedEmpty {}
 
 /// Fixed-length byte strings (`FixedBytes`), required and optional: each
@@ -184,6 +191,27 @@ struct Label {
     alias: Option<AsciiText>,
 }
 
+/// Lowercase letters, digits and hyphens, one to four bytes: a rule whose
+/// class holds a metacharacter (`-`), ranges and a single code point.
+struct Identifier;
+impl TextRule for Identifier {
+    const PERMITTED: &'static [(char, char)] = &[('-', '-'), ('0', '9'), ('a', 'z')];
+    const MIN_BYTES: usize = 1;
+    const MAX_BYTES: usize = 4;
+}
+
+/// Ruled texts (`RuledText`), required and optional: each field's map value
+/// is the rule's class intersected with its length bounds, a text outside
+/// either refused by both decoders.
+#[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
+#[cbor(closed)]
+struct Handle {
+    #[cbor(n = 0)]
+    name: RuledText<Identifier>,
+    #[cbor(n = 1)]
+    alias: Option<RuledText<Identifier>>,
+}
+
 #[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
 #[cbor(closed)]
 struct InlineLabel {
@@ -196,6 +224,7 @@ struct InlineLabel {
 /// A table field: decoded symbolically only (the bounded B-tree binding is
 /// the forked collections' alone).
 #[derive(CBORCodable, CBORCddl)]
+#[cbor(open)]
 struct Ledger {
     #[cbor(n = 0)]
     totals: BTreeMap<String, u64>,
@@ -453,6 +482,25 @@ fn every_finding() -> Vec<String> {
     );
     check(
         all_ref,
+        "Handle",
+        document::<Handle>(),
+        vec![
+            encoded(Handle {
+                name: RuledText::new("a-9z").expect("a ruled fixture"),
+                alias: Some(RuledText::new("0").expect("a ruled fixture")),
+            }),
+            encoded(Handle {
+                name: RuledText::new("-").expect("a ruled fixture"),
+                alias: None,
+            }),
+        ],
+        &[
+            ("symbolic", &symbolic::<Handle>),
+            ("bounded", &bounded::<Handle>),
+        ],
+    );
+    check(
+        all_ref,
         "InlineLabel",
         document::<InlineLabel>(),
         vec![
@@ -562,6 +610,14 @@ fn every_fixtures_document_is_its_schema_in_rfc_8610() {
         document::<Label>(),
         "dcbor-root = Label\n\
          Label = { 0: tstr .regexp \"[\\u0000-\\u007F]*\", ? 1: tstr .regexp \"[\\u0000-\\u007F]*\" }\n"
+    );
+    let identifier = r#"(tstr .size (1..4)) .and (tstr .regexp "[\\-0-9a-z]*")"#;
+    assert_eq!(
+        document::<Handle>(),
+        format!(
+            "dcbor-root = Handle\n\
+             Handle = {{ 0: {identifier}, ? 1: {identifier} }}\n"
+        )
     );
     assert_eq!(
         document::<InlineLabel>(),

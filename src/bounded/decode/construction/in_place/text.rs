@@ -1,19 +1,20 @@
 //! String construction and reclamation with per-allocation custody.
 extern crate alloc;
 
-use alloc::{string::String, vec::Vec};
+use alloc::string::String;
 
+use super::fixed_bytes::inline_passes;
 use super::*;
 use crate::bounded::Capped;
 use crate::bounded::boundary::{Bound, Predicate, boundary};
-use crate::bounded::decode::construction::reclamation::{Custody, Reduction, Uniform};
+use crate::bounded::decode::construction::reclamation::{Custody, Reduction};
 use crate::bounded::decode::construction::stable::{self, Installed, Pending, Ticket};
 use crate::sync::{Atomics, Representation};
 
 /// Where a byte buffer's construction or cleanup is: its empty header
 /// written, its payload's reservation, release and allocation, the copy,
-/// completion; then the buffer freed, its payload permit and metadata
-/// released next.
+/// completion; then, in cleanup, the bytes copied erased, the buffer freed,
+/// its payload permit and metadata released next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Phase {
     Empty,
@@ -25,18 +26,27 @@ pub enum Phase {
     AllocatePayload,
     Copy,
     Complete,
+    /// Cleanup erased a window of the bytes copied, newest first, and
+    /// emptied the header; the metadata's `copied` counts the bytes still to
+    /// erase. Construction never continues from here.
+    Wiping,
     BufferFreed,
 }
 
 /// Custody of one byte buffer: its phase, its payload permit, and the source
-/// bytes copied so far. Shared by every in-place byte buffer binding
-/// (`String`, `ByteString`). The copy's progress lives here, in the block,
-/// rather than in the state: a byte buffer is a scope record's whole payload
-/// when an input is copied, and a record's metadata, its state included, is
-/// written in one unit of at most a quantum.
-pub(crate) struct Meta<P> {
-    pub(crate) phase: Phase,
-    pub(crate) payload: Option<P>,
+/// bytes copied so far, which cleanup counts down as it erases them. Shared
+/// by every in-place byte buffer binding ([`Buffer`]). The copy's progress
+/// lives here, in the block, rather than in the state: a byte buffer is a
+/// scope record's whole payload when an input is copied, and a record's
+/// metadata, its state included, is written in one unit of at most a quantum.
+///
+/// Its phase is what this module's unsafe code relies on to drop or borrow
+/// the header (a written phase proves it initialized), and its payload is
+/// the permit cleanup releases once; private to the engine, as every
+/// binding's metadata is, so only the engine's own steps change them.
+struct Meta<P> {
+    phase: Phase,
+    payload: Option<P>,
     copied: usize,
 }
 
@@ -108,10 +118,12 @@ pub enum BufferClass {
     /// Nothing written: one unit frees nothing and reaches `Freed` without
     /// a payload.
     Empty,
-    /// The header written, in any phase from `Initialized` to `Complete`:
-    /// one unit drops the header, freeing the payload's allocation if one
-    /// was made, and reaches `Freed`, the payload permit kept.
-    Written { payload: bool },
+    /// The header written, in any phase from `Initialized` to `Wiping`, with
+    /// `wipe` bytes copied and not yet erased: while any remain, one unit
+    /// erases the newest window of at most a quantum of them; with none, one
+    /// unit drops the header, freeing the payload's allocation if one was
+    /// made, and reaches `Freed`, the payload permit kept.
+    Written { payload: bool, wipe: usize },
     /// The buffer freed: the permit, if held, and the metadata are released
     /// without admission, completing cleanup.
     Freed { payload: bool },
@@ -130,33 +142,40 @@ impl<P> Reduction for BufferState<P> {
 impl BufferObservation {
     /// This observation's cleanup class ([`BufferClass`]). Cleanup
     /// (`reclaim_buffer`) reads the metadata's presence, the phase only to
-    /// separate `Empty`, the written phases and `BufferFreed`, and the
-    /// payload permit's presence; the bytes copied and a pending
+    /// separate `Empty`, the written phases and `BufferFreed`, the payload
+    /// permit's presence, and in a written phase the bytes copied and not
+    /// yet erased: each erasure window is the newest quantum of them, so
+    /// their count alone fixes the window and the count after it. A pending
     /// acquisition, whose credit the operation settles at its cleanup entry,
-    /// never change a cleanup unit. Each class maps to one cleanup unit and
+    /// never changes a cleanup unit. Each class maps to one cleanup unit and
     /// one successor class, so the relation is a simulation of cleanup.
+    ///
+    /// Complete buffers differ in what their cleanup reads (the bytes to
+    /// erase are the buffer's length), so a buffer declares no single
+    /// complete class (`Uniform`): a container over one is certified by
+    /// observation.
     pub fn class(&self) -> BufferClass {
         match *self {
             BufferObservation::Unallocated => BufferClass::Unallocated,
-            BufferObservation::Held(BufferCustody { phase, payload, .. }) => match phase {
+            BufferObservation::Held(BufferCustody {
+                phase,
+                payload,
+                copied,
+            }) => match phase {
                 Phase::Empty => BufferClass::Empty,
                 Phase::BufferFreed => BufferClass::Freed { payload },
                 Phase::Initialized
                 | Phase::ReleasePayload
                 | Phase::AllocatePayload
                 | Phase::Copy
-                | Phase::Complete => BufferClass::Written { payload },
+                | Phase::Complete
+                | Phase::Wiping => BufferClass::Written {
+                    payload,
+                    wipe: copied,
+                },
             },
         }
     }
-}
-
-// A buffer's construction reports `Done` only from `Copy` once every byte is
-// copied, its phase then `Complete`, and only after `AllocatePayload`
-// granted its payload's permit, which `Copy` never releases: a complete
-// buffer is `Written` with its payload held.
-impl<P> Uniform for BufferState<P> {
-    const COMPLETE: BufferClass = BufferClass::Written { payload: true };
 }
 
 impl<P> Custody for BufferState<P> {
@@ -195,37 +214,130 @@ pub(crate) fn buffer_permits<P>(
     PermitsObserved::Complete
 }
 
-/// A byte buffer header the shared engine builds and reclaims in place
-/// ([`copy_buffer`], [`reclaim_buffer`]): `String` and `ByteString`.
-///
-/// # Safety
-/// [`Self::empty`] owns no allocation. [`Self::bytes`] returns the header's
-/// own byte vector, owned by it alone. Dropping the header frees only that
-/// vector's allocation and runs no other code. A vector holding the
-/// concatenation of pieces of [`Self::Source`] values, each piece starting
-/// and ending where [`Self::boundary`] allows, is a valid header.
-pub(crate) unsafe trait Buffer: Sized {
-    /// What the header is copied from: a validated text for a `String`,
-    /// any bytes for a `ByteString`.
-    type Source: ?Sized;
-    /// The empty header, written before its bytes are reserved.
-    fn empty() -> Self;
-    /// The source's bytes.
-    fn source(source: &Self::Source) -> &[u8];
-    /// Whether a copy may start or end at byte `at` of `source`.
-    fn boundary(source: &Self::Source, at: usize) -> bool;
-    /// The header's own byte vector.
-    ///
-    /// # Safety
-    /// The vector holds a valid header's bytes ([`Buffer`]) whenever the
-    /// header is next used.
-    unsafe fn bytes(&mut self) -> &mut Vec<u8>;
+/// What a byte buffer holds, the one definition of it for every buffer:
+/// `[u8]`, a CBOR byte string, or `str`, a CBOR text. Its module is private
+/// to the crate, so no other type implements it.
+pub trait Content: 'static {
+    /// The parse profile of a document that is this content alone.
+    const WIRE: crate::bounded::decode::Options;
+
+    /// The CDDL expression of any such content.
+    const CDDL: &'static str;
+
+    /// The content a node of `kind` holds, borrowed from the input; none
+    /// when the node is of another kind.
+    fn read(kind: Kind<'_>) -> Option<&Self>;
+
+    /// Its bytes.
+    fn payload(&self) -> &[u8];
+
+    /// Whether a copy of it may start or end at byte `at`.
+    fn boundary(&self, at: usize) -> bool;
+
+    /// `bytes` as content, none when they are not valid content.
+    fn held(bytes: &[u8]) -> Option<&Self>;
+
+    /// Its encoding ([`crate::bounded::encoding::Schema::instruction`]).
+    fn emit(&self, index: usize) -> crate::bounded::encoding::Instruction<'_>;
 }
 
-// SAFETY: an empty String owns no allocation; its vector is its own, and
-// dropping it frees only that vector; whole scalars of validated texts
-// concatenate to valid UTF-8, and a copy starts and ends only on a scalar
-// boundary.
+impl Content for [u8] {
+    const WIRE: crate::bounded::decode::Options = crate::bounded::decode::Options::SCALAR;
+    const CDDL: &'static str = "bstr";
+
+    fn read(kind: Kind<'_>) -> Option<&Self> {
+        match kind {
+            Kind::Bytes(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    fn payload(&self) -> &[u8] {
+        self
+    }
+
+    fn boundary(&self, _: usize) -> bool {
+        true
+    }
+
+    fn held(bytes: &[u8]) -> Option<&Self> {
+        Some(bytes)
+    }
+
+    fn emit(&self, index: usize) -> crate::bounded::encoding::Instruction<'_> {
+        crate::bounded::encoding::byte_string(self, index)
+    }
+}
+
+impl Content for str {
+    const WIRE: crate::bounded::decode::Options = crate::bounded::decode::Options::TEXT;
+    const CDDL: &'static str = "tstr";
+
+    fn read(kind: Kind<'_>) -> Option<&Self> {
+        match kind {
+            Kind::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn payload(&self) -> &[u8] {
+        self.as_bytes()
+    }
+
+    fn boundary(&self, at: usize) -> bool {
+        self.is_char_boundary(at)
+    }
+
+    fn held(bytes: &[u8]) -> Option<&Self> {
+        core::str::from_utf8(bytes).ok()
+    }
+
+    fn emit(&self, index: usize) -> crate::bounded::encoding::Instruction<'_> {
+        crate::bounded::encoding::Schema::instruction(self, index)
+    }
+}
+
+/// A byte buffer header the shared engine builds and reclaims in place
+/// ([`copy_buffer`], [`reclaim_buffer`]): `String`, `ByteString`, and
+/// [`Protected`](super::Protected) over storage its owner supplies. The
+/// engine reaches the bytes only through [`Self::storage`], so what holds
+/// them is the header's own matter.
+///
+/// # Safety
+/// An implementation keeps four obligations, and the `// SAFETY:` comment on
+/// it names each as `label:` (`tests/unsafe_census.rs`, `UNSAFE_TRAITS`):
+///
+/// - *empty*: [`Self::empty`] owns no storage.
+/// - *storage*: [`Self::storage`] answers its pointer and its capacity
+///   together: that many bytes are writable, the header's alone, and stay
+///   so, at that address, until the header is next borrowed exclusively or
+///   dropped.
+/// - *drop*: dropping the header frees only its storage.
+/// - *length*: a header whose length is set over the concatenation of
+///   pieces of [`Self::Source`] values, each piece starting and ending where
+///   [`Content::boundary`] allows, is a valid header.
+pub(crate) unsafe trait Buffer: Sized {
+    /// What the header is copied from and holds.
+    type Source: Content + ?Sized;
+    /// The empty header, written before its bytes are reserved.
+    fn empty() -> Self;
+    /// Give this empty header storage for `bytes` bytes, none when `bytes`
+    /// is zero; false when it is refused, the header still empty.
+    fn acquire(&mut self, bytes: usize) -> bool;
+    /// The header's storage: its first byte and its capacity.
+    fn storage(&mut self) -> (*mut u8, usize);
+    /// Record that the header holds `len` bytes.
+    ///
+    /// # Safety
+    /// The first `len` bytes of the storage are initialized and a valid
+    /// header's ([`Buffer`]).
+    unsafe fn set_len(&mut self, len: usize);
+}
+
+// SAFETY: empty: an empty String owns no allocation. storage: its vector's
+// pointer and capacity are read together. drop: dropping it frees only that
+// vector. length: whole scalars of validated texts concatenate to valid
+// UTF-8, and a copy starts and ends only on a scalar boundary.
 unsafe impl Buffer for String {
     type Source = str;
 
@@ -233,17 +345,20 @@ unsafe impl Buffer for String {
         String::new()
     }
 
-    fn source(source: &str) -> &[u8] {
-        source.as_bytes()
+    fn acquire(&mut self, bytes: usize) -> bool {
+        self.try_reserve_exact(bytes).is_ok()
     }
 
-    fn boundary(source: &str, at: usize) -> bool {
-        source.is_char_boundary(at)
+    fn storage(&mut self) -> (*mut u8, usize) {
+        // SAFETY: only the vector's pointer and capacity are read.
+        let vector = unsafe { self.as_mut_vec() };
+        (vector.as_mut_ptr(), vector.capacity())
     }
 
-    unsafe fn bytes(&mut self) -> &mut Vec<u8> {
-        // SAFETY: forwarded from the caller: the vector stays valid UTF-8.
-        unsafe { self.as_mut_vec() }
+    unsafe fn set_len(&mut self, len: usize) {
+        // SAFETY: forwarded from the caller: the bytes are initialized and
+        // valid UTF-8.
+        unsafe { self.as_mut_vec().set_len(len) }
     }
 }
 
@@ -288,39 +403,90 @@ pub(super) unsafe fn copy_inline<A: Allocator>(
     Ok(end)
 }
 
-/// Inline capacity is initialized once, followed by the length's publication
-/// and one cleanup unit. All work is fixed by the carrier's capacity.
+/// One admitted erasure window of the `end` bytes at the start of a
+/// destination, newest first: at most a quantum, admitted ([`COPY`]) before
+/// anything is touched, then `destination` is obtained and the window's
+/// bytes are overwritten with zeroes by volatile writes that read nothing.
+/// Returns the bytes still to erase, the window's start. A refused window
+/// changes nothing: `destination` is not called. The one erasure of every
+/// engine that holds bytes (inline bytes, [`FixedState`]; byte buffers,
+/// [`reclaim_buffer`]; a native option's vacated scratch, `optional`). It
+/// runs under whichever budget performs it: cleanup's capability, or the
+/// foreground policy where construction itself vacates storage.
+///
+/// # Safety
+/// The pointer `destination` returns denotes at least `end` writable bytes
+/// held exclusively by the caller.
+pub(super) unsafe fn wipe_window<B: crate::bounded::Budget>(
+    end: usize,
+    destination: impl FnOnce() -> *mut u8,
+    budget: &mut B,
+) -> BoundedResult<usize, B> {
+    let width = Bound::new(Predicate::Quantum, stable::QUANTUM).clamp(budget, end);
+    let start = end - width;
+    COPY.admit(budget, width as u64)?;
+    let destination = destination();
+    // SAFETY: forwarded from the caller; the window ends at `end`.
+    unsafe { crate::bounded::decode::storage::overwrite(destination.add(start), width) };
+    Ok(start)
+}
+
+/// The text of at most `N` bytes a node holds, or how an
+/// [`InlineText`](crate::InlineText) refuses it: what its construction and
+/// its projection (`decode::project`) both read. The copy compares the
+/// length with its destination's capacity again ([`copy_inline`]).
+pub(crate) fn inline<const N: usize>(kind: Kind<'_>) -> Result<&str, crate::Error> {
+    match kind {
+        Kind::Text(text) if text.len() <= N => Ok(text),
+        Kind::Text(text) => Err(crate::TextCapacityError {
+            capacity: N,
+            actual: text.len(),
+        }
+        .into()),
+        _ => Err(crate::Error::WrongType),
+    }
+}
+
+/// Inline capacity is written once and erased once (the inline engine's
+/// passes, [`inline_passes`]), with the length's publication between. All
+/// work is fixed by the carrier's capacity.
 const fn inline_cost<const N: usize>() -> Option<ConstructionCost> {
-    let windows = (N as u64).div_ceil(COPY.cap());
-    let copies = Unit::new(Caller, cost!(windows.checked_mul(COPY.values())), N as u64).bound();
-    let published = cost!(copies.checked_add(sized::<usize>().bound()));
+    let passes = cost!(inline_passes::<N>());
+    let published = cost!(passes.checked_add(sized::<usize>().bound()));
     Some(ConstructionCost::fixed(cost!(
         published.checked_add(STEP_COST)
     )))
 }
 
-// SAFETY: initial: FixedState::INITIAL owns no resources. state: copied and
-// complete track initialization; bytes and length require no destructor.
-// admission: cleanup admits STEP before resetting the state. cleanup: no
-// allocation, pointer access, or destructor is needed. done: the value owns
-// nothing outside its enclosing storage. order: every state has the same
-// cleanup, and observations read only state. depth: a leaf. count: one call.
+// SAFETY: initial: `FixedState::INITIAL`, nothing written, nothing
+// acquired. state: the inline engine's state records the bytes written,
+// publication and release; the length is plain data. admission: each wipe
+// window is admitted before any byte or state changes. cleanup: volatile
+// writes erase the written prefix of the inline bytes through the slot's
+// place, newest first; no allocation, destructor or unwinding. done: every
+// written byte erased. order: a released state reports `Done`, admitting
+// nothing, and refuses construction. depth: a leaf. count: one call per wipe
+// window, at least one.
 unsafe impl<A: Allocator, const N: usize> Reclaim<A> for crate::InlineText<N> {
-    type State = FixedState;
+    const DISPATCH_DEPTH: usize = 1;
+    type State = FixedState<N>;
     const INITIAL: Self::State = FixedState::INITIAL;
 
     fn reclaim_step(
         slot: Slot<'_, Self, Self::State>,
         cleanup: &mut Cleanup<'_, A>,
     ) -> BoundedResult<Reclaimed, A> {
-        // The inline byte carrier has the same resource-free cleanup as a
-        // fixed byte string; no value projection is required.
-        let (_, state) = slot.into_parts();
-        state.reclaim(cleanup)
+        let (place, state) = slot.into_parts();
+        // SAFETY: the slot exclusively owns the carrier's storage; the
+        // projection forms no reference to it.
+        let (bytes, _) = unsafe { Self::storage(place.as_ptr(state)) };
+        // SAFETY: `bytes` is the carrier's own N inline bytes, the place the
+        // state describes.
+        unsafe { state.wipe_step(bytes, cleanup) }
     }
 
-    fn remaining(_: PeekSlot<'_, Self, Self::State>) -> Option<u64> {
-        Some(1)
+    fn remaining(mut slot: PeekSlot<'_, Self, Self::State>) -> Option<u64> {
+        Some(slot.custody().windows())
     }
 
     fn observe_permits(
@@ -332,7 +498,9 @@ unsafe impl<A: Allocator, const N: usize> Reclaim<A> for crate::InlineText<N> {
 }
 
 // SAFETY: admission: capacity rejection, each inline window, and the length
-// write are admitted first. state: every copied window advances FixedState;
+// write are admitted first, the inline engine's copy windows and its
+// publication with the length as its tail. state: the engine's state
+// records every written window;
 // completion follows the length write. done: all N bytes are initialized,
 // the prefix is validated source text, and the length is at most N. escape:
 // no projection is retained. provenance: raw field projections come from the
@@ -346,42 +514,35 @@ unsafe impl<A: Allocator, const N: usize> InPlace<A> for crate::InlineText<N> {
         ctx: BindingContext<'b, '_, '_, '_, Self, A>,
         a: &mut A,
     ) -> ConstructResult<Building<'b, Self>, A> {
-        let Some(Kind::Text(text)) = ctx.node().map(|node| node.kind()) else {
-            return rejected(a);
+        let text = match ctx
+            .node()
+            .ok_or(crate::Error::WrongType)
+            .and_then(|node| inline::<N>(node.kind()))
+        {
+            Ok(text) => text,
+            Err(refusal) => return refused(refusal, a),
         };
         let assembly = ctx.assembly();
         let mut slot = ctx.into_slot();
         let (place, state) = slot.parts();
-        if state.complete {
-            return Err(BoundedError::PlanMismatch.into());
-        }
-        if Bound::new(Predicate::Payload, N).exceeded(a, text.len()) {
-            STEP.admit(a)?;
-            return Err(crate::bounded::decode::DecodeError::Invalid(
-                crate::TextCapacityError {
-                    capacity: N,
-                    actual: text.len(),
-                }
-                .into(),
-            ));
-        }
-        if Bound::new(Predicate::Payload, N).exceeded(a, state.copied) {
-            return Err(BoundedError::PlanMismatch.into());
-        }
         // SAFETY: this slot exclusively owns aligned, possibly uninitialized
         // InlineText storage; the projections do not borrow the value.
         let (bytes, len) = unsafe { Self::storage(place.as_ptr(state)) };
-        if state.copied != N {
+        if state.copied() != N {
             // SAFETY: the carrier owns N inline bytes disjoint from the parsed
-            // source; only completion exposes them as a value.
-            state.copied = unsafe { copy_inline(text.as_bytes(), bytes, N, state.copied, a)? };
+            // source; only publication exposes them as a value. The engine
+            // refuses a published or released state.
+            unsafe { state.copy_step(text.as_bytes(), bytes, a)? };
             return Ok(Building::Progress);
         }
-        sized::<usize>().admit(a)?;
-        // SAFETY: every array byte is initialized and the validated UTF-8
-        // prefix fits; this final field write completes the value.
-        unsafe { len.write(text.len()) };
-        state.complete = true;
+        let length = text.len();
+        // The length is the carrier's tail, its one unit admitted by the
+        // engine's publication.
+        state.publish(a, Some(sized::<usize>()), || {
+            // SAFETY: every array byte is initialized and the validated
+            // UTF-8 prefix fits; this final field write completes the value.
+            unsafe { len.write(length) };
+        })?;
         // SAFETY: both fields are initialized and no construction projection
         // survives this call.
         Ok(Building::Done(unsafe { assembly.assemble() }))
@@ -426,13 +587,15 @@ fn allocate_meta<A: Allocator>(
 /// reclaimed by [`reclaim_buffer`], shared by every binding. Fixed: the
 /// metadata block, held for the value's life; the empty header's write; the
 /// payload reservation step and the payload's release, admitted before it
-/// is allocated; the last copy's value; then cleanup's header drop and the
-/// metadata's release. A node of the wrong kind is refused by one step
-/// before any of them. Per byte: every copy but the last covers at least
-/// [`COPIED`] bytes, so its values are at most `PER_BYTE_SCALE / COPIED`
-/// sixty-fourths per byte, rounded up; every byte copied once; the payload,
-/// of at most every byte of the subtree, held. None when a quantity does
-/// not fit in `u64`.
+/// is allocated; the last copy's value; then cleanup's last erasure window's
+/// value, its header drop and the metadata's release. A node of the wrong
+/// kind is refused by one step before any of them. Per byte: every copy but
+/// the last covers at least [`COPIED`] bytes, so its values are at most
+/// `PER_BYTE_SCALE / COPIED` sixty-fourths per byte, rounded up; every
+/// erasure window but the last covers a whole quantum, at `PER_BYTE_SCALE /
+/// QUANTUM`; every byte copied once and erased once; the payload, of at
+/// most every byte of the subtree, held. None when a quantity does not fit
+/// in `u64`.
 pub(crate) const fn buffer_cost<H, P>() -> Option<ConstructionCost> {
     let meta = contract::<P>();
     let last = Unit::new(Caller, COPY.values(), 0).bound();
@@ -443,12 +606,17 @@ pub(crate) const fn buffer_cost<H, P>() -> Option<ConstructionCost> {
     let payload =
         cost!(cost!(STEP_COST.checked_add(stable::release_cost::<P>())).checked_add(last));
     let build = cost!(written.checked_add(payload));
-    let cleanup = buffer_cleanup::<H>();
+    let cleanup = cost!(cost!(buffer_cleanup::<H>(0)).checked_add(last));
+    let copies = cost!(COPY.values().checked_mul(PER_BYTE_SCALE.div_ceil(COPIED)));
+    let wipes = cost!(
+        COPY.values()
+            .checked_mul(PER_BYTE_SCALE.div_ceil(COPY.cap()))
+    );
     Some(ConstructionCost {
         fixed: cost!(cost!(build.checked_add(cleanup)).checked_add(held(meta.block()))),
         per_byte: ResourceBound {
-            values: cost!(COPY.values().checked_mul(PER_BYTE_SCALE.div_ceil(COPIED))),
-            bytes: PER_BYTE_SCALE,
+            values: cost!(copies.checked_add(wipes)),
+            bytes: cost!(PER_BYTE_SCALE.checked_mul(2)),
             allocated: PER_BYTE_SCALE,
             peak: PER_BYTE_SCALE,
             retained: PER_BYTE_SCALE,
@@ -456,18 +624,37 @@ pub(crate) const fn buffer_cost<H, P>() -> Option<ConstructionCost> {
     })
 }
 
-/// The cleanup of a complete byte buffer of header `H` ([`reclaim_buffer`]):
-/// its header dropped; its payload permit's release and its metadata's were
-/// paid for when each was acquired.
-pub(crate) const fn buffer_cleanup<H>() -> ResourceBound {
-    sized::<H>().bound()
+/// The cleanup of a complete byte buffer of header `H` holding `bytes` bytes
+/// ([`reclaim_buffer`]): one erasure window ([`wipe_window`]) of at most a
+/// quantum per `COPY.cap()` bytes, every byte erased once, then the header
+/// dropped; its payload permit's release and its metadata's were paid for
+/// when each was acquired. The one definition of a buffer's cleanup at a
+/// known length; [`buffer_cost`] takes its empty case and charges the
+/// windows per byte. None when a quantity does not fit in `u64`.
+pub(crate) const fn buffer_cleanup<H>(bytes: u64) -> Option<ResourceBound> {
+    let windows = cost!(bytes.div_ceil(COPY.cap()).checked_mul(COPY.values()));
+    Unit::new(Caller, windows, bytes)
+        .bound()
+        .checked_add(sized::<H>().bound())
 }
 
-/// One admitted unit of byte-buffer cleanup, shared by every binding: the
-/// header `H` in `slot`, once written, dropped in place. Releasing the
-/// metadata leaves the state `INITIAL`. A pending acquisition's credit was
-/// settled into its origins at the operation's cleanup entry
-/// ([`Pending::settle_all`]); cleanup only forgets the ticket.
+/// One admitted unit of byte-buffer cleanup, shared by every binding: while
+/// the header `H` in `slot` holds bytes copied and not yet erased, the
+/// newest window of them erased ([`wipe_window`]); then the header dropped
+/// in place, its allocation freed. Releasing the metadata leaves the state
+/// `INITIAL`. A pending acquisition's credit was settled into its origins
+/// at the operation's cleanup entry ([`Pending::settle_all`]); cleanup only
+/// forgets the ticket.
+///
+/// An erasure window also empties the header before its step returns: the
+/// bytes erased then lie in the storage past its length, so no partly erased
+/// text is ever a value's bytes (a `String`'s stay valid UTF-8), and the
+/// windows are whole quanta from the end whatever the bytes are, their count
+/// fixed by the length alone.
+///
+/// The drop is recorded before it runs: a caller's storage has a destructor
+/// of its own, and one that unwinds leaves a buffer recorded freed, which no
+/// later step drops again.
 pub(crate) fn reclaim_buffer<H: Buffer, A: Allocator>(
     mut slot: Slot<'_, H, BufferState<A::Permit>>,
     a: &mut Cleanup<'_, A>,
@@ -478,7 +665,9 @@ pub(crate) fn reclaim_buffer<H: Buffer, A: Allocator>(
         state.ticket = None;
         return Ok(Reclaimed::Done);
     }
-    match state.installed()?.phase {
+    let meta = state.installed()?;
+    let (phase, end) = (meta.phase, meta.copied);
+    match phase {
         Phase::Empty => {
             STEP.admit(a)?;
             state.installed()?.phase = Phase::BufferFreed;
@@ -487,17 +676,45 @@ pub(crate) fn reclaim_buffer<H: Buffer, A: Allocator>(
         | Phase::ReleasePayload
         | Phase::AllocatePayload
         | Phase::Copy
-        | Phase::Complete => {
+        | Phase::Complete
+        | Phase::Wiping
+            if core::num::NonZeroUsize::new(end).is_some() =>
+        {
+            // SAFETY: a written phase proves the header initialized; no place
+            // lies within it, and reading its storage changes nothing.
+            let (storage, capacity) = unsafe { place.with_mut(state, H::storage) };
+            if Bound::new(Predicate::ArenaLength, capacity).exceeded(a, end) {
+                return Err(BoundedError::PlanMismatch);
+            }
+            // SAFETY: the `end` bytes copied lie within the capacity answered
+            // with this pointer, the header's own, reached exclusively
+            // through the slot; the header is not borrowed again until the
+            // window is written.
+            let start = unsafe { wipe_window(end, || storage, a)? };
+            // SAFETY: the header is initialized as above, and no bytes are a
+            // valid empty header's.
+            unsafe { place.with_mut(state, |header| header.set_len(0)) };
+            let meta = state.installed()?;
+            meta.copied = start;
+            meta.phase = Phase::Wiping;
+        }
+        Phase::Initialized
+        | Phase::ReleasePayload
+        | Phase::AllocatePayload
+        | Phase::Copy
+        | Phase::Complete
+        | Phase::Wiping => {
             sized::<H>().admit(a)?;
             // A payload's acquisition pending (`ReleasePayload` admitted,
             // `AllocatePayload` not granted) had its release settled at the
             // operation's cleanup entry: the ticket is forgotten.
             state.ticket = None;
-            // SAFETY: the slot pairs the place with this state, whose written
-            // phases prove the header initialized; a `Buffer`'s drop frees
-            // only its bytes.
-            unsafe { place.drop_in_place(state) };
             state.installed()?.phase = Phase::BufferFreed;
+            // SAFETY: the slot pairs the place with this state, whose written
+            // phase, matched above, proves the header initialized; it is
+            // recorded freed, so nothing uses it again whether or not the
+            // drop returns; a `Buffer`'s drop frees only its storage.
+            unsafe { place.drop_in_place(state) };
         }
         Phase::BufferFreed => {
             // The payload's permit, if one was granted, and the metadata are
@@ -512,31 +729,41 @@ pub(crate) fn reclaim_buffer<H: Buffer, A: Allocator>(
 }
 
 /// The calls byte-buffer cleanup ([`reclaim_buffer`]) still takes from
-/// `state`: none installed, one; nothing written, or the header written in
-/// any phase, two (the header dropped or the empty buffer marked freed, then
-/// the releases); freed, one.
+/// `state`: none installed, one; nothing written, two (the empty buffer
+/// marked freed, then the releases); the header written in any phase, one
+/// per erasure window of the bytes not yet erased, then two (the header
+/// dropped, then the releases); freed, one.
 pub(crate) fn buffer_remaining<P>(state: &mut BufferState<P>) -> Option<u64> {
-    Some(
-        match state.meta.as_mut().map(|installed| installed.get().phase) {
-            None | Some(Phase::BufferFreed) => 1,
-            Some(_) => 2,
-        },
-    )
+    match state
+        .meta
+        .as_mut()
+        .map(|installed| (installed.get().phase, installed.get().copied))
+    {
+        None | Some((Phase::BufferFreed, _)) => Some(1),
+        Some((Phase::Empty, _)) => Some(2),
+        Some((_, copied)) => u64::try_from(copied)
+            .ok()?
+            .div_ceil(COPY.cap())
+            .checked_add(2),
+    }
 }
 
 // SAFETY: initial: `BufferState::INITIAL`, nothing installed or allocated.
 // state: every initialized String is recorded before returning: the
 // installed metadata, its phase, the bytes copied and the payload's permit.
 // admission: each cleanup unit (`reclaim_buffer`) is admitted before it runs,
-// a refusal changing nothing. cleanup: String's byte buffer has no element
+// a refusal changing nothing. cleanup: the bytes copied are erased by
+// volatile writes in admitted windows of at most a quantum, newest first,
+// the header emptied in the same step; String's byte buffer has no element
 // destructors; its storage is freed in one admitted step, then its payload
 // permit and the metadata storage and its permit, releases their
 // acquisitions paid for; nothing is allocated and nothing unwinds. done:
-// `Done` once the buffer, the metadata and both permits are released. order:
-// a step after `Done` reports `Done`; the count and the observation read the
-// state alone. depth: a leaf, the default 1. count: `buffer_remaining`
-// counts the units left.
+// `Done` once every byte copied is erased and the buffer, the metadata and
+// both permits are released. order: a step after `Done` reports `Done`; the
+// count and the observation read the state alone. depth: a leaf. count:
+// `buffer_remaining` counts the units left.
 unsafe impl<A: Allocator> Reclaim<A> for String {
+    const DISPATCH_DEPTH: usize = 1;
     type State = BufferState<A::Permit>;
     const INITIAL: Self::State = BufferState::INITIAL;
 
@@ -562,13 +789,12 @@ unsafe impl<A: Allocator> Reclaim<A> for String {
 /// One admitted unit of byte-buffer construction, shared by every binding:
 /// metadata, then the empty header `H` written in `slot`, then one payload
 /// reservation, then copies of at most one quantum ([`COPY`]) into the
-/// header's byte vector. Each copy starts and ends where the source's
-/// [`Buffer::boundary`] allows, so the vector stays a valid header's bytes,
-/// and never exceeds the capacity reserved, so it never reallocates: a source
-/// that does not continue the copy so far (one copy starting off a boundary,
-/// or more bytes than were reserved) is refused before anything is admitted.
-/// A header holds no place of its own: its bytes are a separate allocation,
-/// so borrowing the header for one call invalidates nothing.
+/// header's storage. Each copy starts and ends where the source's
+/// [`Content::boundary`] allows, so the header stays valid, and never
+/// exceeds the capacity its storage answers: a source that does not continue
+/// the copy so far (one copy starting off a boundary, or more bytes than
+/// were reserved) is refused before anything is admitted. No place lies
+/// within a header, so borrowing it for one call invalidates nothing.
 pub(crate) fn copy_buffer<H: Buffer, A: Allocator>(
     source: &H::Source,
     mut slot: Slot<'_, H, BufferState<A::Permit>>,
@@ -576,7 +802,7 @@ pub(crate) fn copy_buffer<H: Buffer, A: Allocator>(
     a: &mut A,
 ) -> BoundedResult<Built, A> {
     let (place, state) = slot.parts();
-    let bytes = H::source(source);
+    let bytes = source.payload();
     if state.meta.is_none() {
         allocate_meta(state, pending, a)?;
         return Ok(Built::Progress);
@@ -607,17 +833,9 @@ pub(crate) fn copy_buffer<H: Buffer, A: Allocator>(
                 state,
                 |state| Ok(&mut state.installed()?.payload),
                 requested,
-                // SAFETY: Initialized proves a valid empty header, which
-                // holds no place; reserving leaves its vector empty, a valid
-                // header's bytes.
-                |state| {
-                    unsafe {
-                        place.with_mut(state, |header| {
-                            H::bytes(header).try_reserve_exact(bytes.len())
-                        })
-                    }
-                    .is_ok()
-                },
+                // SAFETY: Initialized proves a valid empty header, within
+                // which no place lies.
+                |state| unsafe { place.with_mut(state, |header| header.acquire(bytes.len())) },
                 pending,
                 &mut ticket,
                 a,
@@ -632,41 +850,41 @@ pub(crate) fn copy_buffer<H: Buffer, A: Allocator>(
                 return Err(BoundedError::PlanMismatch);
             }
             let remaining = bytes.len() - start;
-            if !H::boundary(source, start) {
+            if !source.boundary(start) {
                 return Err(BoundedError::PlanMismatch);
             }
             let mut end =
                 start + Bound::new(Predicate::Quantum, stable::QUANTUM).clamp(a, remaining);
             // A boundary is at most three bytes before the end: a scalar is
             // at most four bytes.
-            while boundary!(a, Predicate::Payload, end, start).is_gt() && !H::boundary(source, end)
-            {
+            while boundary!(a, Predicate::Payload, end, start).is_gt() && !source.boundary(end) {
                 end -= 1;
             }
             if end == start && remaining != 0 {
                 return Err(BoundedError::PlanMismatch);
             }
-            // SAFETY: Copy proves the header initialized; it holds no place,
-            // and reading its capacity leaves its vector unchanged.
-            let spare = unsafe {
-                place.with_mut(state, |header| {
-                    let vector = H::bytes(header);
-                    vector.capacity() - vector.len()
-                })
-            };
-            if Bound::new(Predicate::ArenaLength, spare).exceeded(a, end - start) {
+            // SAFETY: Copy proves the header initialized; no place lies
+            // within it, and reading its storage changes nothing.
+            let (storage, capacity) = unsafe { place.with_mut(state, H::storage) };
+            if Bound::new(Predicate::ArenaLength, capacity).exceeded(a, end) {
                 return Err(BoundedError::PlanMismatch);
             }
             COPY.admit(a, (end - start) as u64)?;
-            // SAFETY: Copy proves initialization, and the chunk fits the
-            // capacity reserved, so nothing reallocates; the chunk starts and
-            // ends on the source's boundaries, so the vector stays a valid
-            // header's bytes; the header holds no place.
+            // SAFETY: the chunk lies within the source, and within the
+            // capacity answered with this pointer; the storage is the
+            // header's alone, so disjoint from the borrowed source, and the
+            // header is not borrowed again until the chunk is written. The
+            // chunk starts and ends on the source's boundaries and continues
+            // the `start` bytes copied, so the first `end` bytes are a valid
+            // header's.
             unsafe {
-                place.with_mut(state, |header| {
-                    H::bytes(header).extend_from_slice(&bytes[start..end])
-                })
-            };
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(start),
+                    storage.add(start),
+                    end - start,
+                );
+                place.with_mut(state, |header| header.set_len(end));
+            }
             let meta = state.installed()?;
             meta.copied = end;
             if end == bytes.len() {
@@ -679,36 +897,50 @@ pub(crate) fn copy_buffer<H: Buffer, A: Allocator>(
     Ok(Built::Progress)
 }
 
+/// One step of the binding of a value that is its header: the node read as
+/// the header's content ([`Content::read`]), a node of another kind refused
+/// by one admitted unit, then one unit of its copy ([`copy_buffer`]).
+pub(crate) fn build_buffer<'b, H: Buffer, A: Allocator>(
+    ctx: Context<'b, '_, '_, '_, H, BufferState<A::Permit>, A>,
+    a: &mut A,
+) -> ConstructResult<Building<'b, H>, A> {
+    let Some(source) = ctx
+        .node()
+        .and_then(|node| <H::Source as Content>::read(node.kind()))
+    else {
+        return rejected(a);
+    };
+    let assembly = ctx.assembly();
+    let (slot, pending) = ctx.into_acquiring();
+    let built = copy_buffer::<H, A>(source, slot, pending, a)?;
+    // SAFETY: the buffer engine reports `Done` only once every byte is
+    // copied into the header it wrote, its phase `Complete`.
+    Ok(unsafe { reported(built, assembly) })
+}
+
 // SAFETY: admission: every phase of `copy_buffer` (metadata, header, release,
 // payload allocation, each chunk) is admitted before it runs, the boundary
 // and capacity checks made before the chunk's admission. state: each phase
 // is recorded before the step returns; every phase, allocation failures
 // included, is one the Reclaim above cleans up. done: `Done` only once every
-// byte is copied, the phase `Complete`. escape: the byte vector's pointer
-// stays in the header the value owns. provenance: construction writes the
-// String header directly into its final place, through the slot's, and
-// reaches it only through that place. order: a phase it does not continue,
+// byte is copied, the phase `Complete`. escape: the storage's pointer is
+// used within the step that reads it and otherwise stays in the header the
+// value owns. provenance: construction writes the String header directly
+// into its final place, through the slot's, and reaches it only through that
+// place. order: a phase it does not continue,
 // a chunk off a boundary or beyond the reserved capacity, or a step past
 // completion or in cleanup is refused `PlanMismatch` and changes nothing; a
 // node not a text is refused by one admitted unit (`rejected`). cost:
 // `buffer_cost::<String, A::Permit>()`, the engine's own.
 unsafe impl<A: Allocator> InPlace<A> for String {
     const COST: ConstructionCost = crate::const_cost!(buffer_cost::<String, A::Permit>());
-    const WIRE: crate::bounded::decode::Options = crate::bounded::decode::Options::TEXT;
+    const WIRE: crate::bounded::decode::Options = <str as Content>::WIRE;
 
     fn build_step<'b>(
         ctx: BindingContext<'b, '_, '_, '_, Self, A>,
         a: &mut A,
     ) -> ConstructResult<Building<'b, Self>, A> {
-        let Some(Kind::Text(text)) = ctx.node().map(|n| n.kind()) else {
-            return rejected(a);
-        };
-        let assembly = ctx.assembly();
-        let (slot, pending) = ctx.into_acquiring();
-        let built = copy_buffer::<String, A>(text, slot, pending, a)?;
-        // SAFETY: the buffer engine reports `Done` only once every byte is
-        // copied into the header it wrote, its phase `Complete`.
-        Ok(unsafe { reported(built, assembly) })
+        build_buffer::<Self, A>(ctx, a)
     }
 }
 
@@ -718,26 +950,131 @@ mod tests {
     use crate::bounded::{Limits, Reservation};
 
     /// A byte buffer's cost, evaluated at run time as every buffer binding
-    /// evaluates it in constants: per byte, every byte copied, allocated,
-    /// held and retained once, and the copies' values, each copy but the
-    /// last covering at least a quantum less the three continuation bytes a
-    /// text copy backs off (61 of 64), at `ceil(64 / 61) = 2` sixty-fourths;
-    /// fixed, cleanup's header drop among its parts.
+    /// evaluates it in constants: per byte, every byte copied and erased
+    /// once, allocated, held and retained once; the copies' values, each
+    /// copy but the last covering at least a quantum less the three
+    /// continuation bytes a text copy backs off (61 of 64), at
+    /// `ceil(64 / 61) = 2` sixty-fourths; the erasures', each but the last a
+    /// whole quantum, at one; fixed, cleanup's header drop among its parts.
     #[test]
-    fn a_buffers_cost_charges_each_byte_once_and_a_copy_per_61_bytes() {
+    fn a_buffers_cost_charges_each_byte_copied_and_erased_once() {
         assert_eq!(COPIED, 61);
         let cost = buffer_cost::<String, Reservation>().expect("a buffer's cost fits in u64");
         assert_eq!(cost, <String as InPlace<Limits>>::COST);
         assert_eq!(
             cost.per_byte,
             ResourceBound {
-                values: 2,
-                bytes: 64,
+                values: 3,
+                bytes: 128,
                 allocated: 64,
                 peak: 64,
                 retained: 64,
             }
         );
-        assert_eq!(buffer_cleanup::<String>(), sized::<String>().bound());
+        assert_eq!(buffer_cleanup::<String>(0), Some(sized::<String>().bound()));
+        assert_eq!(
+            buffer_cleanup::<String>(130),
+            Unit::new(Caller, 3, 130)
+                .bound()
+                .checked_add(sized::<String>().bound()),
+            "three erasure windows, every byte once, then the drop"
+        );
+    }
+
+    /// Cleanup erases every byte copied before it frees the buffer: one
+    /// admitted window of at most a quantum per unit, newest first, the
+    /// count of units left one per window plus the drop and the releases,
+    /// each refused unit changing neither the count nor the bytes. Observed
+    /// at the buffer's own allocation, read before the drop frees it.
+    #[test]
+    fn cleanup_erases_every_byte_copied_before_freeing_the_buffer() {
+        use crate::bounded::decode::construction::reclamation::{Build, Place, with_cleanup};
+        use core::{mem::MaybeUninit, ops::ControlFlow, ptr::NonNull};
+
+        for length in [0usize, 1, 63, 64, 65, 130] {
+            let text: String = "x".repeat(length);
+            let mut policy = Limits::unlimited();
+            let mut value = MaybeUninit::<String>::uninit();
+            let mut state = BufferState::<Reservation>::INITIAL;
+            let mut pending =
+                Pending::new(policy.owner().expect("an ordinary family mints an owner"));
+            // SAFETY: the destination is uninitialized and owned by this
+            // fixture; construction and cleanup reach it only through the
+            // slot paired with its state.
+            let mut slot = unsafe {
+                Slot::new(
+                    Place::<String, Build>::root(NonNull::from(&mut value)),
+                    &mut state,
+                )
+            };
+            crate::bounded::within_steps(
+                "a byte buffer's construction",
+                16,
+                || match copy_buffer::<String, Limits>(
+                    &text,
+                    slot.reborrow(),
+                    &mut pending,
+                    &mut policy,
+                )
+                .expect("an unlimited policy builds the buffer")
+                {
+                    Built::Done => ControlFlow::Break(()),
+                    Built::Progress => ControlFlow::Continue(()),
+                },
+            );
+            assert!(pending.is_idle(), "a built buffer left credit pending");
+            let mut left = length;
+            loop {
+                let remaining = buffer_remaining(slot.custody());
+                assert_eq!(
+                    remaining,
+                    Some(if left == 0 {
+                        2
+                    } else {
+                        (left as u64).div_ceil(64) + 2
+                    })
+                );
+                policy.refuse_next();
+                assert!(matches!(
+                    with_cleanup(&mut policy, |cleanup| reclaim_buffer::<String, Limits>(
+                        slot.reborrow(),
+                        cleanup
+                    )),
+                    Err(BoundedError::Refused(_))
+                ));
+                assert_eq!(buffer_remaining(slot.custody()), remaining);
+                policy.clear_refusal();
+                if left == 0 {
+                    break;
+                }
+                with_cleanup(&mut policy, |cleanup| {
+                    reclaim_buffer::<String, Limits>(slot.reborrow(), cleanup)
+                })
+                .expect("an admitted window erases");
+                let erased = left.saturating_sub(64);
+                let (place, custody) = slot.observe().into_parts();
+                // SAFETY: the header is initialized until the drop unit,
+                // after the last window; its buffer pointer, taken from this
+                // observation, reaches the whole capacity, every byte of
+                // which below `length` is initialized (copied, then erased
+                // or not yet), and is only read.
+                let bytes = unsafe { place.get(custody) }.as_ptr();
+                for offset in 0..length {
+                    // SAFETY: as above; `offset < length <= capacity`.
+                    let byte = unsafe { bytes.add(offset).read_volatile() };
+                    assert_eq!(byte, if offset >= erased { 0 } else { b'x' });
+                }
+                left = erased;
+            }
+            for result in [Reclaimed::Progress, Reclaimed::Done] {
+                assert_eq!(
+                    with_cleanup(&mut policy, |cleanup| {
+                        reclaim_buffer::<String, Limits>(slot.reborrow(), cleanup)
+                    })
+                    .expect("the drop and the releases complete cleanup"),
+                    result
+                );
+            }
+        }
     }
 }

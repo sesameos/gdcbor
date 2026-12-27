@@ -1,12 +1,12 @@
 --- src/bounded/encoding/buckets.rs
 +++ src/bounded/encoding/buckets.rs
-@@ -380,7 +380,8 @@
-         // admitted held. A refused admission keeps the acquisition for the
-         // retry, which admits the controls alone and mints nothing; a
-         // window holding credit with no acquisition is a defect.
--        if self.window.is_none() {
+@@ -388,7 +388,8 @@
+         // acquisition minted and kept in its slot, then its controls
+         // admitted held; a window holding credit with no acquisition is a
+         // defect.
+-        if self.credit.is_none() {
 +        // Planted: every call admits a fresh window, replacing the held one.
-+        if self.window.is_none() || p.next < buckets {
++        if self.credit.is_none() || p.next < buckets {
              if self.acquisition.is_none() {
                  *self.acquisition = Some(budget.acquisition(owner).map_err(BoundedError::Refused)?);
              }

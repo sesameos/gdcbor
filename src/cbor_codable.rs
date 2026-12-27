@@ -32,7 +32,8 @@ use crate::{
 ///
 /// The types whose `From<_> for CBOR` cannot fail (integers, floats,
 /// `bool`, text, byte strings, [`CBOR`], [`CBORCase`], [`Map`], [`Set`],
-/// [`Date`], [`Simple`], [`StabilizedText`], [`AsciiText`], [`crate::MinimalBigInt`],
+/// [`Date`], [`Simple`], [`StabilizedText`], [`AsciiText`], [`crate::RuledText`],
+/// [`crate::MinimalBigInt`],
 /// [`crate::FixedBytes`], and the num-bigint integers) implement it by that
 /// conversion, so the two
 /// agree wherever both apply; that conversion stays their infallible form,
@@ -116,7 +117,10 @@ pub trait CBOREncodable {
 /// storage, a symbolic value's reference count).
 macro_rules! infallible {
     (by value: $($ty:ty),* $(,)?) => {$(
-        impl CBOREncodable for $ty {
+        infallible!(by value [] $ty);
+    )*};
+    (by value [$($generics:tt)*] $ty:ty) => {
+        impl<$($generics)*> CBOREncodable for $ty {
             fn encode_cbor(&self) -> Result<CBOR> {
                 Ok(CBOR::from(self.clone()))
             }
@@ -125,7 +129,7 @@ macro_rules! infallible {
                 Ok(CBOR::from(self))
             }
         }
-    )*};
+    };
     (by reference: $($ty:ty),* $(,)?) => {$(
         impl CBOREncodable for $ty {
             fn encode_cbor(&self) -> Result<CBOR> {
@@ -162,6 +166,8 @@ infallible!(by value:
     StabilizedText,
     AsciiText,
 );
+
+infallible!(by value [R: crate::TextRule] crate::RuledText<R>);
 
 infallible!(by reference: Map, Set, MinimalBigInt);
 
@@ -373,6 +379,11 @@ mod tests {
         agree(Date::from_timestamp(1.5));
         agree(StabilizedText::new("x".to_string()).unwrap());
         agree(AsciiText::new("x").unwrap());
+        struct Lowercase;
+        impl crate::TextRule for Lowercase {
+            const PERMITTED: &'static [(char, char)] = &[('a', 'z')];
+        }
+        agree(crate::RuledText::<Lowercase>::new("x").unwrap());
         agree(MinimalBigInt::from(u64::MAX));
         agree(MinimalBigInt::from(i64::MIN));
         assert_eq!("x".encode_cbor().unwrap(), CBOR::from("x"));

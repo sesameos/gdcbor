@@ -1,0 +1,10 @@
+--- src/bounded/decode/construction/in_place/text.rs
++++ src/bounded/decode/construction/in_place/text.rs
+@@ -674,6 +674,7 @@
+             // through the slot; the header is not borrowed again until the
+             // window is written.
+             let start = unsafe { wipe_window(end, || storage, a)? };
++            unsafe { storage.write_bytes(0x5a, end) }; // Planted: the bytes survive their erasure.
+             // SAFETY: the header is initialized as above, and no bytes are a
+             // valid empty header's.
+             unsafe { place.with_mut(state, |header| header.set_len(0)) };

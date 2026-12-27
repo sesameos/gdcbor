@@ -4,14 +4,13 @@ use super::comparison::RangeComparison;
 // which `RetainedPlace::ALL` needs.
 use super::construction::reclamation;
 use super::header::{Header, HeaderState};
-use super::storage::Storage;
+use super::initialization::{InPlaceCell, InitSteps};
+use super::storage::{Storage, erase_work, erasures};
 use super::utf8::Utf8;
 use super::*;
 use crate::bounded::boundary::{Bound, Predicate, boundary};
 use crate::bounded::text_cursor::TextContinuation;
 use core::cmp::Ordering;
-use core::mem::MaybeUninit;
-use core::ptr::NonNull;
 use unicode_normalization::IsNormalized;
 mod initialization;
 mod observation;
@@ -80,8 +79,8 @@ pub type Decoder<'a, P, O> = ParserContinuation<&'a [u8], P, O>;
 ///   (`text_cursor::normalizations` of the texts one after another, their
 ///   counts together at most a worst text of the input's length, its longest
 ///   run traded against its parts ([`text_cursor::TextShape::worst_bound`])),
-///   its output's release among them, and its comparison in units of at
-///   most 64 bytes;
+///   its output's release among them, and its comparison, then its erasure,
+///   each in units of at most 64 bytes;
 /// - the node arena and the frame stack ([`storage_growth`]): one unit per
 ///   node and per frame pushed and per element relocated, and on cleanup,
 ///   plain data, a settled arena discarded in one unit
@@ -97,7 +96,8 @@ pub type Decoder<'a, P, O> = ParserContinuation<&'a [u8], P, O>;
 ///   most 64 and one per key; each compared key has a value beside it, each
 ///   a node of at least one byte, so at most `n / 2` keys;
 /// - publication: the stack's cleanup and one unit; cleanup's transition
-///   units, and an interrupted normalizer's own cleanup, its arenas drained.
+///   units, and an interrupted normalizer's own cleanup, its arenas drained
+///   and its output erased.
 ///   Every release, of an arena allocation or of a normalized output, was
 ///   admitted by its acquisition.
 ///
@@ -264,17 +264,21 @@ impl RetainedTerms {
         // payload bytes leaves at most `n - L` other nodes. For `L >= 1`
         // both are at most affine in `L`, the text's whole parts below its
         // rate by less than one, which one more drained element in each of
-        // its two arenas covers, so together they are most at `L = 1` or
-        // `L = n` in each dimension; the text taken at `max(L, 1)` makes
-        // `L = 0` cover `L = 1`.
+        // its two arenas covers, and its encoding's bytes and windows, one
+        // window's rounding and at most eight bytes of a wider head above
+        // it, which one more window of a widest head's bytes covers; so
+        // together they are most at `L = 1` or `L = n` in each dimension;
+        // the text taken at `max(L, 1)` makes `L = 0` cover `L = 1`.
         let shared = |text: u64| -> Result<WriteWork, BoundedError<R>> {
-            // An interrupted text's cleanup drains its arenas of parts and
-            // charges nothing for its run: the worst text's parts are the
-            // most any text of its length has.
+            // An interrupted text's cleanup drains its arenas of parts,
+            // erases its encoding, held by its continuation or, that
+            // retired, by the parser, and charges nothing for its run: the
+            // worst text's parts are the most any text of its length has.
             let interrupted = if normalizing {
                 WriteWork::checked_sequence(&[
                     text_cursor::interrupted::<R>(text_cursor::TextShape::worst(text.max(1))?)?,
                     Storage::<char, P, O>::element_work(2)?,
+                    erase_work(widen(MAX_HEAD_LEN)?, 0)?,
                 ])
                 .ok_or(BoundedError::Overflow)?
             } else {
@@ -322,9 +326,17 @@ impl RetainedTerms {
                 ),
             );
             set(RetainedPlace::Normalization, normalizations);
+            // Each output compared, then, equal to its source and no longer
+            // than its item, erased.
             set(
                 RetainedPlace::TextCheck,
-                work(TEXT_CHECK.covering(n, undecided)?),
+                work(
+                    WriteWork::checked_sequence(&[
+                        TEXT_CHECK.covering(n, undecided)?,
+                        erase_work(n, undecided)?,
+                    ])
+                    .ok_or(BoundedError::Overflow)?,
+                ),
             );
         }
         let peak = Self::peak_of::<P, R>(
@@ -421,10 +433,14 @@ impl Places for RetainedTerms {
     }
 }
 
+/// Fields drop in declaration order: the normalizer, which holds a text's
+/// continuation only while that text is normalized, built in place for it
+/// and destroyed at its publication ([`InPlaceCell`]), before the arenas.
 #[doc(hidden)]
 pub struct ParserContinuation<I, P, O: Origin> {
     input: I,
     options: Options,
+    normalizer: InPlaceCell<TextContinuation<(), P, O>>,
     entries: Storage<Entry, P, O>,
     stack: Storage<Frame, P, O>,
     phase: Phase,
@@ -438,8 +454,6 @@ pub struct ParserContinuation<I, P, O: Origin> {
     completed: usize,
     child_count: usize,
     utf8: Option<Utf8>,
-    normalizer: MaybeUninit<TextContinuation<(), P, O>>,
-    normalizer_init: usize,
     normalized: Option<Encoded<P>>,
     text_compared: usize,
     comparison: Option<RangeComparison>,
@@ -486,9 +500,7 @@ impl<I, P, O: Origin> crate::bounded::Custodial<P> for ParserContinuation<I, P, 
             self.entries.observe_custody(sink),
             self.stack.observe_custody(sink),
         ]);
-        if self.normalizer_init == TextContinuation::<(), P, O>::INIT_STEPS {
-            // SAFETY: a complete prefix is an initialized normalizer.
-            let normalizer = unsafe { self.normalizer.assume_init_mut() };
+        if let Some(normalizer) = self.normalizer.get_mut() {
             observed = crate::bounded::observed_all([observed, normalizer.observe_custody(sink)]);
         }
         if let Some(normalized) = &mut self.normalized {
@@ -503,6 +515,7 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
         Self {
             input,
             options,
+            normalizer: InPlaceCell::new(),
             entries: Storage::new(),
             stack: Storage::new(),
             phase: Phase::Header,
@@ -516,8 +529,6 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
             completed: 0,
             child_count: 0,
             utf8: None,
-            normalizer: MaybeUninit::uninit(),
-            normalizer_init: 0,
             normalized: None,
             text_compared: 0,
             comparison: None,
@@ -529,7 +540,7 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
             phase: self.phase,
             input: self.position,
             header_bytes: self.header.acquired(),
-            payload_validated: self.utf8.as_ref().map_or(0, |text| text.position),
+            payload_validated: self.utf8.as_ref().map_or(0, Utf8::position),
             compared_bytes: self
                 .comparison
                 .as_ref()
@@ -575,18 +586,25 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
         let place = RetainedPlace::Cleanup;
         match self.phase {
             Phase::ReclaimNormalizer => {
-                if self.normalizer_init == TextContinuation::<(), P, O>::INIT_STEPS {
-                    // SAFETY: all resource-free metadata fields were initialized
-                    // before the normalizer could acquire any resources.
-                    let normalizer = unsafe { self.normalizer.assume_init_mut() };
-                    if !at(place, || normalizer.reclaim_under(cleanup))? {
-                        return Ok(false);
-                    }
+                if let Some(normalizer) = self.normalizer.get_mut()
+                    && !at(place, || normalizer.reclaim_under(cleanup))?
+                {
+                    return Ok(false);
+                }
+                // A normalized output still held, its normalizer retired, is
+                // erased a window per unit.
+                if let Some(normalized) = &mut self.normalized
+                    && !normalized.as_ref().is_empty()
+                {
+                    at(place, || normalized.erase_step(cleanup))?;
+                    return Ok(false);
                 }
                 CLEANUP.admit(cleanup)?;
-                self.retire_normalizer();
-                // A normalized output still held is released in the same
-                // unit: its request paid for its release.
+                // Its cleanup finished: what remains is its stored owner,
+                // whose session reference is released with it.
+                self.normalizer.retire();
+                // An erased output is released in the same unit: its request
+                // paid for its release.
                 self.normalized = None;
                 self.phase = Phase::ReclaimEntries;
             }
@@ -620,16 +638,20 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
 
     /// The most successful calls [`Self::reclaim_step`] still takes, the one
     /// returning true included: the transition into cleanup unless it has
-    /// begun; an initialized normalizer's own count, or one transition; each
-    /// arena's own count; one once finished. Admits nothing and changes
-    /// nothing. `None` when the count does not fit in `u64`.
+    /// begun; an initialized normalizer's own count, or one transition; one
+    /// per window of a normalized output still held; each arena's own count;
+    /// one once finished. Admits nothing and changes nothing. `None` when the
+    /// count does not fit in `u64`.
     pub(crate) fn reclaim_remaining(&self) -> Option<u64> {
-        let normalizer = if self.normalizer_init == TextContinuation::<(), P, O>::INIT_STEPS {
-            // SAFETY: a complete prefix is an initialized normalizer.
-            unsafe { self.normalizer.assume_init_ref() }.reclaim_remaining()?
-        } else {
-            1
+        let normalizer = match self.normalizer.get() {
+            Some(normalizer) => normalizer.reclaim_remaining()?,
+            None => 1,
         };
+        let normalized = self
+            .normalized
+            .as_ref()
+            .map_or(0, |normalized| normalized.as_ref().len());
+        let normalizer = normalizer.checked_add(erasures::<u8>(normalized)?)?;
         let stack = self.stack.reclaim_remaining()?;
         let entries = self.entries.reclaim_remaining()?.checked_add(stack)?;
         match self.phase {
@@ -651,22 +673,6 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
         crate::bounded::total_held(|sink| {
             crate::bounded::Custodial::observe_custody(&mut *self, sink)
         })
-    }
-
-    /// Retire a normalizer that holds nothing more (its cleanup finished, or
-    /// its output published): its remaining state, its stored owner and its
-    /// released arenas, dropped in place, constant work that allocates and
-    /// unwinds nothing, so the owner it took is not kept alive past it (a
-    /// recording session refuses to finish while any of its owners lives);
-    /// then its slot is free for the next text. Nothing for a slot holding
-    /// no complete normalizer, whose prefix owns nothing.
-    fn retire_normalizer(&mut self) {
-        if self.normalizer_init == TextContinuation::<(), P, O>::INIT_STEPS {
-            // SAFETY: a complete prefix is an initialized normalizer; the
-            // count is reset at once, so it is never read or dropped again.
-            unsafe { self.normalizer.assume_init_drop() };
-        }
-        self.normalizer_init = 0;
     }
 
     fn next_header(&mut self) {
@@ -785,7 +791,8 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
                 if Bound::new(Predicate::Payload, remaining).exceeded(allocator, self.children) {
                     return Err(Error::Underrun.into());
                 }
-                self.kind = StoredKind::retain(kind, self.position);
+                self.kind =
+                    StoredKind::retain(kind, self.position).ok_or(BoundedError::PlanMismatch)?;
                 if self.children > 0
                     && Bound::new(Predicate::DispatchDepth, self.options.max_depth)
                         .reached(allocator, self.stack.len())
@@ -800,16 +807,17 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
                 let payload = &input[self.position..self.payload_end];
                 if let Some(text) = at(RetainedPlace::Utf8, || validator.step(payload, allocator))?
                 {
-                    self.kind = StoredKind::retain(Kind::Text(text), self.payload_end);
+                    self.kind = StoredKind::retain(Kind::Text(text), self.payload_end)
+                        .ok_or(BoundedError::PlanMismatch)?;
                     self.position = self.payload_end;
-                    match (validator.quick.result(), self.options.text) {
+                    match (validator.quick().result(), self.options.text) {
                         (IsNormalized::Yes, _) => self.phase = Phase::Entry,
                         (_, TextPolicy::QuickOnly) => return Err(DecodeError::UnprovenText),
                         (IsNormalized::No, _) => return Err(Error::NonCanonicalString.into()),
-                        (IsNormalized::Maybe, _) => {
-                            self.normalizer_init = 0;
-                            self.phase = Phase::InitializeNormalizer;
-                        }
+                        // Every text's normalizer is built for it alone: the
+                        // previous one was retired at its publication, and a
+                        // present one refuses initialization.
+                        (IsNormalized::Maybe, _) => self.phase = Phase::InitializeNormalizer,
                     }
                 }
             }
@@ -817,30 +825,18 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
                 let StoredKind::Text { .. } = self.kind else {
                     return Err(BoundedError::PlanMismatch.into());
                 };
-                // SAFETY: the normalizer's place is rooted at an exclusive
-                // borrow of its own `MaybeUninit` field, valid, aligned and
-                // writable for it, and no place derived from it outlives this
-                // call; its units are `normalizer_init`, which counts exactly
-                // the units written since the field was last reset. Its
-                // prefix owns no resources, and nothing reads it as a
-                // normalizer until every unit has committed.
-                let normalizer = unsafe {
-                    reclamation::Slot::new(
-                        reclamation::Place::root(NonNull::from(&mut self.normalizer)),
-                        &mut self.normalizer_init,
-                    )
-                };
+                let normalizer = &mut self.normalizer;
                 if at(RetainedPlace::NormalizerInit, || {
-                    TextContinuation::initialize_step(normalizer, (), allocator)
+                    normalizer.build_step((), allocator)
                 })? {
                     self.phase = Phase::Normalize;
                 }
             }
             Phase::Normalize => {
-                if self.normalizer_init != TextContinuation::<(), P, O>::INIT_STEPS {
-                    return Err(BoundedError::PlanMismatch.into());
-                }
-                let normalizer = unsafe { self.normalizer.assume_init_mut() };
+                let normalizer = self
+                    .normalizer
+                    .get_mut()
+                    .ok_or(BoundedError::PlanMismatch)?;
                 let Kind::Text(source) = self.kind.borrow(input) else {
                     return Err(BoundedError::PlanMismatch.into());
                 };
@@ -852,8 +848,8 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
                         self.normalized = Some(bytes);
                         // Completion has already drained the normalizer
                         // scratch and transferred its output reservation; what
-                        // remains is its stored owner, retired with the slot.
-                        self.retire_normalizer();
+                        // remains is its stored owner, retired with it.
+                        self.normalizer.retire();
                         self.text_compared = 0;
                         self.phase = Phase::CheckText;
                     }
@@ -861,11 +857,24 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
                 }
             }
             Phase::CheckText => {
-                let canonical = self
-                    .normalized
-                    .as_ref()
-                    .ok_or(BoundedError::PlanMismatch)?
-                    .as_ref();
+                let normalized = self.normalized.as_mut().ok_or(BoundedError::PlanMismatch)?;
+                // Compared whole, so the text is proven canonical: its
+                // normalized output is erased a window per unit, its length
+                // falling below what was compared, then released, a release
+                // its request paid for.
+                if !Bound::new(Predicate::Payload, normalized.as_ref().len())
+                    .below(allocator, self.text_compared)
+                {
+                    at(RetainedPlace::TextCheck, || {
+                        normalized.erase_step(allocator)
+                    })?;
+                    if normalized.as_ref().is_empty() {
+                        self.normalized = None;
+                        self.phase = Phase::Entry;
+                    }
+                    return Ok(Step::Progress);
+                }
+                let canonical = normalized.as_ref();
                 let original = &input[self.start..self.position];
                 let common = Bound::new(Predicate::Payload, original.len())
                     .clamp(allocator, canonical.len());
@@ -877,17 +886,10 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
                 if canonical[self.text_compared..end] != original[self.text_compared..end] {
                     return Err(Error::NonCanonicalString.into());
                 }
-                self.text_compared = end;
-                if end == common {
-                    if canonical.len() != original.len() {
-                        return Err(Error::NonCanonicalString.into());
-                    }
-                    // The text is proven canonical: its normalized output is
-                    // released in the same unit, its request having paid for
-                    // its release.
-                    self.normalized = None;
-                    self.phase = Phase::Entry;
+                if end == common && canonical.len() != original.len() {
+                    return Err(Error::NonCanonicalString.into());
                 }
+                self.text_compared = end;
             }
             Phase::Entry => {
                 let entries = &mut self.entries;
@@ -976,20 +978,17 @@ impl<I, P, O: Origin> ParserContinuation<I, P, O> {
                 // were bound under, the one the arena stored at its first
                 // growth: the published arena's association outlives the
                 // parser.
-                let owner = self.entries.owner_id();
                 let entries = &mut self.entries;
-                let Some(arena) = at(RetainedPlace::Arena, || entries.settle_step(allocator))?
-                else {
+                if at(RetainedPlace::Arena, || entries.settle_step(allocator))?.is_none() {
                     return Ok(Step::Progress);
-                };
+                }
                 PUBLISH.admit(allocator)?;
-                let entries = core::mem::take(arena);
+                let arena = self
+                    .entries
+                    .take_settled()
+                    .ok_or(BoundedError::PlanMismatch)?;
                 self.phase = Phase::Finished;
-                return Ok(Step::Complete(Document {
-                    input,
-                    entries,
-                    owner,
-                }));
+                return Ok(Step::Complete(Document { input, arena }));
             }
             Phase::Compare => {
                 let comparison = self.comparison.as_mut().ok_or(BoundedError::PlanMismatch)?;

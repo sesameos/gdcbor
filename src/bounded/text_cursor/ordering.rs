@@ -14,7 +14,7 @@
 //! `6r` part units, linear in the run whatever its length.
 use super::*;
 use crate::bounded::boundary::{boundary, units};
-use crate::bounded::decode::construction::reclamation::Slot;
+use crate::bounded::decode::initialization::in_place;
 use crate::bounded::decode::storage::StoragePosition;
 
 /// Copying one character into the scratch the passes scatter into.
@@ -98,41 +98,32 @@ pub(super) struct Ordering<P, O: Origin> {
     counts: [u32; DIGITS],
 }
 
-impl<P, O: Origin> Ordering<P, O> {
-    pub(super) const INIT_STEPS: usize = Storage::<char, P, O>::INIT_STEPS + 6;
-
-    /// Initialize one unit of the ordering [`Self::new`] builds in `slot`,
-    /// its destination paired with its units initialized: the scratch arena,
-    /// then one scalar field per unit. Every initialized field is
-    /// resource-free until the complete ordering is used. Refused once
-    /// initialized.
-    pub(super) fn initialize_step<A: Allocator<Permit = P, Origin = O>>(
-        mut slot: Slot<'_, Self, usize>,
-        a: &mut A,
-    ) -> BoundedResult<bool, A> {
-        use crate::bounded::decode::initialization::{init_field, init_part};
-        let storage_steps = Storage::<char, P, O>::INIT_STEPS;
-        let units = *slot.custody();
-        if Bound::new(Predicate::Prefix, storage_steps).below(a, units) {
-            init_part!(slot, scratch, 0, a, |scratch| Storage::initialize_step(
-                scratch, a
-            )?);
-            return Ok(false);
+in_place! {
+    /// The scratch arena, then the scalar fields: the ordering
+    /// [`Ordering::new`] builds.
+    impl<P, O: Origin> InitSteps for Ordering<P, O> {}
+    // SAFETY: each unit is one admitted write through the slot's place, a
+    // unit of the scratch arena or one scalar field by field syntax, the
+    // count advanced by one after it; every field is resource-free until
+    // the complete ordering is used. Refused once built.
+    unsafe impl<P, O: Origin, A: Allocator<Permit = P, Origin = O>> Initialize<A>
+        for Ordering<P, O>
+    {
+        fn initialize_step((): ()) {
+            parts(scratch = ());
+            fields(
+                phase = || OrderingPhase::Copy,
+                start = || 0,
+                end = || 0,
+                pass = || 0,
+                at = || 0,
+                counts = || [0; DIGITS],
+            );
         }
-        match *slot.custody() - storage_steps {
-            0 => init_field!(slot, phase, || OrderingPhase::Copy, a)?,
-            1 => init_field!(slot, start, || 0, a)?,
-            2 => init_field!(slot, end, || 0, a)?,
-            3 => init_field!(slot, pass, || 0, a)?,
-            4 => init_field!(slot, at, || 0, a)?,
-            5 => init_field!(slot, counts, || [0; DIGITS], a)?,
-            _ => return Err(BoundedError::PlanMismatch),
-        }
-        let units = slot.custody();
-        *units += 1;
-        Ok(*units == Self::INIT_STEPS)
     }
+}
 
+impl<P, O: Origin> Ordering<P, O> {
     pub(super) const fn new() -> Self {
         Self {
             scratch: Storage::new(),
@@ -149,8 +140,8 @@ impl<P, O: Origin> Ordering<P, O> {
         self.at
     }
 
-    /// One unit of the scratch's cleanup. Its characters are plain data: a
-    /// settled scratch is discarded in one unit, whatever it holds; one
+    /// One unit of the scratch's cleanup. Its characters are payload: a
+    /// settled scratch is erased a quantum per unit; one
     /// cancelled while relocating or staging drains per element, which the
     /// bound counts. Under the cleanup capability: every unit is admitted as
     /// cleanup, and no new allocation can be requested.

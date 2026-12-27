@@ -1,0 +1,11 @@
+--- src/bounded/text_cursor.rs
++++ src/bounded/text_cursor.rs
+@@ -152,7 +152,7 @@
+             .then(|| position.ordering_state.scratch.class(payload)),
+             // Published or erased, a finished continuation's output holds
+             // nothing.
+-            output: position.emitted_bytes,
++            output: 0,
+             chars: (stage != TextCleanupStage::Finished)
+                 .then(|| position.characters.class(payload)),
+         }

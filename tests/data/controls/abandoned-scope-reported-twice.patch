@@ -1,7 +1,7 @@
 --- src/bounded/decode/construction/reclamation/owned.rs
 +++ src/bounded/decode/construction/reclamation/owned.rs
-@@ -735,9 +735,8 @@
-                 block.value.dispatch.assume_init(),
+@@ -746,9 +746,8 @@
+                     .assume_init(),
              )
          };
 -        if !sink.shared(permit) {

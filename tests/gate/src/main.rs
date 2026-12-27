@@ -4,8 +4,11 @@
 //! named on standard error), 2 for a usage or environment error.
 //!
 //! Subcommands:
-//!   evidence ROOT   every trace and tightness record the configuration must
-//!                   hold under the repository ROOT, present and current
+//!   evidence ROOT \[LAYER\]
+//!                   every trace, tightness and budget record the
+//!                   configuration must hold under the repository ROOT,
+//!                   present and current, the budgets those of LAYER (`fast`
+//!                   or `exhaustive`) alone when it is named
 //!                   (`records::evidence`), every admission-trace record's
 //!                   rows accepted by the refinement machine
 //!                   (`dcbor_refinement::parse_record`), and every normative
@@ -203,8 +206,9 @@ use dcbor_gate::reach;
 use dcbor_gate::records;
 use dcbor_gate::rows::{self, Evidence, Physical, Purpose, Row};
 use dcbor_model_bounds::{Bounds, Checker, PATH, RECORD_WITH};
+use dcbor_record::Rigor;
 
-const USAGE: &str = "usage: gate evidence ROOT | refine FILE... | current FILE | ours FILE | variants | budgets | \
+const USAGE: &str = "usage: gate evidence ROOT [fast|exhaustive] | refine FILE... | current FILE | ours FILE | variants | budgets | \
                      manifest FEATURES DIGESTS OUT | models derive ROOT PAGE LOGS | \
                      models evidence ROOT PAGE LOGS | \
                      models control ROOT LOGS NAME CHECKER | \
@@ -873,9 +877,23 @@ fn run(arguments: &[&str], configuration: &str) -> Result<ExitCode, Broken> {
     match arguments {
         // The repository's static evidence facts: every record present and
         // current, and every normative target compiling in its data.
-        ["evidence", root] => {
+        ["evidence", root, layer @ ..] if layer.len() <= 1 => {
             let root = Path::new(root);
-            let mut faults = records::evidence(root, configuration);
+            let layers = match layer.first() {
+                None => Rigor::ALL.to_vec(),
+                Some(name) => vec![
+                    Rigor::ALL
+                        .into_iter()
+                        .find(|layer| layer.name() == *name)
+                        .ok_or_else(|| {
+                            Broken(format!(
+                                "no layer {name}; the layers are {:?}",
+                                Rigor::ALL.map(Rigor::name)
+                            ))
+                        })?,
+                ],
+            };
+            let mut faults = records::evidence(root, &layers, configuration);
             faults.extend(refinement_faults(&trace_records(root)?)?);
             faults.extend(rows::normative_faults(root));
             Ok(verdict(&faults))

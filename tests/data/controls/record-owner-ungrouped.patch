@@ -1,10 +1,10 @@
 --- src/bounded/decode/construction/reclamation.rs
 +++ src/bounded/decode/construction/reclamation.rs
-@@ -1726,7 +1726,7 @@
+@@ -1799,7 +1799,7 @@
          // holder of the record exists and never again; the permit is only
          // read, and the payload is read through its slot observed.
          unsafe {
--            sink.begin(Some((*block.as_ptr()).value.owner.assume_init()));
+-            sink.begin(Some((*Held::value_of(block.as_ptr())).owner.assume_init()));
 +            sink.begin(None);
              // Its block's permit under its actual holder's stage, read from
              // the header the holder transitions write.

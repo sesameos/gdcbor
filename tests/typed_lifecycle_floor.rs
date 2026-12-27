@@ -69,6 +69,7 @@ unsafe impl<A: Allocator> InPlace<A> for Probe {
             unit(std::mem::size_of::<usize>()).checked_add(unit(0))
         ))
     ));
+    const WIRE: dcbor::bounded::decode::Options = dcbor::bounded::decode::Options::SCALAR;
 
     /// A third-party binding admits its own construction through the one
     /// route ([`admit`]), as `InPlace` documents.
@@ -124,6 +125,7 @@ unsafe impl<A: Allocator> InPlace<A> for Probe {
 // SAFETY: the payload owns only plain bytes. Invalidate the initialized prefix
 // in admitted units, without invoking its deliberately instrumented Drop.
 unsafe impl<A: Allocator> Reclaim<A> for Probe {
+    const DISPATCH_DEPTH: usize = 1;
     type State = ProbeState;
     const INITIAL: ProbeState = ProbeState {
         started: false,

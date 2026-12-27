@@ -1,11 +1,13 @@
 --- tests/resumable/native_heap.rs
 +++ tests/resumable/native_heap.rs
-@@ -1206,2 +1206,4 @@
+@@ -1193,2 +1193,4 @@
          // still held, before its output or itself can settle anything.
 +        let mut between = between;
 +        let mut captured = false;
          let mut last = None;
-@@ -1217,1 +1219,8 @@
+@@ -1202,5 +1204,12 @@
+                     normalize_turns(&source),
+                     Retirement::Released,
 -                    |m, encoder| last = Some((m.credits(), encoder.held_credit())),
 +                    |m, encoder| {
 +                        // Planted: begin the delta after credit is already held.
@@ -15,3 +17,5 @@
 +                        }
 +                        last = Some((m.credits(), encoder.held_credit()));
 +                    },
+                     |_| (),
+                 )

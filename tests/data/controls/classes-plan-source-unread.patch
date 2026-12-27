@@ -1,8 +1,8 @@
---- src/bounded/encoding.rs
-+++ src/bounded/encoding.rs
-@@ -4129,7 +4129,7 @@
-                 PlanPhase::Done => PlanStage::Done,
-             }),
+--- src/bounded/encoding/owned/task.rs
++++ src/bounded/encoding/owned/task.rs
+@@ -87,7 +87,7 @@
+         PlanClass {
+             record: self.phase.map(PlanStage::from),
              preparation: self.preparation.as_ref().map(Position::class),
 -            source: self.source.as_ref().map(ConstructDetail::class::<D, S>),
 +            source: None,

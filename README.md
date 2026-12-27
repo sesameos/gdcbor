@@ -60,15 +60,18 @@ dependency override does not replace compiled std. The custom standard-library d
 supplies that library; qualification results must identify the fork revision and patch used.
 
 Every bounded encoding runs on one engine, `bounded::encoding::Preparation`, over a value's
-`bounded::Schema`. `bounded::encode` walks the value's shape (`encoding::Shape::of`), prepares its
-plan in an arena capped at the walked extent and a widest head per map, and publishes that arena in
-place as the encoding (`Prepared::publish`): nothing is allocated or copied for the output.
-`bounded::prepare` stops at the plan; `Prepared::encode_into` writes it into a caller's exactly
-sized slice. `Prepared::encode_owned(&mut policy)` writes it into storage of its own: the storage's
-release is admitted first, the storage is then requested from the writing policy at exactly the
-encoding's length and its permit published with the bytes, and only then is the write admitted.
-`encoding::owned_emit_bound` bounds `encode_owned`, and `bounded::encode_bound` bounds the whole of
-`encode` from the walked shape.
+`bounded::Schema`. Each preparation traverses the value twice through the same retained arenas: its
+measurement pass counts the value's shape (`encoding::Shape`) without writing a byte, then its plan
+pass prepares the plan in an arena capped at the measured extent and a widest head per map, within
+the steps the measured shape's bound allows. `encoding::Shape::of` runs the measurement alone.
+`bounded::encode` publishes the plan's arena in place as the encoding (`Prepared::publish`): nothing
+is allocated or copied for the output. `bounded::prepare` stops at the plan; `Prepared::encode_into`
+writes it into a caller's exactly sized slice. `Prepared::encode_owned(&mut policy)` writes it into
+storage of its own: the storage's release is admitted first, the storage is then requested from the
+writing policy at exactly the encoding's length and its permit published with the bytes, and only
+then is the write admitted. `encoding::owned_emit_bound` bounds `encode_owned`,
+`encoding::measure_bound` bounds `Shape::of`, `encoding::prepare_bound` bounds both passes of a
+preparation, and `bounded::encode_bound` bounds the whole of `encode`, each from the measured shape.
 
 With the `derive` feature, `CBORBoundedEncodable` generates the `Schema`. Named structs use
 canonical integer-key maps; absent optional fields are omitted. A derived map's head carries its
@@ -97,10 +100,10 @@ instruction (`Instruction::Entry`, inspecting nothing), or hands the engine a cu
 buckets only the engine inspects. `encoding::buckets::Buckets` is sealed: implemented for std's
 `HashMap` on the forked standard library and hashbrown's `HashMap` and `HashTable`, whose bucket
 accessors are this crate's own forks'. The preparation borrow must preserve the representation
-throughout traversal: a source answering differently when prepared than when its shape was walked is
-refused at the arena's cap. A counted unordered map (`Instruction::CountedUnorderedMap`) must
-declare the number of entries its source holds: the map ends once that many are yielded, and one
-ending before its count is refused.
+throughout traversal: a source answering differently in the plan pass than in the measurement is
+refused at the arena's cap or at the measured shape's step bound. A counted unordered map
+(`Instruction::CountedUnorderedMap`) must declare the number of entries its source holds: the map
+ends once that many are yielded, and one ending before its count is refused.
 
 Prepared plans retain canonical bytes with map-header gap metadata; only a map whose count is
 unknown at its start holds a gap. Finalizing a gap's header does not shift the payload. Dynamic-map
@@ -117,23 +120,22 @@ canonical order, so its entries are checked in one pass over adjacent keys inste
 `BTreeMap`'s entries are ordered by their prepared key bytes.
 
 With `hashbrown` enabled, `Preparation` accepts a borrowed `hashbrown::HashTable<(K, V)>` from
-hashbrown 0.17 whose keys and values implement `Schema`. `bounded::encoding::maps::MapPreparation`
-is an alias for that same engine. A table's buckets are enumerated by the engine's one bucket
-traversal (`encoding::buckets::BucketCursor`), which the shape walk and the preparation both drive:
-each window of 64 index-aligned bucket controls, the table's last shorter, is admitted once before
-it is inspected, its credit spent index by index across refusals, and each call stops at the first
-entry, found a control group at a time (`next_full_bucket` in the pinned hashbrown and the forked
-standard library); the charge is by bucket index on every target, never by control group. A map ends
-once its declared entries are yielded, so no bucket after its last entry is scanned and the rest of
-its window's credit is forfeited, never refunded. Keys and values are prepared through retained
-schema operations, then flat entry descriptors are merge-ordered by canonical key bytes. Key
-comparisons use the decoder's retained comparison primitive, examining at most 64 byte pairs per
-turn. Equal keys are rejected during merging. Merge scratch holds only the shorter run, and
-descriptor moves are admitted separately from comparisons. Every dynamic map, the root's included,
-is permuted into canonical order in the plan's own bytes, so the plan is the encoding but for its
-header gaps. Descriptors stay with the preparation; the `Prepared` plan holds only its bytes and gap
-records. Emission takes `O(B / 64 + g)` steps for `B` bytes and `g` header gaps, including partial
-chunks, without allocation; publication in place takes the same steps and releases the gap records.
+hashbrown 0.17 whose keys and values implement `Schema`. A table's buckets are enumerated by the engine's one bucket
+traversal (`encoding::buckets::BucketEnumeration`), which both passes of the preparation drive: each
+window of 64 index-aligned bucket controls, the table's last shorter, is admitted once before it is
+inspected, its credit spent index by index across refusals, and each call stops at the first entry,
+found a control group at a time (`next_full_bucket` in the pinned hashbrown and the forked standard
+library); the charge is by bucket index on every target, never by control group. A map ends once its
+declared entries are yielded, so no bucket after its last entry is scanned and the rest of its
+window's credit is forfeited, never refunded. Keys and values are prepared through retained schema
+operations, then flat entry descriptors are merge-ordered by canonical key bytes. Key comparisons
+use the decoder's retained comparison primitive, examining at most 64 byte pairs per turn. Equal
+keys are rejected during merging. Merge scratch holds only the shorter run, and descriptor moves are
+admitted separately from comparisons. Every dynamic map, the root's included, is permuted into
+canonical order in the plan's own bytes, so the plan is the encoding but for its header gaps.
+Descriptors stay with the preparation; the `Prepared` plan holds only its bytes and gap records.
+Emission takes `O(B / 64 + g)` steps for `B` bytes and `g` header gaps, including partial chunks,
+without allocation; publication in place takes the same steps and releases the gap records.
 
 The table interface is bucket-indexed: this path does not use `HashMap::iter` or estimate sparse
 scans from insertion capacity. Table construction is a separate caller operation.
@@ -262,11 +264,11 @@ the engine's ownership transfer, which admits the typed write, moves the value, 
 session `Published`, so a source is never read or reclaimed twice.
 
 Synchronous child dispatch has a separate, pre-allocation depth limit of 64.
-`Reclaim::DISPATCH_DEPTH` describes the maximum construction or cleanup call chain; containers and
-derives compose child bounds with saturating arithmetic. The owner rejects an excessive bound before
-reserving or allocating a record. Custom unsafe bindings must declare their actual bound, including
-helper and child dispatch; the leaf default is valid only without child delegation. This limit is
-independent of the parser's input nesting limit.
+`Reclaim::DISPATCH_DEPTH` is the deepest chain of dispatches construction or cleanup makes: 1 for a
+leaf, one more than its deepest child's for a container or a derived type. Every binding states its
+own; there is no default. A root past the limit fails to compile where it is used, and a binding that
+dispatches past its declaration is refused at that dispatch. This limit is independent of the
+parser's input nesting limit.
 
 Every binding also declares `Reclaim::remaining`: the most successful cleanup calls its state can
 still take, the one returning `Done` included, read like an observation. The scope holds each queued
@@ -305,8 +307,9 @@ same source (`DCBOR_REACH_DIR`), checked before anything runs, and `MIRI_LOG_DIR
 log directory; it lists every selection line before running any, and publishes each test's outcome
 per aliasing model and build domain in `results.tsv`.
 
-`run_tests.sh` runs the stable feature matrix; its exhaustive mode also checks the fast
-feature-selection assumptions. [tests/BOUNDED.md](tests/BOUNDED.md) documents the selection and
+`run_tests.sh` takes one category: `--short`, focused qualification of one feature selection;
+`--long`, the stable feature matrix, whose exhaustive mode also checks the fast feature-selection
+assumptions; or `--red`, the planted defects each test must refuse. Without one it runs nothing. [tests/BOUNDED.md](tests/BOUNDED.md) documents the selection and
 mutation-effectiveness gate. [tests/data/README.md](tests/data/README.md) documents checked
 recording, configuration identities, complete variant inventories and matrix cost ratchets.
 
