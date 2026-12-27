@@ -23,6 +23,7 @@ use super::vector::{
 use super::*;
 use crate::bounded::decode::construction::reclamation::{Custody, Mode, Peek, Place};
 use crate::bounded::encoding::{Instruction, Schema, TransferableSchema};
+use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::ptr::addr_of_mut;
 

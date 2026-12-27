@@ -48,49 +48,6 @@ impl Schema for Fields {
     }
 }
 
-/// A field map with one field, `0`, holding its value.
-pub(super) struct Wrap(pub(super) Box<dyn Schema>);
-
-impl Schema for Wrap {
-    fn instruction(&self, index: usize) -> Instruction<'_> {
-        match index {
-            0 => Instruction::Map,
-            1 => Instruction::Field(0, Some(self.0.as_ref())),
-            _ => Instruction::End,
-        }
-    }
-}
-
-/// An array of two values.
-pub(super) struct Pair<A, B>(pub(super) A, pub(super) B);
-
-impl<A: Schema, B: Schema> Schema for Pair<A, B> {
-    fn instruction(&self, index: usize) -> Instruction<'_> {
-        match index {
-            0 => Instruction::Head(MajorType::Array, Argument::Shortest(2)),
-            1 => Instruction::Child(&self.0),
-            2 => Instruction::Child(&self.1),
-            _ => Instruction::End,
-        }
-    }
-}
-
-/// A byte string of its bytes.
-pub(super) struct Raw(pub(super) Vec<u8>);
-
-impl Schema for Raw {
-    fn instruction(&self, index: usize) -> Instruction<'_> {
-        match index {
-            0 => Instruction::Head(
-                MajorType::ByteString,
-                Argument::Shortest(self.0.len() as u64),
-            ),
-            1 => Instruction::Bytes(&self.0),
-            _ => Instruction::End,
-        }
-    }
-}
-
 /// An integer whose source inspects as many values before its head.
 pub(super) struct Inspected(pub(super) u64);
 
@@ -105,9 +62,12 @@ impl Schema for Inspected {
 }
 
 /// An unordered map of its pairs drawn by an entry cursor, one entry per
-/// transition, as an ordered tree's stepped cursor yields them.
+/// transition, as an ordered tree's stepped cursor yields them. The
+/// attribution tests' alone, which run under `std`.
+#[cfg(feature = "std")]
 pub(super) struct Stepped<V>(pub(super) Vec<(u64, V)>);
 
+#[cfg(feature = "std")]
 impl<V: Schema> Schema for Stepped<V> {
     fn instruction(&self, index: usize) -> Instruction<'_> {
         match index {
@@ -122,6 +82,7 @@ impl<V: Schema> Schema for Stepped<V> {
 // back. self-reference: the cursor refers to nothing. transfer: never
 // reachable from a `TransferableSchema`. moves: an index advanced by one,
 // no node moves.
+#[cfg(feature = "std")]
 unsafe impl<V: Schema> Entries for Stepped<V> {
     fn start(&self, slot: &mut CursorSlot) {
         slot.put(0usize);

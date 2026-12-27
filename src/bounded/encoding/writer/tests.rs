@@ -2,7 +2,11 @@
 //! owned write and publication in place, over one segment routine.
 import_stdlib!();
 
-use super::{EmitPlace, EmitTerms, emit_bound, encoded_released, owned_emit_bound, publish_bound};
+#[cfg(feature = "std")]
+use super::EmitPlace;
+use super::{EmitTerms, emit_bound, encoded_released, owned_emit_bound, publish_bound};
+#[cfg(feature = "std")]
+use crate::bounded::Place;
 use crate::bounded::encoding::fixtures::{Empty, Pairs};
 use crate::bounded::encoding::schema::{Instruction, Schema};
 use crate::bounded::encoding::shape::Shape;
@@ -10,8 +14,8 @@ use crate::bounded::encoding::{Preparation, Prepared, prepare_bound};
 #[cfg(feature = "std")]
 use crate::bounded::places::{self, Factor, Ledgered, Run, STORAGE, WORK};
 use crate::bounded::{
-    Allocator, Argument, BoundedError, Encoded, Family, Limits, MajorType, Place, Places,
-    Reservation, Step, within,
+    Allocator, Argument, BoundedError, Encoded, Family, Limits, MajorType, Places, Reservation,
+    Step, within,
 };
 use core::ops::ControlFlow;
 

@@ -3,16 +3,59 @@
 //! scratch's retained growth.
 use super::{Cancel, ledgered, permuted_map, relocates, run, witness};
 use crate::bounded::decode::construction::stable::Held;
-use crate::bounded::encoding::fixtures::{Empty, Fields, Pair, Pairs, Raw, Stepped, Wrap};
+use crate::bounded::encoding::fixtures::{Empty, Fields, Pairs, Stepped};
 use crate::bounded::encoding::maps::order;
 use crate::bounded::encoding::preparation::tests::shape::discovery_cases;
-use crate::bounded::encoding::schema::Schema;
+use crate::bounded::encoding::schema::{Instruction, Schema};
 use crate::bounded::encoding::shape::{Shape, discovery_bound};
 use crate::bounded::encoding::units::PreparationPlace;
 use crate::bounded::places::{self, Ledgered};
 use crate::bounded::tests::Generator;
-use crate::bounded::{Limits, Owned, Place};
+use crate::bounded::{Argument, Limits, MajorType, Owned, Place};
 use dcbor_record::capabilities::Requirement;
+
+/// A field map with one field, `0`, holding its value.
+struct Wrap(Box<dyn Schema>);
+
+impl Schema for Wrap {
+    fn instruction(&self, index: usize) -> Instruction<'_> {
+        match index {
+            0 => Instruction::Map,
+            1 => Instruction::Field(0, Some(self.0.as_ref())),
+            _ => Instruction::End,
+        }
+    }
+}
+
+/// An array of two values.
+struct Pair<A, B>(A, B);
+
+impl<A: Schema, B: Schema> Schema for Pair<A, B> {
+    fn instruction(&self, index: usize) -> Instruction<'_> {
+        match index {
+            0 => Instruction::Head(MajorType::Array, Argument::Shortest(2)),
+            1 => Instruction::Child(&self.0),
+            2 => Instruction::Child(&self.1),
+            _ => Instruction::End,
+        }
+    }
+}
+
+/// A byte string of its bytes.
+struct Raw(Vec<u8>);
+
+impl Schema for Raw {
+    fn instruction(&self, index: usize) -> Instruction<'_> {
+        match index {
+            0 => Instruction::Head(
+                MajorType::ByteString,
+                Argument::Shortest(self.0.len() as u64),
+            ),
+            1 => Instruction::Bytes(&self.0),
+            _ => Instruction::End,
+        }
+    }
+}
 
 /// A generated source nested at most `depth` deep: integers, texts, bytes,
 /// field maps with no field, arrays, unordered maps with their entries in
