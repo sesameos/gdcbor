@@ -1,0 +1,10 @@
+--- src/bounded/governance.rs
++++ src/bounded/governance.rs
+@@ -240,5 +240,6 @@
+         match &self.scope {
+             Scope::Group(group) => group.notify(),
+-            Scope::Operation(operation) => operation.group.notify(),
++            // Planted: a waiting operation's own cancellation never reported.
++            Scope::Operation(_) => {}
+         }
+     }

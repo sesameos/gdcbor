@@ -16,8 +16,11 @@ use super::Allocator;
 /// it names each as `label:` (`tests/unsafe_census.rs`, `UNSAFE_TRAITS`,
 /// which lists every implementation):
 ///
-/// - *terminal*: `terminal` and dropping its result neither allocate nor
-///   unwind.
+/// - *terminal*: `terminal` neither allocates nor unwinds, and neither does
+///   dropping its result while `permit` lives. A drain borrows the permit for
+///   its whole run, past the policy's drop, so whatever the permit owns, a
+///   caller's code included, is never released by that drop. The argument
+///   rests on this ownership, never on what a caller was asked not to do.
 /// - *traverse*: the returned policy's `traverse` and `reclaim` always
 ///   succeed, do bounded allocation-free work, and never unwind.
 /// - *allocate*: the returned policy's `allocate` allocates nothing:

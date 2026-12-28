@@ -1609,7 +1609,7 @@ The schema controls plant defects of what a type declares of the wire it accepts
 - `fixed-length-unchecked.patch` makes the same binding accept a byte string longer than its type's,
   copying the first `N` bytes. The symbolic decoder still refuses it:
   `a_fixed_byte_string_is_certified_its_transitions_legal_and_within_its_cost` must fail at the
-  empty type with "FixedBytes<0, dcbor::ruled_text::AnyBytes> was built from".
+  empty type with "FixedBytes<0> was built from".
 - `fixed-rule-unchecked.patch` copies each window of a fixed-length byte string without its rule
   (`in_place/fixed_bytes.rs`, `build_step`), so bytes the rule refuses are built:
   `a_fixed_byte_strings_rule_is_checked_in_the_units_that_copy_it` must fail with "Nonzero> was
@@ -1680,6 +1680,17 @@ registry names each exact instantiated test:
   uncounted on the group".
 - `governor-terminal-operation-uncounted.patch` admits them without counting them on the operation:
   the same test must fail with "terminal cleanup went uncounted on the operation".
+- `governor-release-notified-early.patch` calls the group's notification before a dropped permit's
+  bytes leave the live totals (`GovernedPermit::drop`), so a waiter resumed by it finds nothing
+  released: `a_change_is_notified_once_it_can_be_observed` must fail with "a release was notified
+  before its totals".
+- `governor-cancellation-unnotified.patch` reports a group's cancellation but not an operation's
+  (`Cancellation::cancel`), so a waiting operation sleeps through its own: the same test must fail
+  with "a cancellation was not notified".
+- `governor-inspected-rewrapped.patch` encodes an inspected item as a byte string holding its bytes,
+  not as the item itself (`governance/codec.rs`, `Schema` for `Inspected`):
+  `an_inspected_message_is_forwarded_as_its_own_bytes` (`tests/governed_inspection.rs`) must fail
+  with "the envelope does not hold the message's own bytes".
 - `governor-group-cancellation-unobserved.patch` reads only the operation's own cancellation
   (`Operation::cancelled`): `a_cancellation_is_sticky_and_spares_cleanup` must fail with "a group
   cancellation was not observed".

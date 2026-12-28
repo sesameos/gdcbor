@@ -1,0 +1,14 @@
+--- src/bounded/governance.rs
++++ src/bounded/governance.rs
+@@ -534,7 +534,8 @@
+     fn drop(&mut self) {
++        // Planted: the change reported before it is made.
++        if self.bytes != 0 {
++            self.operation.group.notify();
++        }
+         self.operation.storage.release(self.bytes);
+         self.operation.group.storage.release(self.bytes);
+-        if self.bytes != 0 {
+-            self.operation.group.notify();
+-        }
+     }

@@ -47,6 +47,31 @@ pub struct Tagged<T> {
     pub value: T,
 }
 
+/// Borrowed bytes encoded as a CBOR byte string, copied nowhere first: the
+/// parts of a transcript a caller hashes or signs over bytes it stores. A
+/// plain `&[u8]` is a sequence, and encodes as an array of integers.
+///
+/// ```
+/// use dcbor::bounded::{Ceilings, encoding::ByteSlice, governance::Governor};
+/// let governor = Governor::new(Ceilings::UNLIMITED);
+/// let stored = [1u8, 2];
+/// let encoded = governor
+///     .encode(&ByteSlice(&stored), Ceilings::UNLIMITED)
+///     .unwrap();
+/// assert_eq!(encoded.as_ref(), [0x42, 1, 2]);
+/// ```
+#[derive(Clone, Copy)]
+pub struct ByteSlice<'a>(pub &'a [u8]);
+
+/// The length alone: the bytes may be secret.
+impl core::fmt::Debug for ByteSlice<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ByteSlice")
+            .field("len", &self.0.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// The instruction at `index` of a hash table of `len` entries: its counted
 /// head, then the table itself, whose buckets the engine enumerates
 /// ([`buckets::BucketCursor`]), each window admitted before it is
@@ -354,6 +379,11 @@ impl Schema for ByteString {
         byte_string(self.data(), index)
     }
 }
+impl Schema for ByteSlice<'_> {
+    fn instruction(&self, index: usize) -> Instruction<'_> {
+        byte_string(self.0, index)
+    }
+}
 impl<T: Schema> Schema for [T] {
     fn instruction(&self, index: usize) -> Instruction<'_> {
         if index == 0 {
@@ -427,6 +457,10 @@ impl<T: Schema> Schema for Tagged<T> {
     }
 }
 
+// SAFETY: references: a head, then the bytes it borrows, immutable for the
+// whole retention. cursors: none, no instruction is `Entries`. recursion:
+// none, no instruction is a child.
+unsafe impl TransferableSchema for ByteSlice<'_> {}
 // SAFETY: references: a head, then a child reference to each element the
 // slice holds immutably while retained. cursors: none of its own.
 // recursion: every element is `T: TransferableSchema`.

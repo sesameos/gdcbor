@@ -75,6 +75,8 @@ pub enum Recovery {
     /// Resume the same operation in a later turn.
     NextTurn,
     /// Resume once held storage is released elsewhere; nothing promises it.
+    /// A governed group can report each release
+    /// ([`Governor::notifying`](crate::bounded::governance::Governor::notifying)).
     CapacityRelease,
     /// No later step admits it: cancel and reclaim.
     Stop,
@@ -2188,9 +2190,11 @@ impl Origin for Family {
     }
 }
 
-// SAFETY: terminal: constructing this policy only clones an existing Arc,
-// which allocates nothing and never unwinds, and its fields have
-// allocation-free, non-unwinding drops. traverse: terminal admissions,
+// SAFETY: terminal: constructing this policy only clones the permit's Arc,
+// which allocates nothing and never unwinds. While the permit lives it holds
+// the same counters, so dropping the policy only lowers a count: the counters
+// and their release observer, a caller's code, are never dropped by it.
+// traverse: terminal admissions,
 // through `traverse` and `reclaim` alike, bypass the policy's limits and
 // counters and never refuse work; recording a
 // boundary is one relaxed `fetch_or` on the shared counters, a credit event

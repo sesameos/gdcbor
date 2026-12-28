@@ -44,11 +44,18 @@
 //! drop releases its bytes from both live totals, on any thread. It is two
 //! words, within [`super::PERMIT_BYTES`].
 //!
+//! A group may report each release and cancellation
+//! ([`Governor::notifying`]), so a scheduler waits for live storage without
+//! polling. It reports that something changed and to no one in particular:
+//! who waits, in what order, and what wakes them are the scheduler's.
+//!
 //! The family records nothing: its credit origin is `()`, every identity it
 //! mints is unobserved, and it performs only for ordinary owners.
 extern crate alloc;
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 
+use super::decode::construction::reclamation::AbortOnUnwind;
 use super::policy::{Authority, Ceilings, Count, LimitRefusal, Planned, Storage, TURN};
 use super::{
     Acquisition, Allocator, Budget, Effect, Hold, Identity, Owner, Performer, RecordStage,
@@ -83,6 +90,23 @@ struct Group {
     storage: Storage,
     /// Every operation of the group cancelled: set once, never cleared.
     cancelled: AtomicBool,
+    /// Called once what a suspended operation may wait for has changed
+    /// ([`Governor::notifying`]): fixed when the group is made.
+    changed: Option<Changed>,
+}
+
+/// A group's notification ([`Governor::notifying`]).
+type Changed = Box<dyn Fn() + Send + Sync>;
+
+/// The last handle of a group may be a permit's, released where nothing may
+/// unwind: a notification whose captured values unwind as they are dropped
+/// aborts the process.
+impl Drop for Group {
+    fn drop(&mut self) {
+        let guard = AbortOnUnwind;
+        drop(self.changed.take());
+        core::mem::forget(guard);
+    }
 }
 
 /// `work` counted in a pair of [`Count`]s, its values and its bytes, never
@@ -140,6 +164,17 @@ impl Group {
     fn reclaim(&self, work: WriteWork) {
         count(&self.cleanup_values, &self.cleanup_bytes, work);
     }
+
+    /// Report a change made before this call. Runs inside cleanup steps and
+    /// terminal drains, which must not unwind: a notification that does
+    /// aborts the process.
+    fn notify(&self) {
+        if let Some(changed) = &self.changed {
+            let guard = AbortOnUnwind;
+            changed();
+            core::mem::forget(guard);
+        }
+    }
 }
 
 /// The counters one operation's permits share: its live storage, its
@@ -190,8 +225,9 @@ enum Scope {
 /// or every operation of a group ([`Governor::cancellation`]), from any
 /// thread. Sticky: once cancelled, every later foreground admission of what
 /// it cancels is refused [`LimitRefusal::Cancelled`], which stops; cleanup is
-/// never refused for it. One atomic store, allocation-free and
-/// non-unwinding. A handle: clones cancel the same scope.
+/// never refused for it. One atomic store, then the group's notification if
+/// it has one ([`Governor::notifying`]). A handle: clones cancel the same
+/// scope.
 #[derive(Clone)]
 pub struct Cancellation {
     scope: Scope,
@@ -201,6 +237,10 @@ impl Cancellation {
     /// Cancel, for good.
     pub fn cancel(&self) {
         self.flag().store(true, Ordering::Release);
+        match &self.scope {
+            Scope::Group(group) => group.notify(),
+            Scope::Operation(operation) => operation.group.notify(),
+        }
     }
 
     /// Whether this scope was cancelled.
@@ -295,6 +335,53 @@ impl Governor {
     /// A group under `ceilings`, nothing admitted. The one allocation of
     /// the group's shared state belongs to its setup.
     pub fn new(ceilings: Ceilings) -> Self {
+        Self::with(ceilings, None)
+    }
+
+    /// A group under `ceilings` that calls `changed` when an operation
+    /// suspended for live storage may resume: after a permit has released its
+    /// bytes from its operation's and the group's live totals, and after a
+    /// cancellation of the group or of one of its operations. The caller's
+    /// scheduler needs no polling to wait for
+    /// [`super::Recovery::CapacityRelease`]:
+    ///
+    /// 1. register for the notification;
+    /// 2. resume the operation;
+    /// 3. wait only if that resume was refused [`LimitRefusal::Storage`].
+    ///
+    /// A release between the refusal and the wait is then never missed,
+    /// provided registering and notifying synchronize, as taking one lock in
+    /// both does. A notification promises nothing: other operations may take
+    /// what was released, and the resume decides. A deadline is not notified:
+    /// a waiting caller holds its own.
+    ///
+    /// `changed` is called on whatever thread releases or cancels, inside
+    /// cleanup and destructors, once per release of a permit that holds
+    /// bytes, and dropped with the group's last handle. Neither should block,
+    /// allocate, wait for the group or release its results: a release nested
+    /// in another's cleanup drains on the same stack. That is a matter of
+    /// latency and stack depth, never of soundness, which rests on nothing
+    /// the caller does. If either unwinds, the process aborts.
+    ///
+    /// ```
+    /// use dcbor::bounded::{Ceilings, governance::Governor};
+    /// use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+    ///
+    /// let releases = Arc::new(AtomicU64::new(0));
+    /// let counted = releases.clone();
+    /// let governor = Governor::notifying(Ceilings::UNLIMITED, move || {
+    ///     counted.fetch_add(1, Ordering::Relaxed);
+    /// });
+    /// let encoded = governor.encode("held", Ceilings::UNLIMITED).unwrap();
+    /// let before = releases.load(Ordering::Relaxed);
+    /// drop(encoded);
+    /// assert!(releases.load(Ordering::Relaxed) > before);
+    /// ```
+    pub fn notifying(ceilings: Ceilings, changed: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::with(ceilings, Some(Box::new(changed)))
+    }
+
+    fn with(ceilings: Ceilings, changed: Option<Changed>) -> Self {
         Self {
             group: Arc::new(Group {
                 ceilings,
@@ -306,6 +393,7 @@ impl Governor {
                 cleanup_bytes: Count::default(),
                 storage: Storage::default(),
                 cancelled: AtomicBool::new(false),
+                changed,
             }),
         }
     }
@@ -444,10 +532,14 @@ impl Drop for GovernedPermit {
     /// One release from each level's storage,
     /// allocation-free. Each was raised by these bytes, kept, before the
     /// permit existed ([`OperationBudget::allocate`]), and a permit's bytes
-    /// never change, so neither release panics.
+    /// never change, so neither release panics. Then, if it held any, the
+    /// group's notification: both totals already hold the release.
     fn drop(&mut self) {
         self.operation.storage.release(self.bytes);
         self.operation.group.storage.release(self.bytes);
+        if self.bytes != 0 {
+            self.operation.group.notify();
+        }
     }
 }
 
@@ -729,16 +821,18 @@ impl Allocator for OperationBudget {
     }
 }
 
-// SAFETY: terminal: constructing this policy only clones an existing Arc and
-// builds an authority of constants, allocating nothing and never unwinding,
-// and its fields' drops are allocation-free and non-unwinding. traverse: a
-// terminal policy's `traverse` and `reclaim` always succeed, counting each
-// unit by four wait-free `fetch_add`s and at most four flag stores
-// (`Operation::count_terminal`, `Count`), a fixed number of instructions
-// whatever other threads do, allocation-free and non-unwinding. allocate: a
-// terminal policy refuses every request, allocating nothing. borrow: the
-// policy holds its own clone of the permit's counters, never a reference to
-// `permit`.
+// SAFETY: terminal: constructing this policy only clones the permit's Arc and
+// builds an authority of constants, allocating nothing and never unwinding.
+// While the permit lives it holds the same operation, which holds the group,
+// so dropping the policy only lowers a count: neither is freed, and the
+// group's notification, a caller's code, is never dropped by it.
+// traverse: a terminal policy's `traverse` and `reclaim` always succeed,
+// counting each unit by four wait-free `fetch_add`s and at most four flag
+// stores (`Operation::count_terminal`, `Count`), a fixed number of
+// instructions whatever other threads do, allocation-free and non-unwinding.
+// allocate: a terminal policy refuses every request, allocating nothing.
+// borrow: the policy holds its own clone of the permit's counters, never a
+// reference to `permit`.
 unsafe impl super::TerminalAllocator for OperationBudget {
     fn terminal(permit: &GovernedPermit) -> Self {
         Self {
@@ -945,6 +1039,60 @@ mod tests {
         drop(other);
         assert_eq!((governor.live_bytes(), second.live_bytes()), (0, 0));
         assert_eq!(governor.requested_bytes(), 8);
+    }
+
+    /// A notifying group reports each release once, with both live totals
+    /// already lowered, on the thread that released; an operation refused for
+    /// storage is admitted from then on. A refusal, which returns what it
+    /// reserved, and a permit of no bytes report nothing. A cancellation of an
+    /// operation or of the group is reported with it already standing.
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_change_is_notified_once_it_can_be_observed() {
+        let live = Arc::new(AtomicU64::new(u64::MAX));
+        let calls = Arc::new(AtomicU64::new(0));
+        let group: Arc<std::sync::OnceLock<Governor>> = Arc::default();
+        let governor = {
+            let (live, calls) = (live.clone(), calls.clone());
+            let group = Arc::downgrade(&group);
+            Governor::notifying(
+                Ceilings {
+                    live: 8,
+                    ..Ceilings::UNLIMITED
+                },
+                move || {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    if let Some(group) = group.upgrade()
+                        && let Some(governor) = group.get()
+                    {
+                        live.store(governor.live_bytes(), Ordering::Release);
+                    }
+                },
+            )
+        };
+        let seen = || (calls.load(Ordering::Acquire), live.load(Ordering::Acquire));
+        assert!(group.set(governor.clone()).is_ok());
+        let mut holder = governor.operation(Ceilings::UNLIMITED);
+        let mut waiter = governor.operation(Ceilings::UNLIMITED);
+        let held = holder.allocate(8).unwrap();
+        assert_eq!(waiter.allocate(4).err(), Some(LimitRefusal::Storage));
+        drop(holder.allocate(0).unwrap());
+        assert_eq!(seen(), (0, u64::MAX), "nothing was released");
+        std::thread::spawn(move || drop(held)).join().unwrap();
+        assert_eq!(seen(), (1, 0), "a release was notified before its totals");
+        drop(waiter.allocate(4).unwrap());
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        waiter.cancellation().cancel();
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            3,
+            "a cancellation was not notified"
+        );
+        governor.cancellation().cancel();
+        assert_eq!(calls.load(Ordering::Acquire), 4);
+        // The cell holds the group its notification reads: emptied, so the
+        // group is released.
+        drop(group);
     }
 
     /// The group's requested-bytes ceiling is aggregate, refused

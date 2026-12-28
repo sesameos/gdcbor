@@ -346,7 +346,8 @@ pub(super) fn levels<R>(n: u64) -> Result<u64, BoundedError<R>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ShapeFamily {
-    /// A value of one head: `Head`, `End`.
+    /// A value of one head, or one item already encoded: `Head` or `Bytes`,
+    /// `End`.
     Scalar,
     /// A byte string: `Head`, `Bytes`, `End`.
     Bytes,

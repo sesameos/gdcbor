@@ -119,7 +119,8 @@ pub enum Instruction<'a> {
     Head(MajorType, Argument),
     /// A text string, normalized to NFC by the engine.
     Text(&'a str),
-    /// A byte string's payload, after its head.
+    /// Bytes written as they are: a byte string's payload, after its head, or
+    /// one whole item already encoded.
     Bytes(&'a [u8]),
     /// A nested value.
     Child(&'a dyn Schema),

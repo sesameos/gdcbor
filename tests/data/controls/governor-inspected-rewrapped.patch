@@ -1,0 +1,13 @@
+--- src/bounded/governance/codec.rs
++++ src/bounded/governance/codec.rs
+@@ -159,8 +159,6 @@
+ impl<T> Schema for Inspected<'_, T> {
+     fn instruction(&self, index: usize) -> Instruction<'_> {
+-        match index {
+-            0 => Instruction::Bytes(self.document.root().encoded()),
+-            _ => Instruction::End,
+-        }
++        // Planted: the item wrapped in a byte string, not itself.
++        crate::bounded::encoding::byte_string(self.document.root().encoded(), index)
+     }
+ }

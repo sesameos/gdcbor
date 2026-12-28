@@ -67,7 +67,7 @@ pub use units::BUCKET_WINDOW;
 #[cfg(feature = "num-bigint")]
 pub(crate) use units::PreparationPlace;
 pub(crate) use values::byte_string;
-pub use values::{Tagged, tree_height, tree_moves};
+pub use values::{ByteSlice, Tagged, tree_height, tree_moves};
 pub(crate) use values::{tree_next, tree_start, tree_step_moves};
 pub use writer::{
     EmitClass, EmitPosition, OwnedEmitPosition, OwnedEmitStep, OwnedWriter, Writer, emit_bound,

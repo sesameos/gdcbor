@@ -2292,6 +2292,7 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
     (SCHEMA, "TransferableSchema", "[T ; N]"),
     (SCHEMA, "TransferableSchema", "Box < T >"),
     (VALUES, "Entries", "BTreeMap < K , V >"),
+    (VALUES, "TransferableSchema", "ByteSlice < '_ >"),
     (VALUES, "TransferableSchema", "[T]"),
     (VALUES, "TransferableSchema", "Option < T >"),
     (VALUES, "TransferableSchema", "& T"),
@@ -2348,6 +2349,11 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
         "InlineText < N >",
     ),
     ("crate::map", "Entries", "Map"),
+    (
+        "crate::bounded::governance::codec",
+        "TransferableSchema",
+        "Inspected < '_ , T >",
+    ),
     (
         "dcbor-derive/src/encoding.rs",
         "TransferableSchema",
@@ -4812,12 +4818,14 @@ const FAMILY_ALIASES: &[&str] = &[
 /// by type and field: the release observer, which `observe_releases` sets
 /// through `Arc::get_mut`, refused once the counters are shared; the
 /// recording family, installed by `Limits::recorded` before `Arc::new`; a
-/// governed group's ceilings, fixed by `Governor::new`; and an operation's
-/// group, the `Arc` it is made over by `Governor::operation`.
+/// governed group's ceilings and its notification, fixed by `Governor::with`;
+/// and an operation's group, the `Arc` it is made over by
+/// `Governor::operation`.
 const CONFIGURED: &[(&str, &str)] = &[
     ("Counters", "release_observer"),
     ("Counters", "recording"),
     ("Group", "ceilings"),
+    ("Group", "changed"),
     ("Operation", "group"),
 ];
 

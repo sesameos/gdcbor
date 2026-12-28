@@ -3,9 +3,10 @@
 #![allow(dead_code, reason = "the schemas are read through their derived views")]
 
 use dcbor::bounded::decode::construction::in_place::StableBox;
-use dcbor::bounded::governance::{Governor, Progress};
+use dcbor::bounded::encoding::{ByteSlice, Instruction, Schema};
+use dcbor::bounded::governance::{Governor, Inspected, Progress};
 use dcbor::bounded::{Ceilings, LimitRefusal};
-use dcbor::{AsciiText, CBORBoundedDecodable, FixedBytes};
+use dcbor::{AsciiText, CBORBoundedDecodable, CBORBoundedEncodable, FixedBytes};
 
 #[derive(CBORBoundedDecodable)]
 struct Record {
@@ -174,6 +175,82 @@ fn a_resumed_inspection_admits_the_one_call_forms_work() {
     assert_eq!(scope.usage().work, whole.usage().work);
     assert_eq!(scope.usage().requested, whole.usage().requested);
     assert_eq!(governor.live_bytes(), 0);
+}
+
+/// What a router adds around a message it forwards.
+#[derive(CBORBoundedEncodable)]
+struct Envelope<'a, M> {
+    #[cbor(n = 0)]
+    sender: ByteSlice<'a>,
+    #[cbor(n = 1)]
+    message: M,
+}
+
+/// An inspected message enters another encoding as the bytes it was read
+/// from: alone, as a record's field, and as the key of an unordered map,
+/// ordered by those bytes. One call encodes it, or another worker prepares it
+/// and writes it into storage its caller owns.
+#[test]
+fn an_inspected_message_is_forwarded_as_its_own_bytes() {
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut scope = governor.serialization(Ceilings::UNLIMITED);
+    let mut message = b"\xd8\x63\x82\x02\xa1\x00".to_vec();
+    message.extend_from_slice(RECORD);
+    let inspected = scope.inspect::<Message>(&message).unwrap();
+    let envelope = Envelope {
+        sender: ByteSlice(&[7, 8]),
+        message: &inspected,
+    };
+    let expected = [&b"\xa2\x00\x42\x07\x08\x01"[..], &message].concat();
+    assert_eq!(
+        scope.encode(&envelope).unwrap().as_ref(),
+        expected,
+        "the envelope does not hold the message's own bytes"
+    );
+    assert_eq!(scope.encode(&inspected).unwrap().as_ref(), message);
+
+    let mut destination = vec![0; expected.len()];
+    let output = &mut destination;
+    let mut preparing = scope.start_prepare(&envelope);
+    std::thread::scope(|threads| {
+        threads.spawn(move || {
+            let plan = loop {
+                match preparing.resume().unwrap() {
+                    Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                    Progress::Complete(plan) => break plan,
+                    outcome => panic!("unexpected preparation outcome: {outcome:?}"),
+                }
+            };
+            assert_eq!(plan.len(), output.len());
+            plan.write(output).unwrap();
+        });
+    });
+    assert_eq!(destination, expected);
+
+    let first = scope.inspect::<u64>(&[0x18, 0x18]).unwrap();
+    let second = scope.inspect::<u64>(&[0x05]).unwrap();
+    let pairs = Pairs(vec![(first, 1), (second, 2)]);
+    assert_eq!(
+        scope.encode(&pairs).unwrap().as_ref(),
+        b"\xa2\x05\x02\x18\x18\x01"
+    );
+    drop((pairs, inspected));
+    assert_eq!(governor.live_bytes(), 0);
+}
+
+/// An unordered map of inspected keys.
+struct Pairs<'a>(Vec<(Inspected<'a, u64>, u64)>);
+
+impl Schema for Pairs<'_> {
+    fn instruction(&self, index: usize) -> Instruction<'_> {
+        match index.checked_sub(1) {
+            None => Instruction::CountedUnorderedMap(self.0.len() as u64),
+            Some(entry) => match self.0.get(entry) {
+                Some((key, value)) => Instruction::Entry(key, value),
+                None => Instruction::End,
+            },
+        }
+    }
 }
 
 /// Cancelled, or dropped, at every step, an inspection releases everything.

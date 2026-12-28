@@ -44,6 +44,30 @@ does not wait for an application to drop retained results.
 authorized after either stop. `Serialization::usage()` observes work, cleanup, cumulative requested
 bytes, live storage and peak storage; its fields are independently sampled.
 
+### Waiting for storage
+
+A resumed operation refused `LimitRefusal::Storage` keeps its progress and can continue once other
+results release their storage. `Governor::notifying(ceilings, changed)` makes a group that calls
+`changed` after each such release, and after a cancellation, so a scheduler sleeps instead of
+polling. Register for the notification first, then resume the operation, and wait only if that
+resume was refused for storage: a release in between is then never missed. The call runs inside
+destructors, on whatever thread released, so it should only wake: blocking, allocating or releasing
+other results there costs latency and stack depth, never soundness, and unwinding aborts the
+process. It does not promise the storage to anyone, and it does not report a deadline, which the
+waiting caller holds itself.
+
+### Forwarding
+
+`Serialization::inspect::<T>(input)` checks a message as a `T` without constructing it. The result,
+`governance::Inspected<T>`, can be encoded like any value: it is written as the bytes it was read
+from. A router puts it in the field of its own envelope type and neither constructs nor encodes the
+message again.
+
+`encoding::ByteSlice(&bytes)` encodes borrowed bytes as a CBOR byte string, for a transcript that is
+hashed or signed over stored bytes. A plain `&[u8]` is a sequence and encodes as an array.
+
+### Results
+
 `governance::Encoded` and `governance::Decoded<T>` name the owned results without requiring
 consumers to select permit or allocator types. Existing input allocations and application work
 performed on returned values remain outside codec accounting.

@@ -296,6 +296,120 @@ fn concurrent_calls_share_one_storage_ceiling() {
     assert_eq!(governor.live_bytes(), 0);
 }
 
+/// A scheduler waits for live storage asleep. An encoding the group has no
+/// room for beside a held result is refused for storage and sleeps; another
+/// thread drops the result, whose release wakes it, and it completes with
+/// everything it had admitted, the work of an unobstructed one. Registering
+/// before each resume is what makes the wake impossible to miss, whichever
+/// side of the refusal the release falls on.
+#[test]
+fn a_release_wakes_an_encoding_asleep_for_storage() {
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::time::Duration;
+
+    // What one resumed encoding needs at once, and what a result holds: the
+    // ceiling below is one byte short of both together.
+    let source = "hello".to_string();
+    let measuring = Governor::new(Ceilings::UNLIMITED);
+    let result = measuring.encode(&source, Ceilings::UNLIMITED).unwrap();
+    let kept = measuring.live_bytes();
+    drop(result);
+    let mut unobstructed = measuring.serialization(Ceilings::UNLIMITED);
+    let mut encoding = unobstructed.start_encode(&source);
+    while !matches!(encoding.resume().unwrap(), Progress::Complete(_)) {}
+    drop(encoding);
+    let (alone, peak) = (unobstructed.usage().work, unobstructed.usage().peak);
+
+    let signal = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let governor = Governor::notifying(
+        Ceilings {
+            live: peak + kept - 1,
+            ..Ceilings::UNLIMITED
+        },
+        {
+            let signal = signal.clone();
+            move || {
+                *signal.0.lock().unwrap() += 1;
+                signal.1.notify_all();
+            }
+        },
+    );
+    let held = governor.encode(&source, Ceilings::UNLIMITED).unwrap();
+    let (refused, refusals) = mpsc::channel();
+    std::thread::scope(|threads| {
+        let waiter = threads.spawn(|| {
+            let refused = refused;
+            let mut scope = governor.serialization(Ceilings::UNLIMITED);
+            let mut encoding = scope.start_encode(&source);
+            let encoded = loop {
+                let registered = *signal.0.lock().unwrap();
+                match encoding.resume().unwrap() {
+                    Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                    Progress::Suspended(LimitRefusal::Storage) => {
+                        refused.send(()).unwrap();
+                        let (changes, wait) = signal
+                            .1
+                            .wait_timeout_while(
+                                signal.0.lock().unwrap(),
+                                Duration::from_secs(60),
+                                |changes| *changes == registered,
+                            )
+                            .unwrap();
+                        // Released before the assertion: a failure must not
+                        // poison the lock the notification takes.
+                        drop(changes);
+                        assert!(!wait.timed_out(), "no release woke the encoding");
+                    }
+                    Progress::Complete(encoded) => break encoded,
+                    outcome => panic!("unexpected encoding outcome: {outcome:?}"),
+                }
+            };
+            assert_eq!(encoded.as_ref(), b"\x65hello");
+            drop((encoded, encoding));
+            assert_eq!(scope.usage().work, alone, "the wait repeated or lost work");
+        });
+        refusals.recv().expect("the encoding was never refused");
+        drop(held);
+        waiter.join().unwrap();
+    });
+    assert_eq!(governor.live_bytes(), 0);
+}
+
+/// A notification is a caller's code, and nothing unsafe trusts it. One that
+/// releases a second result from inside the first one's terminal drain starts
+/// a drain of its own; both complete, and everything is returned.
+#[test]
+fn a_notification_that_releases_a_result_inside_a_drain_is_sound() {
+    use dcbor::bounded::governance::Decoded;
+    use std::sync::{Arc, Mutex};
+
+    let kept: Arc<Mutex<Option<Decoded<Vec<String>>>>> = Arc::default();
+    let governor = {
+        let kept = kept.clone();
+        Governor::notifying(Ceilings::UNLIMITED, move || {
+            // Taken first, the lock released: its drop notifies again.
+            let second = kept.lock().unwrap().take();
+            drop(second);
+        })
+    };
+    let wire = b"\x82\x65hello\x65world";
+    let decode = || {
+        governor
+            .decode::<Vec<String>>(wire, Ceilings::UNLIMITED)
+            .unwrap()
+    };
+    let (first, second) = (decode(), decode());
+    let alone = governor.live_bytes();
+    *kept.lock().unwrap() = Some(second);
+    assert_eq!(governor.live_bytes(), alone, "nothing was released yet");
+    drop(first);
+    assert!(
+        kept.lock().unwrap().is_none(),
+        "the drain notified no one of its releases"
+    );
+    assert_eq!(governor.live_bytes(), 0);
+}
+
 #[test]
 fn concurrent_encoding_and_decoding_complete_without_consumer_retries() {
     use std::sync::{Arc, Barrier};

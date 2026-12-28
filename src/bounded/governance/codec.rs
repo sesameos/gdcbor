@@ -10,7 +10,9 @@ use crate::bounded::decode::construction::{
 };
 use crate::bounded::decode::project::{Check, Checked, Project, check_bound};
 use crate::bounded::decode::{self, DecodeError};
-use crate::bounded::encoding::{EmitPosition, Preparation, Prepared, TransferableSchema};
+use crate::bounded::encoding::{
+    EmitPosition, Instruction, Preparation, Prepared, TransferableSchema,
+};
 use crate::bounded::{self, BoundedError, ResourceBound, Resumable, Schema, Step, WriteWork};
 
 /// A type constructible and reclaimable by governed decoding.
@@ -139,6 +141,35 @@ impl<'input, T: Project> Inspected<'input, T> {
         self.document.root().encoded()
     }
 }
+
+/// An inspected item is encoded as the bytes it was read from, neither
+/// constructed nor encoded again: a router places what it checked in an
+/// envelope, or forwards it alone, byte for byte. `T` stays in the envelope's
+/// type, so an item checked as another type does not take its place, and
+/// nothing but the check makes one ([`Serialization::inspect`]).
+///
+/// ```
+/// use dcbor::bounded::{Ceilings, governance::Governor};
+/// let governor = Governor::new(Ceilings::UNLIMITED);
+/// let mut scope = governor.serialization(Ceilings::UNLIMITED);
+/// let inspected = scope.inspect::<Vec<u64>>(&[0x82, 1, 2]).unwrap();
+/// let envelope = [inspected];
+/// assert_eq!(scope.encode(&envelope).unwrap().as_ref(), [0x81, 0x82, 1, 2]);
+/// ```
+impl<T> Schema for Inspected<'_, T> {
+    fn instruction(&self, index: usize) -> Instruction<'_> {
+        match index {
+            0 => Instruction::Bytes(self.document.root().encoded()),
+            _ => Instruction::End,
+        }
+    }
+}
+
+// SAFETY: references: one, into the immutable input the inspection borrows
+// for its whole life, read through its arena, plain data it owns. cursors:
+// none, no instruction is `Entries`. recursion: none, no instruction is a
+// child.
+unsafe impl<T> TransferableSchema for Inspected<'_, T> {}
 
 impl<T> core::fmt::Debug for Inspected<'_, T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

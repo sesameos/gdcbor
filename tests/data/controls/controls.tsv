@@ -170,6 +170,15 @@ governor-peak-raised-on-refusal-limits	tests/data/controls/governor-peak-raised-
 governor-cleanup-gated	tests/data/controls/governor-cleanup-gated.patch	native	nightly	dcbor	all	fast	lib	bounded::governance::tests::cleanup_is_never_refused_for_either_ceiling	-	failed	cleanup was refused for a lifetime ceiling
 governor-terminal-group-uncounted	tests/data/controls/governor-terminal-group-uncounted.patch	native	nightly	dcbor	all	fast	lib	bounded::governance::tests::a_terminal_policy_counts_its_cleanup_and_allocates_nothing	-	failed	terminal cleanup went uncounted on the group
 governor-terminal-operation-uncounted	tests/data/controls/governor-terminal-operation-uncounted.patch	native	nightly	dcbor	all	fast	lib	bounded::governance::tests::a_terminal_policy_counts_its_cleanup_and_allocates_nothing	-	failed	terminal cleanup went uncounted on the operation
+# A group's notification (governance.rs `Governor::notifying`), one plant each:
+# a release reported before the live totals hold it, so a waiter resumed by it
+# finds nothing released; and an operation's cancellation never reported, so a
+# waiter sleeps through it.
+governor-release-notified-early	tests/data/controls/governor-release-notified-early.patch	native	nightly	dcbor	all	fast	lib	bounded::governance::tests::a_change_is_notified_once_it_can_be_observed	-	failed	a release was notified before its totals
+governor-cancellation-unnotified	tests/data/controls/governor-cancellation-unnotified.patch	native	nightly	dcbor	all	fast	lib	bounded::governance::tests::a_change_is_notified_once_it_can_be_observed	-	failed	a cancellation was not notified
+# An inspected item encoded (governance/codec.rs, `Schema` for `Inspected`) as
+# a byte string holding it, not as the bytes it was read from.
+governor-inspected-rewrapped	tests/data/controls/governor-inspected-rewrapped.patch	native	nightly	dcbor	all	fast	governed_inspection	an_inspected_message_is_forwarded_as_its_own_bytes	-	failed	the envelope does not hold the message's own bytes
 # An operation's standing (governance.rs `OperationBudget::standing`), one
 # plant each: the group's cancellation never read; cleanup held to the
 # standing; and a request admitted whatever the standing.
@@ -663,7 +672,7 @@ cddl-domain-length-kind-dropped	tests/data/controls/cddl-domain-length-kind-drop
 # refused by the type's rule, which the rejection check names.
 fixed-rule-unchecked	tests/data/controls/fixed-rule-unchecked.patch	native	nightly	dcbor	all	fast	reclamation_owner	a_fixed_byte_strings_rule_is_checked_in_the_units_that_copy_it	-	failed	Nonzero> was built from
 fixed-copy-unadmitted	tests/data/controls/fixed-copy-unadmitted.patch	native	nightly	dcbor	all	fast	reclamation_owner	a_fixed_byte_string_copies_and_wipes_every_byte_once_without_allocation	-	failed	FixedBytes<0>: bind, 1 copies, begin cleanup and 1 wipes
-fixed-length-unchecked	tests/data/controls/fixed-length-unchecked.patch	native	nightly	dcbor	all	fast	reclamation_owner	a_fixed_byte_string_is_certified_its_transitions_legal_and_within_its_cost	-	failed	FixedBytes<0, dcbor::ruled_text::AnyBytes> was built from
+fixed-length-unchecked	tests/data/controls/fixed-length-unchecked.patch	native	nightly	dcbor	all	fast	reclamation_owner	a_fixed_byte_string_is_certified_its_transitions_legal_and_within_its_cost	-	failed	FixedBytes<0> was built from
 # The preparation's window custody (encoding/preparation/cleanup.rs): the
 # window arena counted as one cleanup unit while unreleased, as a plain-data
 # clear, understating its per-part drains (`reclaim_remaining`), which the
