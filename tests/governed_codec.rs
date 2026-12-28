@@ -410,6 +410,47 @@ fn a_notification_that_releases_a_result_inside_a_drain_is_sound() {
     assert_eq!(governor.live_bytes(), 0);
 }
 
+/// A part of a value is lent with the whole value's owner: where it lies does
+/// not change, the storage stays charged through a queue and another thread,
+/// and releasing the part releases everything. A part that is not there gives
+/// the owner back.
+#[test]
+fn a_chosen_part_carries_the_whole_owner_until_it_is_released() {
+    use std::sync::mpsc;
+
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let wire = b"\x82\x65hello\x65world";
+    let whole = governor
+        .decode::<Vec<String>>(wire, Ceilings::UNLIMITED)
+        .unwrap();
+    let held = governor.live_bytes();
+    let place = whole.value()[1].as_ptr();
+
+    let whole = whole.try_map(|words| words.get(2)).unwrap_err();
+    assert_eq!(whole.value(), &["hello", "world"]);
+    // Chosen twice: an element, then the text it holds, which has no size of
+    // its own.
+    let word = whole.try_map(|words| words.get(1)).unwrap();
+    let text = word.try_map(|word| word.strip_prefix("wor")).unwrap();
+    assert_eq!(text.value(), "ld");
+    assert_eq!(text.value().as_ptr(), place.wrapping_add(3));
+    assert_eq!(text.encoded(), wire);
+    assert!(!format!("{text:?}").contains("ld"));
+    assert_eq!(governor.live_bytes(), held);
+
+    let (sender, receiver) = mpsc::sync_channel(1);
+    sender.send(text).unwrap();
+    std::thread::spawn(move || {
+        let text = receiver.recv().unwrap();
+        std::thread::scope(|threads| {
+            threads.spawn(|| assert_eq!(text.value(), "ld"));
+        });
+    })
+    .join()
+    .unwrap();
+    assert_eq!(governor.live_bytes(), 0);
+}
+
 #[test]
 fn concurrent_encoding_and_decoding_complete_without_consumer_retries() {
     use std::sync::{Arc, Barrier};

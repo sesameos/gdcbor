@@ -72,6 +72,11 @@ hashed or signed over stored bytes. A plain `&[u8]` is a sequence and encodes as
 consumers to select permit or allocator types. Existing input allocations and application work
 performed on returned values remain outside codec accounting.
 
+A decoded value is lent, never extracted. `Decoded::try_map(choose)` lends one part of it instead,
+such as the fields of the one variant a task handles, and the part carries the whole owner:
+`Decoded<Message, Part>` can be queued or moved to another thread, and dropping it releases the
+entire value. When `choose` returns `None`, the owner comes back unchanged.
+
 ## Advanced codec integration
 
 `examples/bounded_record.rs` contains runnable before/after publication adapters.

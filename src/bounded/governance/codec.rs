@@ -1,5 +1,7 @@
 //! Consumer serialization ownership over the existing codec and accounting core.
 
+use core::ptr::NonNull;
+
 use super::{Cancellation, Ceilings, GovernedPermit, LimitRefusal, OperationBudget};
 use crate::ByteString;
 use crate::bounded::decode::construction::in_place::{InPlace, Transferable};
@@ -71,7 +73,10 @@ impl core::fmt::Debug for Encoded {
 ///     decoded.into_inner()
 /// }
 /// ```
-pub type Decoded<T> = Retained<'static, ByteString, T>;
+///
+/// It may lend a part `P` of the value alone, and own the whole
+/// ([`Retained::try_map`]).
+pub type Decoded<T, P = T> = Retained<'static, ByteString, T, P>;
 
 /// A governed result retaining the caller's immutable frame without copying it.
 ///
@@ -83,26 +88,115 @@ pub type Decoded<T> = Retained<'static, ByteString, T>;
 /// frame.clear();
 /// assert_eq!(*value.value(), 0);
 /// ```
-pub type BorrowedDecoded<'input, T> = Retained<'input, Borrowed<'input>, T>;
+pub type BorrowedDecoded<'input, T, P = T> = Retained<'input, Borrowed<'input>, T, P>;
 
-/// The input record and its constructed value share one cleanup owner.
-pub struct Retained<'s, I: DecodeInput<OperationBudget>, T: Decodable> {
+/// The input record and its constructed value share one cleanup owner, which
+/// lends `P`: the value, or the part of it chosen by [`Self::try_map`].
+pub struct Retained<'s, I: DecodeInput<OperationBudget>, T: Decodable, P: ?Sized = T> {
+    /// Into the value `inner` owns, or into static data.
+    part: NonNull<P>,
     inner: TypedValue<'s, I, T, OperationBudget>,
 }
 
-impl<I: DecodeInput<OperationBudget>, T: Decodable> Retained<'_, I, T> {
-    /// Borrow the value while its storage ownership remains attached.
-    pub fn value(&self) -> &T {
-        self.inner.value()
+// SAFETY: `part` is only ever read, as the `&P` that `value` lends, so moving
+// the owner to another thread moves its record, which `TypedValue: Send`
+// allows, and a `&P`, which `P: Sync` allows.
+unsafe impl<'s, I: DecodeInput<OperationBudget>, T: Decodable, P: ?Sized + Sync> Send
+    for Retained<'s, I, T, P>
+where
+    TypedValue<'s, I, T, OperationBudget>: Send,
+{
+}
+
+// SAFETY: as for `Send`: sharing the owner shares its record and a `&P`.
+unsafe impl<'s, I: DecodeInput<OperationBudget>, T: Decodable, P: ?Sized + Sync> Sync
+    for Retained<'s, I, T, P>
+where
+    TypedValue<'s, I, T, OperationBudget>: Sync,
+{
+}
+
+impl<'s, I: DecodeInput<OperationBudget>, T: Decodable> Retained<'s, I, T> {
+    fn new(inner: TypedValue<'s, I, T, OperationBudget>) -> Self {
+        Self {
+            part: NonNull::from(inner.value()),
+            inner,
+        }
+    }
+}
+
+impl<'s, I: DecodeInput<OperationBudget>, T: Decodable, P: ?Sized> Retained<'s, I, T, P> {
+    /// Borrow the value, or its chosen part, while its storage ownership
+    /// remains attached.
+    pub fn value(&self) -> &P {
+        // SAFETY: `part` was made from a reference into the value or to static
+        // data (`new`, `try_map`). The value lies in the record `inner` owns,
+        // which moving `inner` never moves, and is neither written nor
+        // released until `inner` is dropped, which this borrow of the owner
+        // excludes. Nothing else lends the value, so no interior mutation can
+        // retire what `part` names.
+        unsafe { self.part.as_ref() }
     }
 
-    /// The exact validated input for forwarding or commitment verification.
+    /// Lend only the part of the value that `choose` returns. The owner and
+    /// everything it holds stay whole, so a part can be queued, moved to
+    /// another task and released exactly as the value it belongs to.
+    ///
+    /// # Errors
+    /// The owner unchanged, when `choose` returns `None`.
+    ///
+    /// ```
+    /// use dcbor::bounded::{Ceilings, governance::Governor};
+    /// let governor = Governor::new(Ceilings::UNLIMITED);
+    /// let mut scope = governor.serialization(Ceilings::UNLIMITED);
+    /// let list = scope.decode::<Vec<u64>>(&[0x82, 1, 2]).unwrap();
+    /// let list = list.try_map(|list| list.get(2)).unwrap_err();
+    /// let last = list.try_map(|list| list.last()).unwrap();
+    /// assert_eq!(*last.value(), 2);
+    /// ```
+    ///
+    /// A part cannot be one the value does not own:
+    ///
+    /// ```compile_fail
+    /// use dcbor::bounded::governance::Decoded;
+    /// fn swap<'a>(decoded: Decoded<u64>, other: &'a u64) -> Decoded<u64> {
+    ///     decoded.try_map(|_| Some(other)).unwrap()
+    /// }
+    /// ```
+    ///
+    /// nor outlive its owner's borrow:
+    ///
+    /// ```compile_fail,E0505
+    /// use dcbor::bounded::governance::Decoded;
+    /// fn dangle(decoded: Decoded<Vec<u64>, u64>) {
+    ///     let part = decoded.value();
+    ///     drop(decoded);
+    ///     assert_eq!(*part, 0);
+    /// }
+    /// ```
+    pub fn try_map<Q: ?Sized>(
+        self,
+        choose: impl FnOnce(&P) -> Option<&Q>,
+    ) -> Result<Retained<'s, I, T, Q>, Self> {
+        match choose(self.value()).map(NonNull::from) {
+            Some(part) => Ok(Retained {
+                part,
+                inner: self.inner,
+            }),
+            None => Err(self),
+        }
+    }
+
+    /// The exact validated input of the whole value, for forwarding or
+    /// commitment verification.
     pub fn encoded(&self) -> &[u8] {
         self.inner.bytes()
     }
 }
 
-impl<I: DecodeInput<OperationBudget>, T: Decodable> core::fmt::Debug for Retained<'_, I, T> {
+impl<I: DecodeInput<OperationBudget>, T: Decodable, P: ?Sized> core::fmt::Debug
+    for Retained<'_, I, T, P>
+{
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Decoded")
             .field("len", &self.encoded().len())
@@ -640,7 +734,7 @@ impl<'scope, 'input, 's, I: Source<'input, 's>, T: Decodable> Decoder<'scope, 'i
             DecodeStage::Construct(decoder) => match decoder.step(budget)? {
                 Step::Progress => {}
                 Step::Complete(inner) => {
-                    self.stage = DecodeStage::Publish(Some(Retained { inner }));
+                    self.stage = DecodeStage::Publish(Some(Retained::new(inner)));
                 }
                 Step::Finished => return Err(BoundedError::PlanMismatch.into()),
             },
