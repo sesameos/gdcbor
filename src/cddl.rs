@@ -44,7 +44,9 @@
 //! class could name its assigned code points, but one generated from the
 //! pinned table its decoder reads, with no independent check of it
 //! (`tests/cddl`'s "The value classes it excludes" states each case with its
-//! RFC 8610 sections). A derived type with
+//! RFC 8610 sections). Nor does [`crate::VerbatimText`]: no control of a byte
+//! string requires its bytes to be UTF-8, so `bstr` would admit what its
+//! decoder refuses. A derived type with
 //! such a field has no rule: the derive's bound on the field's type is not
 //! met, and the compiler says why (the diagnostic on [`Cddl`]). Pointers
 //! (`Box`, `Rc`, `Arc`) have no decoder, so no rule either. A derived type

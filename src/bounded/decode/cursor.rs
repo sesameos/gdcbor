@@ -71,8 +71,9 @@ pub type Decoder<'a, P, O> = ParserContinuation<&'a [u8], P, O>;
 /// - heads: one unit of a byte per head byte acquired and one to validate
 ///   each head of at most nine bytes, plus a head the input ends inside;
 /// - interpretation: one unit of nine bytes per node;
-/// - UTF-8: one unit of four bytes per scalar and one per text: each text
-///   has a head byte and each scalar at least one, so at most `n` units;
+/// - UTF-8: one unit per window of at most 64 bytes, each payload byte
+///   inspected once: a text has a head byte and at least one window, and every
+///   window past its first at least a byte, so at most `n` units and `n` bytes;
 /// - under normalization, a text the quick check leaves undecided, at most
 ///   `n / 3` of them ([`text::MIN_UNPROVEN_TEXT_BYTES`] and a head): its
 ///   normalizer initialized field by field, its normalization and encoding
@@ -223,9 +224,13 @@ impl RetainedTerms {
         };
         set(RetainedPlace::Heads, work(header::heads_work(n)?));
         set(RetainedPlace::Interpretation, work(INTERPRET.times(n)?));
-        // One unit per scalar and one per text: a text's head byte and each
-        // scalar's at least one byte, so at most one unit per input byte.
-        set(RetainedPlace::Utf8, work(utf8::SCALAR.times(n)?));
+        // A text of no bytes takes one window and its head byte; any other
+        // window covers at least one byte: at most one window per input byte,
+        // each payload byte inspected once.
+        set(
+            RetainedPlace::Utf8,
+            work(WriteWork::new(mul(n, utf8::WINDOW.values())?, n)),
+        );
         set(RetainedPlace::Arena, arena(add(n, 1)?, entry, ENTRY, true)?);
         set(
             RetainedPlace::Stack,
@@ -1111,11 +1116,12 @@ mod attribution {
                 Options::normalizing(1),
                 None,
             ),
-            // A scalar per byte.
+            // Texts of one byte: a window per two input bytes, the most any
+            // nonempty text takes.
             RetainedPlace::Utf8 => (
-                "ascii text",
-                CBOR::from("x".repeat(300).as_str()).to_cbor_data(),
-                Options::normalizing(0),
+                "ascii texts",
+                CBOR::from(vec![CBOR::from("x"); 300]).to_cbor_data(),
+                Options::normalizing(1),
                 None,
             ),
             // An undecided text in every three bytes.

@@ -2495,6 +2495,10 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
     (CHECKED, "CheckedText", "StabilizedText"),
     (CHECKED, "CheckedText", "AsciiText"),
     (CHECKED, "CheckedText", "RuledText < R >"),
+    (CHECKED, "CheckedText", "VerbatimText < B >"),
+    (CHECKED, "Reclaim", "VerbatimText < B >"),
+    (CHECKED, "InPlace", "VerbatimText < B >"),
+    (CHECKED, "TransferableSchema", "VerbatimText < B >"),
     (TEXT, "Buffer", "String"),
     (BYTES, "Buffer", "ByteString"),
     (PROTECTED, "Buffer", "Protected < S , T >"),
@@ -3514,16 +3518,6 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "a window's least bytes, its cap less a scalar's three continuation bytes, evaluated in a constant by every caller",
     ),
     (
-        CHECKED,
-        "Windows::check",
-        "a check window's ends: its start refused past the text through the seam before it is subtracted, its end clamped through it to what remains and backed off to a boundary only while past the start; the window is read through a bounds-checked slice, no pointer",
-    ),
-    (
-        CHECKED,
-        "build_checked",
-        "the bytes checked against the text's length, choosing another window or the copy, no pointer",
-    ),
-    (
         PROTECTED,
         "Protected::new",
         "supplied storage's length against the content's, refused when they differ before the bounds-checked copy",
@@ -4106,8 +4100,13 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "crate::bounded::decode::utf8",
-        "Utf8::step",
-        "the validated prefix the unchecked conversion relies on: one past the payload refused as PlanMismatch, its window clamped through the seam to what remains and its end's overflow refused, advanced only over a slice from_utf8 accepted",
+        "window_end",
+        "a validation window's end: a start past the payload refused as PlanMismatch, the width clamped through the seam to what remains, so the end lies within the payload, and backed off at most three bytes from a whole quantum; the byte there is read through a bounds-checked get",
+    ),
+    (
+        "crate::bounded::decode::utf8",
+        "validate",
+        "a refusal's place in the whole payload: the window's start and end, each within the payload, around the prefix from_utf8 accepted; reported, never read by unsafe code",
     ),
     (
         "crate::bounded::decode::string_cursor",

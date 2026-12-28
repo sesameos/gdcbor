@@ -326,9 +326,12 @@ impl<P, O: Origin> Check<P, O> {
                 return Err(refusal);
             }
         };
-        if let (Some(Rule::Text(windows)), Kind::Text(text)) = (rule, node.kind()) {
-            let checked = windows.check(text, pending.checked, a)?;
-            self.pending = (checked != text.len()).then_some(Pending { checked, ..pending });
+        if let Some(Rule::Text(windows)) = rule
+            && let Some(source) = windows.source(node.kind())
+        {
+            let checked = windows.check(source, pending.checked, a)?;
+            self.pending =
+                (checked != source.bytes().len()).then_some(Pending { checked, ..pending });
             return Ok(());
         }
         let read = match rule {

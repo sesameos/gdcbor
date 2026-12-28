@@ -15,6 +15,9 @@
 #   record-fast     37m58s (2026-12-27): 96 fast budgets, each recorded then
 #                   checked, then the factors and traces of four variants.
 #   record-budgets  UNMEASURED alone; at the fast layer, part of record-fast.
+#   record-ratios   9m31s (2026-12-27): the end of record-fast alone, the
+#                   factors and traces of four variants, for a change that
+#                   moves no budget.
 #   record-costs    UNMEASURED whole: eight legs, four variants at two layers.
 #                   Legs timed 2026-12-25 to 12-26, before that run was
 #                   stopped: fast 23m and 24m, exhaustive 6h30m, one of four.
@@ -36,9 +39,9 @@ if (($# > 2)) || [[ -n "$resume" && "$mode" != record-costs && "$mode" != check-
     exit 2
 fi
 case "$mode" in
-    check | record | record-fast | record-budgets | check-costs | record-costs) ;;
+    check | record | record-fast | record-budgets | record-ratios | check-costs | record-costs) ;;
     *)
-        echo "usage: bash tests/record-evidence.sh [check|record|record-fast|record-budgets|check-costs|record-costs]" >&2
+        echo "usage: bash tests/record-evidence.sh [check|record|record-fast|record-budgets|record-ratios|check-costs|record-costs]" >&2
         exit 2
         ;;
 esac
@@ -181,7 +184,7 @@ if [[ "$mode" == record || "$mode" == record-fast || "$mode" == record-budgets ]
     fi
 fi
 
-if [[ "$mode" == record || "$mode" == record-fast ]]; then
+if [[ "$mode" == record || "$mode" == record-fast || "$mode" == record-ratios ]]; then
     for index in "${!suffixes[@]}"; do
         echo "record evidence: ${suffixes[index]:-default}, rigor=$DCBOR_RIGOR"
         DCBOR_RECORD_FACTORS=1 "${confined[@]}" cargo test -p dcbor --no-default-features \

@@ -1,20 +1,20 @@
 --- src/bounded/decode/construction/in_place/checked.rs
 +++ src/bounded/decode/construction/in_place/checked.rs
-@@ -230,7 +230,7 @@
+@@ -309,7 +309,7 @@
              return Err(BoundedError::PlanMismatch.into());
          }
          if let Some(refusal) = (start == 0)
--            .then(|| (self.length_refused)(source.len()))
+-            .then(|| (self.length_refused)(length))
 +            .then(|| None::<crate::Error>) // Planted: the length is never decided.
              .flatten()
          {
-             CHECK.admit(a, 0)?;
-@@ -284,7 +284,7 @@
-     let assembly = ctx.assembly();
+             WINDOW.admit(a, 0)?;
+@@ -362,7 +362,7 @@
      let (mut slot, pending) = ctx.into_acquiring();
      let checked = slot.custody().checked;
--    if checked != text.len() || T::length_refused(text.len()).is_some() {
-+    if checked != text.len() {
-         let end = Windows::of::<T>().check(text, checked, a)?;
+     let length = source.bytes().len();
+-    if checked != length || T::length_refused(length).is_some() {
++    if checked != length {
+         let end = Windows::of::<T>().check(source, checked, a)?;
          slot.custody().checked = end;
          return Ok(Building::Progress);

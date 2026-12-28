@@ -1,6 +1,6 @@
 #	configuration	rust-nightly-2026-10-04 x86_64-unknown-linux-gnu library usrbinkat/rust@b0f2ead83480ccdaec13ed32a22a14279e8099e9 btree-patch-sha256:9deb04d30ff0a00f0d539ecd162ec6224c7a6d143bdbbbbc0df701e0aa85112b hashbrown@ccb26a32445a94dbf228acf518efa216c6dbfeef rust-overlay@67021b279bfffe654a0201ede805748a255ae5a7 nixpkgs@2786a2a72088ecf32aea5b3ec52099e6a7cff78f
-1212	1204	measured	observed	published	-	ascii text (Utf8): Utf8 bytes
-303	301	measured	observed	published	-	ascii text (Utf8): Utf8 values
+603	300	measured	observed	published	-	ascii texts (Utf8): Utf8 bytes
+603	300	measured	observed	published	-	ascii texts (Utf8): Utf8 values
 29613	1088	measured	observed	cancelled	-	cancelled text (Cleanup): Cleanup bytes
 1873	266	measured	observed	cancelled	-	cancelled text (Cleanup): Cleanup values
 49472	49472	measured	observed	published	-	flat array (Arena): Arena allocated
@@ -20,8 +20,8 @@
 1549635	787264	joint	observed	published	-	large flat array: total allocated
 590080	590080	joint	observed	published	-	large flat array: total peak
 393216	393216	joint	observed	published	-	large flat array: total retained
-5509275	280215	joint	observed	published	-	long undecided run: total bytes
-340622	58663	joint	observed	published	-	long undecided run: total values
+5497263	276208	joint	observed	published	-	long undecided run: total bytes
+340622	56724	joint	observed	published	-	long undecided run: total values
 3723	2717	measured	observed	published	-	many keys (Keys): Keys bytes
 1920	999	measured	observed	published	-	many keys (Keys): Keys values
 24	23	measured	observed	published	-	nested arrays (Attach): Attach values
@@ -33,8 +33,8 @@
 400170	30987	measured	observed	published	-	undecided run (Normalization): Normalization bytes
 10304	2624	measured	observed	published	-	undecided run (Normalization): Normalization peak
 24344	5837	measured	observed	published	-	undecided run (Normalization): Normalization values
-571499	33719	joint	observed	published	-	undecided run (Normalization): total bytes
-34967	6105	joint	observed	published	-	undecided run (Normalization): total values
+570287	33312	joint	observed	published	-	undecided run (Normalization): total bytes
+34967	5910	joint	observed	published	-	undecided run (Normalization): total values
 262472	258300	measured	observed	published	-	undecided texts (NormalizerInit): NormalizerInit bytes
 11438	11400	measured	observed	published	-	undecided texts (NormalizerInit): NormalizerInit values
 1806	1800	measured	observed	published	-	undecided texts (TextCheck): TextCheck bytes

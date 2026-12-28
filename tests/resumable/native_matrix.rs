@@ -164,10 +164,13 @@ fn after_header_retains_validation_and_same_cursor_completes() {
 
 #[test]
 fn second_payload_preserves_previous_child_and_same_cursor_completes() {
-    script(
-        &[0x82, 0x63, b'a', b'b', b'c', 0x63, b'd', b'e', b'f'],
-        |p| p.phase == Phase::Utf8 && p.completed_children == 1 && p.payload_validated == 1,
-    );
+    // The second text is one byte longer than a window, so it is suspended
+    // with one window of it validated.
+    let mut wire = vec![0x82, 0x63, b'a', b'b', b'c', 0x78, 65];
+    wire.extend_from_slice(&[b'd'; 65]);
+    script(&wire, |p| {
+        p.phase == Phase::Utf8 && p.completed_children == 1 && p.payload_validated == 64
+    });
 }
 
 #[test]

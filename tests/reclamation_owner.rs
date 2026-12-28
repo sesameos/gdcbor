@@ -790,6 +790,54 @@ fn a_ruled_text_checks_every_byte_once_before_building() {
     );
 }
 
+/// A verbatim text's construction ([`dcbor::VerbatimText`]), the checked-text
+/// engine over a byte string: certified on every state it reaches, every
+/// transition legal, within its cost, in a `String` and in storage its owner
+/// supplies. Texts: empty, one byte, across a copy unit, and one not in NFC
+/// whose combining mark straddles a window's end. Refused: bytes that are not
+/// UTF-8 in the first window and past it, and a CBOR text, the wrong kind.
+#[test]
+fn a_verbatim_text_is_certified_its_transitions_legal_and_within_its_cost() {
+    use dcbor::VerbatimText;
+    use dcbor::bounded::decode::construction::in_place::Protected;
+    use support::legality::checked;
+    use support::{builds_within_cost, certified, legal, rejects_within_cost};
+    fn suite<T>(type_name: &str, text_of: fn(&T) -> &str)
+    where
+        T: Transferable<Limits> + 'static,
+        T::State: dcbor::bounded::decode::construction::reclamation::Reduction
+            + Custody<
+                Observation = dcbor::bounded::decode::construction::in_place::CheckedObservation,
+            >,
+    {
+        let wire = |bytes: &[u8]| dcbor::CBOR::to_byte_string(bytes).to_cbor_data();
+        let straddling = format!("{}e\u{301}x", "p".repeat(62));
+        for source in ["", "x", &"x".repeat(65), &straddling] {
+            let wire = wire(source.as_bytes());
+            let name = format!("{type_name} from {wire:02x?}");
+            legal(&name, &certified::<T>(&name, &wire), &checked());
+            builds_within_cost::<T>(&wire, |v| assert_eq!(text_of(v), source));
+        }
+        let late = [&[b'x'; 66][..], &[0xff]].concat();
+        for wire in [
+            wire(&[0xff]),
+            wire(&late),
+            dcbor::CBOR::from("x").to_cbor_data(),
+        ] {
+            let name = format!("{type_name} from {wire:02x?}");
+            let states = certified::<T>(&name, &wire);
+            assert!(
+                states.iter().all(|state| state.allocations.is_empty()),
+                "{name}: refused bytes allocated"
+            );
+            legal(&name, &states, &checked());
+            rejects_within_cost::<T>(&wire);
+        }
+    }
+    suite::<VerbatimText>("VerbatimText", VerbatimText::as_str);
+    suite::<VerbatimText<Protected<Pages, str>>>("VerbatimText in Pages", VerbatimText::as_str);
+}
+
 /// A length the rule refuses is refused by the first window's one admitted
 /// value, no byte of the text inspected and nothing allocated, whatever the
 /// text's length: the empty text, below the least length, and texts one past

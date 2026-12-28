@@ -62,13 +62,6 @@ pub enum Error {
     #[error("an invalid CBOR simple value was encountered")]
     InvalidSimpleValue,
 
-    /// A CBOR text string was not valid UTF-8. The parameter contains the
-    /// specific UTF-8 error.
-    ///
-    /// All CBOR text strings (major type 3) must be valid UTF-8 per RFC 8949.
-    #[error("an invalidly-encoded UTF-8 string was encountered in the CBOR ({0:?})")]
-    InvalidString(str::Utf8Error),
-
     /// A CBOR text string was not encoded in Unicode Canonical Normalization
     /// Form C (NFC).
     ///
@@ -235,9 +228,18 @@ pub enum Error {
         given: TagValue,
     },
 
-    /// Invalid UTF‑8 in a text string.
-    #[error("invalid UTF‑8 string: {0}")]
-    InvalidUtf8(#[from] Utf8Error),
+    /// Bytes that must be UTF-8 are not: a CBOR text string (major type 3, RFC
+    /// 8949 section 3.1), or a byte string decoded as text. `valid_up_to` is
+    /// the length of the longest valid prefix of the whole string, and
+    /// `error_len` the length of the invalid sequence after it, none when the
+    /// string ends inside a sequence, as [`core::str::Utf8Error`] reports
+    /// them. The bytes themselves are never part of the error: they may be
+    /// secret.
+    #[error("invalid UTF-8 after {valid_up_to} valid bytes")]
+    InvalidUtf8 {
+        valid_up_to: usize,
+        error_len: Option<usize>,
+    },
 
     /// A hexadecimal string that is not well formed: a character that is not
     /// a hex digit, or an odd number of digits. The parameter is the
@@ -257,6 +259,16 @@ pub enum Error {
 impl Error {
     pub fn msg(s: impl Into<String>) -> Self {
         Error::Custom(s.into())
+    }
+}
+
+impl From<Utf8Error> for Error {
+    /// The refusal of a whole string checked at once.
+    fn from(error: Utf8Error) -> Self {
+        Self::InvalidUtf8 {
+            valid_up_to: error.valid_up_to(),
+            error_len: error.error_len(),
+        }
     }
 }
 

@@ -175,6 +175,9 @@ pub use ascii_text::AsciiText;
 mod ruled_text;
 pub use ruled_text::{RuledText, TextRule};
 
+mod verbatim_text;
+pub use verbatim_text::VerbatimText;
+
 mod string_util;
 
 mod simple;

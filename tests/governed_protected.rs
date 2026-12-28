@@ -1,11 +1,11 @@
 //! Governed decoding into storage the caller owns and protects.
 #![cfg(all(feature = "std", feature = "derive"))]
 
-use dcbor::CBORBoundedDecodable;
 use dcbor::bounded::decode::DecodeError;
 use dcbor::bounded::decode::construction::in_place::{Protected, ProtectedStorage};
 use dcbor::bounded::governance::{Governor, Progress};
 use dcbor::bounded::{BoundedError, Ceilings, LimitRefusal, Limits, encode};
+use dcbor::{CBORBoundedDecodable, VerbatimText};
 use std::cell::{Cell, RefCell};
 
 /// What `Pages::reserve` answers.
@@ -239,6 +239,96 @@ fn storage_is_reserved_only_for_content_of_the_right_kind() {
     drop(empty);
     ROOM.set(Room::Enough);
     assert!(released().is_empty());
+}
+
+/// A secret text in any normalization keeps its exact characters in its
+/// owner's storage, and yields that storage, not a copy. Bytes that are not
+/// UTF-8 are refused, past the first window too, before any storage is
+/// reserved, so they are never copied; inspection refuses the same bytes at
+/// the same place.
+#[test]
+fn a_verbatim_secret_is_validated_before_its_storage_is_reserved() {
+    type Secret = VerbatimText<Protected<Pages, str>>;
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut scope = governor.serialization(Ceilings::UNLIMITED);
+    // 66 bytes: the combining mark straddles the end of the first window.
+    let text = format!("{}e\u{301}x", "p".repeat(62));
+    let mut wire = vec![0x58, 66];
+    wire.extend_from_slice(text.as_bytes());
+    assert_eq!(wire.len(), 68);
+    let decoded = scope.decode_borrowed::<Secret>(&wire).unwrap();
+    assert_eq!(decoded.value().as_str(), text);
+    assert!(!format!("{:?}", decoded.value()).contains("ppp"));
+    assert_eq!(LIVE.get(), 1);
+    drop(decoded);
+    assert_eq!(released(), [(66, true)]);
+    assert_eq!(scope.inspect::<Secret>(&wire).unwrap().view(), text);
+
+    let secret = Secret::from_inner(Protected::new(text.as_str()).unwrap());
+    let address = secret.as_str().as_ptr();
+    let encoded = encode(&secret, &mut Limits::unlimited()).unwrap();
+    assert_eq!(encoded.as_ref(), wire);
+    let pages = secret.into_inner().into_storage().unwrap();
+    assert_eq!(pages.as_ref().as_ptr(), address);
+    drop(pages);
+    released();
+
+    *wire.last_mut().unwrap() = 0xff;
+    ROOM.set(Room::After(0));
+    let decoded = scope.decode::<Secret>(&wire).map(|_| ());
+    let inspected = scope.inspect::<Secret>(&wire).map(|_| ());
+    ROOM.set(Room::Enough);
+    for refused in [decoded, inspected] {
+        assert!(
+            matches!(
+                refused,
+                Err(DecodeError::Invalid(dcbor::Error::InvalidUtf8 {
+                    valid_up_to: 65,
+                    error_len: Some(1)
+                }))
+            ),
+            "{refused:?}"
+        );
+    }
+    assert!(released().is_empty());
+    assert_eq!(governor.live_bytes(), 0);
+}
+
+/// Cancelled at every step, a verbatim secret's construction erases every
+/// byte it copied before its storage is released.
+#[test]
+fn a_verbatim_secret_stopped_at_any_step_erases_what_it_copied() {
+    type Secret = VerbatimText<Protected<Pages, str>>;
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut wire = vec![0x58, 130];
+    wire.extend_from_slice(&[b's'; 130]);
+    let mut partial = 0;
+    for cut in 0.. {
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        let mut decoding = scope.start_decode::<Secret>(&wire);
+        let complete =
+            (0..cut).any(|_| matches!(decoding.resume().unwrap(), Progress::Complete(_)));
+        let held = LIVE.get();
+        if !complete {
+            decoding.cancel();
+            assert!(
+                (0..10_000).any(|_| matches!(decoding.resume().unwrap(), Progress::Cancelled)),
+                "cut {cut}: cleanup did not finish"
+            );
+        }
+        drop(decoding);
+        assert_eq!(LIVE.get(), 0, "cut {cut}");
+        assert_eq!(governor.live_bytes(), 0, "cut {cut}");
+        let ends = released();
+        assert!(ends.iter().all(|(_, erased)| *erased), "cut {cut}");
+        if complete {
+            assert_eq!(ends.len(), 1);
+            break;
+        }
+        assert_eq!(ends.len(), held, "cut {cut}");
+        partial += held;
+    }
+    assert!(partial > 2, "no cut stopped a construction holding storage");
 }
 
 /// Inspection reads the secret where the caller's frame holds it: no storage

@@ -98,6 +98,16 @@ impl<S: ProtectedStorage, T: Content + ?Sized> Protected<S, T> {
     }
 }
 
+/// The text ([`Protected::content`]).
+///
+/// # Panics
+/// As [`Protected::content`].
+impl<S: ProtectedStorage> AsRef<str> for Protected<S, str> {
+    fn as_ref(&self) -> &str {
+        self.content()
+    }
+}
+
 impl<S: ProtectedStorage, T: Content + ?Sized> fmt::Debug for Protected<S, T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let length = self

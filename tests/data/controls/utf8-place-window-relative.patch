@@ -1,0 +1,11 @@
+--- src/bounded/decode/utf8.rs
++++ src/bounded/decode/utf8.rs
+@@ -53,7 +53,7 @@
+     match core::str::from_utf8(window) {
+         Ok(text) => Ok((text, end)),
+         Err(error) => {
+-            let valid_up_to = start + error.valid_up_to();
++            let valid_up_to = error.valid_up_to(); // Planted: the place within the window alone.
+             Err(DecodeError::Invalid(Error::InvalidUtf8 {
+                 valid_up_to,
+                 error_len: error

@@ -1,18 +1,21 @@
 //! A checked text's construction ([`CheckedText`]: [`StabilizedText`],
-//! [`AsciiText`], [`RuledText`]): the decoded text's length checked against
-//! the type's rule, then the text checked in windows of at most a quantum,
-//! each admitted before it is inspected; then the text built and reclaimed
-//! exactly as a `String` is, at the value's own place. One engine: each type
-//! states its rule and its wire profile, and its `Reclaim` and `InPlace`
-//! delegate here. A ruled text's rule is data its author declares
-//! ([`crate::TextRule`]), read by this engine alone, so no code of the
-//! author's runs inside a step.
+//! [`AsciiText`], [`RuledText`], [`VerbatimText`]): the decoded text's length
+//! checked against the type's rule, then the text checked in windows of at
+//! most a quantum, each admitted before it is inspected; then the text built
+//! and reclaimed exactly as its buffer is, at the value's own place. One
+//! engine: each type states its source, its rule, its buffer and its wire
+//! profile, and its `Reclaim` and `InPlace` delegate here. A ruled text's
+//! rule is data its author declares ([`crate::TextRule`]), read by this
+//! engine alone, so no code of the author's runs inside a step.
 //!
-//! dCBOR's decoder has already refused a text not in NFC before any binding
-//! sees it, so the check adds only the type's rule: a text the rule refuses
-//! is invalid input (the rule's [`crate::Error`]), found before the binding
-//! allocates anything of its own (the document it reads is already parsed
-//! and held by its caller).
+//! What the check adds depends on the source ([`Source`]). dCBOR's decoder
+//! has already refused a CBOR text that is not UTF-8 in NFC before any
+//! binding sees it, so only the type's rule is left. A byte string's content
+//! is no concern of the decoder, so a verbatim text's check validates it as
+//! UTF-8, by the parser's own validator (`decode/utf8.rs`), and says nothing
+//! of its normalization. Either way a refused text is invalid input, found
+//! before the binding allocates anything of its own (the document it reads
+//! is already parsed and held by its caller).
 //!
 //! Every step reads its source again: the node and its kind, a constant
 //! lookup, before the step's own admission, including a step whose
@@ -23,38 +26,88 @@
 
 extern crate alloc;
 use super::text::{
-    self, BufferClass, BufferObservation, BufferState, buffer_cost, buffer_remaining, copy_buffer,
-    reclaim_buffer,
+    self, Buffer, BufferClass, BufferObservation, BufferState, buffer_cost, buffer_remaining,
+    copy_buffer, reclaim_buffer,
 };
 use super::*;
-use crate::bounded::boundary::{Bound, Predicate, boundary};
+use crate::bounded::WriteWork;
+use crate::bounded::boundary::{Bound, Predicate};
 use crate::bounded::decode::DecodeError;
 use crate::bounded::decode::construction::reclamation::{Custody, Mode, Reduction};
-use crate::bounded::decode::construction::stable;
-use crate::bounded::{Capped, WriteWork};
-use crate::{AsciiText, RuledText, StabilizedText, TextRule};
+use crate::bounded::decode::utf8::{WINDOW, validate, window_end};
+use crate::{AsciiText, RuledText, StabilizedText, TextRule, VerbatimText};
 use alloc::string::String;
 
-/// A refinement of dCBOR text decoded by this engine: a type whose values
-/// are the NFC texts its rule does not refuse.
+/// Where a checked text's bytes lie in the document. What it carries is this
+/// module's alone to make and to read: the unchecked conversion of
+/// [`build_checked`] rests on it.
+#[derive(Clone, Copy)]
+pub(crate) struct Source<'a>(Carried<'a>);
+
+/// What a [`Source`] carries.
+#[derive(Clone, Copy)]
+enum Carried<'a> {
+    /// A CBOR text: UTF-8 in NFC, which the parse proved.
+    Text(&'a str),
+    /// A CBOR byte string: any bytes, which the check proves UTF-8.
+    Bytes(&'a [u8]),
+}
+
+impl<'a> Source<'a> {
+    /// Its bytes.
+    pub(crate) fn bytes(self) -> &'a [u8] {
+        match self.0 {
+            Carried::Text(text) => text.as_bytes(),
+            Carried::Bytes(bytes) => bytes,
+        }
+    }
+
+    /// A CBOR text's, none for a node of another kind.
+    fn text(kind: Kind<'a>) -> Option<Self> {
+        match kind {
+            Kind::Text(text) => Some(Self(Carried::Text(text))),
+            _ => None,
+        }
+    }
+
+    /// A CBOR byte string's, none for a node of another kind.
+    fn byte_string(kind: Kind<'a>) -> Option<Self> {
+        match kind {
+            Kind::Bytes(bytes) => Some(Self(Carried::Bytes(bytes))),
+            _ => None,
+        }
+    }
+}
+
+/// A text decoded by this engine: a type whose values are the texts its
+/// source ([`Self::source`]) carries and its rule does not refuse.
 ///
 /// # Safety
 ///
 /// An implementation keeps two obligations, and the `// SAFETY:` comment on
 /// it names each as `label:` (`tests/unsafe_census.rs`, `UNSAFE_TRAITS`):
 ///
-/// - *layout*: the type is `#[repr(transparent)]` over a `String`: its text
-///   lies at the value's own place (`text_slot`), and a value whose text the
-///   engine built is a valid value of the type once its length passed
-///   [`Self::length_refused`] and every byte of it passed
-///   [`Self::refused`].
+/// - *layout*: the type is `#[repr(transparent)]` over its
+///   [`Self::Buffer`]: its text lies at the value's own place (`text_slot`),
+///   and a value whose text the engine built is a valid value of the type
+///   once its length passed [`Self::length_refused`] and every byte of it
+///   passed [`Self::refused`].
 /// - *checks*: `refused` inspects each byte of its window a constant number
-///   of times, `length_refused` does constant work, and neither allocates
-///   nor unwinds: the check's cost ([`checked_cost`]) is one inspection per
-///   byte and one value for the last window.
+///   of times, `source` and `length_refused` do constant work, and none
+///   allocates or unwinds: the check's cost ([`checked_cost`]) is one
+///   inspection per byte and one value for the last window.
 pub(crate) unsafe trait CheckedText: Sized {
+    /// The text buffer it is transparent over and built as.
+    type Buffer: Buffer<Source = str>;
+
+    /// The text a node of `kind` carries for this type, none when the node
+    /// is of another kind: a CBOR text's, by default.
+    fn source(kind: Kind<'_>) -> Option<Source<'_>> {
+        Source::text(kind)
+    }
+
     /// The rule's refusal of the first code point of `window` it refuses,
-    /// if any. `window` is a whole number of scalars of a text in NFC.
+    /// if any. `window` is a whole number of scalars of the text.
     fn refused(window: &str, start: usize) -> Option<crate::Error>;
 
     /// The rule's refusal of a text of `length` bytes, if any: decided at
@@ -69,6 +122,8 @@ pub(crate) unsafe trait CheckedText: Sized {
 // `String`. checks: `first_unassigned` is one binary search of a constant
 // table per scalar, allocation-free and non-unwinding.
 unsafe impl CheckedText for StabilizedText {
+    type Buffer = String;
+
     fn refused(window: &str, _: usize) -> Option<crate::Error> {
         crate::stabilized_text::first_unassigned(window)
             .map(|c| crate::Error::UnassignedCodePoint(u32::from(c)))
@@ -79,6 +134,8 @@ unsafe impl CheckedText for StabilizedText {
 // checks: `first_non_ascii` compares each scalar once, allocation-free and
 // non-unwinding.
 unsafe impl CheckedText for AsciiText {
+    type Buffer = String;
+
     fn refused(window: &str, _: usize) -> Option<crate::Error> {
         crate::ascii_text::first_non_ascii(window).map(|c| crate::Error::NonAsciiText(u32::from(c)))
     }
@@ -91,6 +148,8 @@ unsafe impl CheckedText for AsciiText {
 // comparisons; each allocation-free and non-unwinding, the error they build
 // holding no allocation.
 unsafe impl<R: TextRule> CheckedText for RuledText<R> {
+    type Buffer = String;
+
     fn refused(window: &str, start: usize) -> Option<crate::Error> {
         crate::ruled_text::first_outside::<R>(window, start)
             .map(|c| crate::Error::TextOutsideRule(u32::from(c)))
@@ -101,13 +160,25 @@ unsafe impl<R: TextRule> CheckedText for RuledText<R> {
     }
 }
 
-/// Checking a window of the decoded text: one value and at most a quantum,
-/// every byte of the window inspected once.
-const CHECK: Capped<Caller> = Capped::new(Caller, 1, stable::QUANTUM as u64);
+// SAFETY: layout: `VerbatimText<B>` is `#[repr(transparent)]` over its
+// buffer. checks: it has no rule beyond UTF-8, which the engine validates as
+// it admits each window of a byte string (`utf8::validate`); `source` reads
+// the node's kind alone.
+unsafe impl<B: Buffer<Source = str>> CheckedText for VerbatimText<B> {
+    type Buffer = B;
+
+    fn source(kind: Kind<'_>) -> Option<Source<'_>> {
+        Source::byte_string(kind)
+    }
+
+    fn refused(_: &str, _: usize) -> Option<crate::Error> {
+        None
+    }
+}
 
 /// The bytes every window but the last covers at least
 /// ([`text::scalar_window`]).
-const CHECKED: u64 = text::scalar_window(CHECK.cap());
+const CHECKED: u64 = text::scalar_window(WINDOW.cap());
 
 /// A checked text's construction state: the bytes of the decoded text
 /// checked so far, then the `String` it is built as. Checking completes
@@ -164,11 +235,11 @@ impl<P> Reduction for CheckedState<P> {
 /// The text inside a checked text's slot, with its own state.
 fn text_slot<'c, T: CheckedText, M: Mode, P>(
     slot: Slot<'c, T, CheckedState<P>, M>,
-) -> Slot<'c, String, BufferState<P>, M> {
-    // SAFETY: `T` is transparent over its `String` (`CheckedText`), so the
+) -> Slot<'c, T::Buffer, BufferState<P>, M> {
+    // SAFETY: `T` is transparent over its buffer (`CheckedText`), so the
     // text lies at the value's own place, reached by a cast alone; the
     // text's state is its own custody, the state's `text` field.
-    unsafe { slot.child(|value| value.cast::<String>(), |state| &mut state.text) }
+    unsafe { slot.child(|value| value.cast::<T::Buffer>(), |state| &mut state.text) }
 }
 
 /// A checked text's cleanup step: the text's ([`reclaim_buffer`]).
@@ -176,26 +247,30 @@ fn reclaim_checked<T: CheckedText, A: Allocator>(
     slot: Slot<'_, T, CheckedState<A::Permit>>,
     cleanup: &mut Cleanup<'_, A>,
 ) -> BoundedResult<Reclaimed, A> {
-    reclaim_buffer::<String, A>(text_slot(slot), cleanup)
+    reclaim_buffer::<T::Buffer, A>(text_slot(slot), cleanup)
 }
 
-/// The cost of a checked text: the text's ([`buffer_cost`]), and the check
-/// before it. Fixed: the last window's value. Per byte: every byte
-/// inspected once, and every window but the last covering at least
+/// The cost of a checked text of buffer `H`: the text's ([`buffer_cost`]),
+/// and the check before it. Fixed: the last window's value. Per byte: every
+/// byte inspected once, and every window but the last covering at least
 /// [`CHECKED`] bytes, so its values are at most `PER_BYTE_SCALE / CHECKED`
 /// sixty-fourths per byte, rounded up. The check holds nothing.
-pub(crate) const fn checked_cost<P>() -> Option<ConstructionCost> {
+pub(crate) const fn checked_cost<H, P>() -> Option<ConstructionCost> {
     let check = ConstructionCost {
-        fixed: Unit::new(Caller, CHECK.values(), 0).bound(),
+        fixed: Unit::new(Caller, WINDOW.values(), 0).bound(),
         per_byte: ResourceBound {
-            values: cost!(CHECK.values().checked_mul(PER_BYTE_SCALE.div_ceil(CHECKED))),
+            values: cost!(
+                WINDOW
+                    .values()
+                    .checked_mul(PER_BYTE_SCALE.div_ceil(CHECKED))
+            ),
             bytes: PER_BYTE_SCALE,
             allocated: 0,
             peak: 0,
             retained: 0,
         },
     };
-    cost!(buffer_cost::<String, P>()).checked_add(check)
+    cost!(buffer_cost::<H, P>()).checked_add(check)
 }
 
 /// A checked text's rule as data: the one windowed rule check, which typed
@@ -203,6 +278,7 @@ pub(crate) const fn checked_cost<P>() -> Option<ConstructionCost> {
 /// (`decode::project`) both run.
 #[derive(Clone, Copy)]
 pub struct Windows {
+    source: fn(Kind<'_>) -> Option<Source<'_>>,
     refused: fn(&str, usize) -> Option<crate::Error>,
     length_refused: fn(usize) -> Option<crate::Error>,
 }
@@ -211,48 +287,55 @@ impl Windows {
     /// `T`'s rule.
     pub(crate) const fn of<T: CheckedText>() -> Self {
         Self {
+            source: T::source,
             refused: T::refused,
             length_refused: T::length_refused,
         }
     }
 
-    /// Check the next window of `source`, from byte `start`: at most a
-    /// quantum, ending on a scalar, admitted before any byte of it is
-    /// inspected. Its end, or the rule's refusal of the first code point it
-    /// refuses within it. The first window (`start` 0) decides the text's
-    /// length first: a length the rule refuses is refused by one admitted
-    /// unit of one value, no byte inspected.
+    /// The text a node of `kind` carries under this rule, none when the node
+    /// is of another kind.
+    pub(crate) fn source(self, kind: Kind<'_>) -> Option<Source<'_>> {
+        (self.source)(kind)
+    }
+
+    /// Check the next window of `source`, from byte `start`, every byte
+    /// before it checked: at most a quantum, ending on a scalar
+    /// ([`window_end`]), admitted before any byte of it is inspected. Its
+    /// end; or the refusal of the first byte that is not UTF-8
+    /// ([`validate`]), of a byte string's window; or the rule's refusal of
+    /// the first code point it refuses within it. The first window (`start`
+    /// 0) decides the text's length first: a length the rule refuses is
+    /// refused by one admitted unit of one value, no byte inspected.
     pub(crate) fn check<A: Allocator>(
         self,
-        source: &str,
+        source: Source<'_>,
         start: usize,
         a: &mut A,
     ) -> ConstructResult<usize, A> {
-        if Bound::new(Predicate::Payload, source.len()).exceeded(a, start)
-            || !source.is_char_boundary(start)
-        {
+        let length = source.bytes().len();
+        if Bound::new(Predicate::Payload, length).exceeded(a, start) {
             return Err(BoundedError::PlanMismatch.into());
         }
         if let Some(refusal) = (start == 0)
-            .then(|| (self.length_refused)(source.len()))
+            .then(|| (self.length_refused)(length))
             .flatten()
         {
-            CHECK.admit(a, 0)?;
+            WINDOW.admit(a, 0)?;
             return Err(DecodeError::Invalid(refusal));
         }
-        let remaining = source.len() - start;
-        let mut end = start + Bound::new(Predicate::Quantum, stable::QUANTUM).clamp(a, remaining);
-        // A boundary is at most three bytes before the end: a scalar is at
-        // most four bytes.
-        while boundary!(a, Predicate::Payload, end, start).is_gt() && !source.is_char_boundary(end)
-        {
-            end -= 1;
-        }
-        if end == start && remaining != 0 {
-            return Err(BoundedError::PlanMismatch.into());
-        }
-        CHECK.admit(a, (end - start) as u64)?;
-        match (self.refused)(&source[start..end], start) {
+        let (window, end) = match source.0 {
+            Carried::Text(text) => {
+                let end = window_end(text.as_bytes(), start, a)?;
+                // None only for a start inside a scalar, which no window
+                // ends on.
+                let window = text.get(start..end).ok_or(BoundedError::PlanMismatch)?;
+                WINDOW.admit(a, window.len() as u64)?;
+                (window, end)
+            }
+            Carried::Bytes(bytes) => validate(bytes, start, a)?,
+        };
+        match (self.refused)(window, start) {
             Some(refusal) => Err(DecodeError::Invalid(refusal)),
             None => Ok(end),
         }
@@ -281,18 +364,29 @@ where
     T: CheckedText + Reclaim<A, State = CheckedState<A::Permit>>,
     A: Allocator,
 {
-    let Some(Kind::Text(text)) = ctx.node().map(|n| n.kind()) else {
+    let Some(source) = ctx.node().and_then(|node| T::source(node.kind())) else {
         return rejected(a);
     };
     let assembly = ctx.assembly();
     let (mut slot, pending) = ctx.into_acquiring();
     let checked = slot.custody().checked;
-    if checked != text.len() || T::length_refused(text.len()).is_some() {
-        let end = Windows::of::<T>().check(text, checked, a)?;
+    let length = source.bytes().len();
+    if checked != length || T::length_refused(length).is_some() {
+        let end = Windows::of::<T>().check(source, checked, a)?;
         slot.custody().checked = end;
         return Ok(Building::Progress);
     }
-    let built = copy_buffer::<String, A>(text, text_slot(slot), pending, a)?;
+    let text = match source.0 {
+        Carried::Text(text) => text,
+        // SAFETY: `checked` began at zero and advanced only over windows
+        // `Windows::check` accepted, each validated as whole UTF-8
+        // (`utf8::validate`) and beginning where the one before it ended; it
+        // equals the length, so every byte is validated, and valid strings
+        // concatenate to a valid string. The context's one node is the same
+        // immutable input at every step.
+        Carried::Bytes(bytes) => unsafe { core::str::from_utf8_unchecked(bytes) },
+    };
+    let built = copy_buffer::<T::Buffer, A>(text, text_slot(slot), pending, a)?;
     // SAFETY: every byte was checked by `T`'s rule before the copy began,
     // and the buffer engine reports `Done` only once every byte is copied
     // into the text at the value's place (`T` is transparent over it), its
@@ -409,7 +503,7 @@ unsafe impl<R: TextRule, A: Allocator> Reclaim<A> for RuledText<R> {
     }
 }
 
-// SAFETY: admission: each window is admitted (`CHECK`) before any byte of it
+// SAFETY: admission: each window is admitted (`WINDOW`) before any byte of it
 // is inspected, and the text is then built by `copy_buffer`, which admits
 // each phase first. state: checking writes nothing and acquires nothing; a
 // refused or rejected window leaves the state as it was, and `checked` is
@@ -423,7 +517,7 @@ unsafe impl<R: TextRule, A: Allocator> Reclaim<A> for RuledText<R> {
 // continue, nothing changed; a node not a text is refused by one admitted
 // unit. cost: `checked_cost`, the text's and the check's.
 unsafe impl<A: Allocator> InPlace<A> for StabilizedText {
-    const COST: ConstructionCost = crate::const_cost!(checked_cost::<A::Permit>());
+    const COST: ConstructionCost = crate::const_cost!(checked_cost::<String, A::Permit>());
     /// Any NFC text may be stabilized: strict validation.
     const WIRE: crate::bounded::decode::Options = crate::bounded::decode::Options::TEXT;
 
@@ -437,7 +531,7 @@ unsafe impl<A: Allocator> InPlace<A> for StabilizedText {
 
 // SAFETY: the engine's (`build_checked`), as `StabilizedText`'s above; only
 // the rule (`CheckedText::refused`) and the wire profile differ. admission:
-// each window is admitted (`CHECK`) before any byte of it is inspected, then
+// each window is admitted (`WINDOW`) before any byte of it is inspected, then
 // `copy_buffer` admits each phase first. state: checking writes nothing and
 // acquires nothing; a refused or rejected window leaves the state as it
 // was, and `checked` is recorded before the step returns; every phase of the
@@ -449,7 +543,7 @@ unsafe impl<A: Allocator> InPlace<A> for StabilizedText {
 // a phase it does not continue; a node not a text is refused by one admitted
 // unit. cost: `checked_cost`, the text's and the check's.
 unsafe impl<A: Allocator> InPlace<A> for AsciiText {
-    const COST: ConstructionCost = crate::const_cost!(checked_cost::<A::Permit>());
+    const COST: ConstructionCost = crate::const_cost!(checked_cost::<String, A::Permit>());
     /// Every ASCII text is proven NFC by the quick check, so a text the
     /// quick check does not prove is no ASCII text: refused before any
     /// normalization runs ([`crate::bounded::decode::TextPolicy::QuickOnly`]).
@@ -466,7 +560,7 @@ unsafe impl<A: Allocator> InPlace<A> for AsciiText {
 // SAFETY: the engine's (`build_checked`), as `StabilizedText`'s above; only
 // the rule, `R`'s constants read by `CheckedText`'s impl, and the wire
 // profile differ. admission: the length is decided, and each window
-// admitted (`CHECK`), before any byte of it is inspected, then `copy_buffer`
+// admitted (`WINDOW`), before any byte of it is inspected, then `copy_buffer`
 // admits each phase first. state: checking writes nothing and acquires
 // nothing; a refused or rejected window leaves the state as it was, and
 // `checked` is recorded before the step returns; every phase of the text is
@@ -481,7 +575,7 @@ unsafe impl<A: Allocator> InPlace<A> for AsciiText {
 unsafe impl<R: TextRule, A: Allocator> InPlace<A> for RuledText<R> {
     const COST: ConstructionCost = {
         let () = RuledText::<R>::WELL_FORMED;
-        crate::const_cost!(checked_cost::<A::Permit>())
+        crate::const_cost!(checked_cost::<String, A::Permit>())
     };
     /// An ASCII rule's texts are all proven NFC by the quick check, so a
     /// text it does not prove is refused before normalization runs; any
@@ -519,6 +613,79 @@ unsafe impl crate::bounded::encoding::TransferableSchema for AsciiText {}
 // child.
 unsafe impl<R: TextRule> crate::bounded::encoding::TransferableSchema for RuledText<R> {}
 
+// SAFETY: the engine's, as `StabilizedText`'s above, over the buffer `B`.
+// initial: nothing checked and the text's initial buffer state. state:
+// `checked` and the text's buffer state record everything; the bytes checked
+// hold nothing. admission, cleanup, done and order: every unit is the text's
+// (`reclaim_buffer`) at the text's own slot (`text_slot`): admission: each
+// admitted before it runs, a refusal changing nothing. cleanup: a byte
+// buffer's, erasing its bytes in admitted windows, then dropping the buffer,
+// recorded freed first; nothing is allocated and the engine never unwinds.
+// done: `Done` once its bytes are erased and its buffer and permits
+// released. order: a step after `Done` reports `Done`; the count and
+// observation read the state alone. depth: a leaf. count:
+// `buffer_remaining` of the text.
+unsafe impl<B: Buffer<Source = str>, A: Allocator> Reclaim<A> for VerbatimText<B> {
+    const DISPATCH_DEPTH: usize = 1;
+    type State = CheckedState<A::Permit>;
+    const INITIAL: Self::State = CheckedState::INITIAL;
+
+    fn reclaim_step(
+        slot: Slot<'_, Self, Self::State>,
+        cleanup: &mut Cleanup<'_, A>,
+    ) -> BoundedResult<Reclaimed, A> {
+        reclaim_checked(slot, cleanup)
+    }
+
+    fn remaining(mut slot: PeekSlot<'_, Self, Self::State>) -> Option<u64> {
+        buffer_remaining(&mut slot.custody().text)
+    }
+
+    /// The text's: the check holds none.
+    fn observe_permits(
+        mut slot: PeekSlot<'_, Self, Self::State>,
+        sink: &mut dyn CustodySink<A::Permit>,
+    ) -> PermitsObserved {
+        text::buffer_permits(&mut slot.custody().text, sink)
+    }
+}
+
+// SAFETY: the engine's (`build_checked`), as `StabilizedText`'s above; the
+// source is a byte string, validated as UTF-8 as it is checked, and the
+// buffer is `B`. admission: each window is admitted (`WINDOW`) before any
+// byte of it is inspected, then `copy_buffer` admits each phase first.
+// state: checking writes nothing and acquires nothing; a refused or rejected
+// window leaves the state as it was, and `checked` is recorded before the
+// step returns; every phase of the text is the text's state, which cleanup
+// reclaims. done: `Done` only once every byte is validated and copied.
+// escape: the buffer's pointer is used within the step that reads it.
+// provenance: the text is built at the value's place, its own by the
+// transparent representation (`text_slot`). order: a window past the bytes
+// is refused `PlanMismatch`, and the copy refuses a phase it does not
+// continue; a node not a byte string is refused by one admitted unit. cost:
+// `checked_cost`, the text's and the check's.
+unsafe impl<B: Buffer<Source = str>, A: Allocator> InPlace<A> for VerbatimText<B> {
+    const COST: ConstructionCost = crate::const_cost!(checked_cost::<B, A::Permit>());
+    /// A byte string: no nesting, and no CBOR text.
+    const WIRE: crate::bounded::decode::Options = crate::bounded::decode::Options::SCALAR;
+
+    fn build_step<'b>(
+        ctx: BindingContext<'b, '_, '_, '_, Self, A>,
+        a: &mut A,
+    ) -> ConstructResult<Building<'b, Self>, A> {
+        build_checked(ctx, a)
+    }
+}
+
+// SAFETY: references: a head, then the text's bytes, borrowed from the
+// value, which `B: Sync` lets any thread read while the value is retained.
+// cursors: none, no instruction is `Entries`. recursion: none, no
+// instruction is a child.
+unsafe impl<B: Buffer<Source = str> + AsRef<str> + Sync>
+    crate::bounded::encoding::TransferableSchema for VerbatimText<B>
+{
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,7 +699,7 @@ mod tests {
     fn a_checked_texts_cost_is_its_texts_and_one_inspection_per_byte() {
         assert_eq!(CHECKED, 61);
         let text = <String as InPlace<Limits>>::COST;
-        let cost = checked_cost::<Reservation>().expect("the cost fits in u64");
+        let cost = checked_cost::<String, Reservation>().expect("the cost fits in u64");
         assert_eq!(cost, <StabilizedText as InPlace<Limits>>::COST);
         assert_eq!(cost, <AsciiText as InPlace<Limits>>::COST);
         assert_eq!(
@@ -618,7 +785,7 @@ mod tests {
     /// rule: quick-only for an ASCII rule, strict normalization otherwise.
     #[test]
     fn a_ruled_texts_cost_is_the_engines_and_its_profile_its_rules() {
-        let cost = checked_cost::<Reservation>().expect("the cost fits in u64");
+        let cost = checked_cost::<String, Reservation>().expect("the cost fits in u64");
         assert_eq!(cost, <RuledText<Identifier> as InPlace<Limits>>::COST);
         assert_eq!(cost, <RuledText<Combining> as InPlace<Limits>>::COST);
         assert_eq!(

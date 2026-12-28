@@ -32,10 +32,10 @@
 6473	6015	joint	observed	published	-	owned preparation of 500 empty strings: public peak
 6473	5695	joint	observed	published	-	owned preparation of 500 empty strings: public retained
 1	1	measured	observed	exact	-	retired copy: Release values
-40668294	1961959	joint	observed	published	-	typed decode chain of 16 texts of 400 pairs: public bytes
-2525917	384649	joint	observed	published	-	typed decode chain of 16 texts of 400 pairs: public values
-2573886	140407	joint	observed	published	-	typed decode chain of 4 texts of 100 pairs: public bytes
-159325	24581	joint	observed	published	-	typed decode chain of 4 texts of 100 pairs: public values
+40591299	1936247	joint	observed	published	-	typed decode chain of 16 texts of 400 pairs: public bytes
+2525917	372233	joint	observed	published	-	typed decode chain of 16 texts of 400 pairs: public values
+2569035	138779	joint	observed	published	-	typed decode chain of 4 texts of 100 pairs: public bytes
+159325	23801	joint	observed	published	-	typed decode chain of 4 texts of 100 pairs: public values
 1604372	848411	joint	observed	published	-	typed decode chain of 4000 empty strings: public allocated
 659377	651035	joint	observed	published	-	typed decode chain of 4000 empty strings: public peak
 659377	651035	joint	observed	published	-	typed decode chain of 4000 empty strings: public retained

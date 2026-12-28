@@ -35,7 +35,7 @@ use core::marker::PhantomData;
 use super::construction::in_place::checked::Windows;
 use super::construction::in_place::fixed_bytes::exact;
 use super::construction::in_place::scalars::Scalar;
-use super::construction::in_place::text::{Content, inline};
+use super::construction::in_place::text::{Buffer, Content, inline};
 use super::{Children, ConstructResult, DecodeError, Kind, Node, wrong_type as wrong};
 use crate::Error;
 use crate::bounded::{Allocator, BoundedError, widen};
@@ -195,6 +195,20 @@ impl<R: crate::TextRule> Project for crate::RuledText<R> {
     }
     fn view<'d, 'a>(checked: Checked<'d, 'a, Self>) -> &'a str {
         held(checked.node)
+    }
+}
+
+/// The text where its byte string lies in the input, whatever buffer its
+/// construction would fill: inspection copies nothing. Viewing it validates
+/// the bytes again, a scan of the text, since a node can be presented as
+/// checked that was not ([`Checked::__part`]).
+impl<B: Buffer<Source = str>> Project for crate::VerbatimText<B> {
+    type View<'d, 'a> = &'a str;
+    fn rule() -> Rule {
+        Rule::Text(Windows::of::<Self>())
+    }
+    fn view<'d, 'a>(checked: Checked<'d, 'a, Self>) -> &'a str {
+        core::str::from_utf8(held::<[u8]>(checked.node)).unwrap_or_else(|_| unchecked())
     }
 }
 

@@ -84,6 +84,10 @@
 //!     and `.within` (section 3.8.5) intersect, with no complement. None
 //!     requires a nonzero first byte, so the leading-zero rule has no CDDL
 //!     form;
+//!   - `VerbatimText` (`verbatim_text.rs`): a byte string accepted exactly
+//!     when its bytes are UTF-8. Of a byte string's controls, listed above,
+//!     none constrains its bytes to an encoding, and `.regexp` applies to
+//!     text strings only;
 //!   - hash sets (`set.rs` `distinct`, :131-148): an array accepted exactly
 //!     when no two elements convert to one `T`. An array's group constrains
 //!     each element by its own entry and occurrence (sections 2.1, 3.2);

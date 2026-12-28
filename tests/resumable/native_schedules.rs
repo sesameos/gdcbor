@@ -18,8 +18,10 @@ use unicode_normalization::{IsNormalized, is_nfc_quick};
 
 #[test]
 fn header_and_first_payload_admissions_are_separately_observed() {
-    let mut wire = vec![0x78, 0x18];
-    wire.extend_from_slice(b"abcdefghijklmnopqrstuvwx");
+    // 130 bytes: two whole windows, then one of two bytes.
+    let text = "abcdefghijklmnopqrstuvwxyz".repeat(5);
+    let mut wire = vec![0x78, 130];
+    wire.extend_from_slice(text.as_bytes());
     let baseline = retained_case(
         decoder(&wire),
         decode_turns(wire.len()),
@@ -30,9 +32,10 @@ fn header_and_first_payload_admissions_are_separately_observed() {
         (Phase::Header, 0, 0),
         (Phase::Header, 1, 0),
         (Phase::Interpret, 2, 0),
-        (Phase::Utf8, 2, 1),
-        (Phase::Utf8, 2, 23),
-        (Phase::Complete, 2, 24),
+        (Phase::Utf8, 2, 0),
+        (Phase::Utf8, 2, 64),
+        (Phase::Utf8, 2, 128),
+        (Phase::Complete, 2, 130),
     ] {
         suite(|run, policy| {
             run.holding(
@@ -75,7 +78,7 @@ fn header_and_first_payload_admissions_are_separately_observed() {
                                 m.assert_units(TURN);
                                 assert_eq!(
                                     document.root().kind(),
-                                    dcbor::bounded::decode::Kind::Text("abcdefghijklmnopqrstuvwx")
+                                    dcbor::bounded::decode::Kind::Text(&text)
                                 );
                                 assert!(m.live_bytes() > 0);
                                 assert_eq!(document.root().encoded(), wire);

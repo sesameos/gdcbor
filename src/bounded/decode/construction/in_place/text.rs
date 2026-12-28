@@ -301,7 +301,8 @@ impl Content for str {
 /// ([`copy_buffer`], [`reclaim_buffer`]): `String`, `ByteString`, and
 /// [`Protected`](super::Protected) over storage its owner supplies. The
 /// engine reaches the bytes only through [`Self::storage`], so what holds
-/// them is the header's own matter.
+/// them is the header's own matter. Its module is private to the crate, so no
+/// other type implements it.
 ///
 /// # Safety
 /// An implementation keeps four obligations, and the `// SAFETY:` comment on
@@ -316,7 +317,7 @@ impl Content for str {
 /// - *length*: a header whose length is set over the concatenation of
 ///   pieces of [`Self::Source`] values, each piece starting and ending where
 ///   [`Content::boundary`] allows, is a valid header.
-pub(crate) unsafe trait Buffer: Sized {
+pub unsafe trait Buffer: Sized {
     /// What the header is copied from and holds.
     type Source: Content + ?Sized;
     /// The empty header, written before its bytes are reserved.

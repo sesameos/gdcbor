@@ -199,6 +199,11 @@ protected-length-unchecked	tests/data/controls/protected-length-unchecked.patch	
 ruled-length-unchecked	tests/data/controls/ruled-length-unchecked.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::a_ruled_text_refuses_its_rules_lengths_and_code_points	-	failed	"" was not refused by its length
 ruled-rule-unchecked	tests/data/controls/ruled-rule-unchecked.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::a_ruled_text_refuses_its_rules_lengths_and_code_points	-	failed	a code point outside the rule was not refused by it
 ruled-wire-normalizing	tests/data/controls/ruled-wire-normalizing.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::a_ruled_text_refuses_its_rules_lengths_and_code_points	-	failed	an unproven text reached an ASCII rule's binding
+# The windowed UTF-8 validation (decode/utf8.rs), one plant each: a refusal's
+# place counted from its window, not from the payload; and a window that ends
+# inside a scalar, so valid text is refused.
+utf8-place-window-relative	tests/data/controls/utf8-place-window-relative.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::utf8::tests::windows_agree_with_the_whole_payloads_validation	-	failed	bytes, before
+utf8-window-splits-scalar	tests/data/controls/utf8-window-splits-scalar.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::utf8::tests::windows_agree_with_the_whole_payloads_validation	-	failed	bytes, before
 # A closed record's unknown key skipped by the bounded field engine as an
 # open record's is (fields.rs, Search): the symbolic decoder still refuses.
 fields-closed-key-skipped	tests/data/controls/fields-closed-key-skipped.patch	native	nightly	dcbor	all	fast	derive	a_closed_record_refuses_every_key_no_field_names	-	failed	between the fields: the bounded decoder

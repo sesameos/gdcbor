@@ -132,6 +132,10 @@ not fabricate missing variants by copying another configuration's results. Use t
 whose identity should appear in the records; the script uses that shell directly and does not
 install or switch tools.
 
+`bash tests/record-evidence.sh record-ratios` records the tightness ratios and admission traces of
+all four variants alone, for a change that moves no recording budget and no matrix cost. It ends
+with the same evidence check, which reads the budgets it did not record.
+
 Review deltas against their mechanisms: FF-17 moves release charges to acquisition; staged arenas
 add metadata acquisition and release; merge scratch grows geometrically across retained runs.
 Observation-only changes and one-pass refusal must leave successful admission traces unchanged.
@@ -1680,8 +1684,13 @@ registry names each exact instantiated test:
   an ASCII text's binding". Under its own control, `ascii-wire-normalizing-parse`, the same diff is
   observed at the parse: `an_ascii_text_is_decoded_under_quick_checks_alone` must fail with "an
   ASCII text's parse normalized an unproven text".
+- `utf8-place-window-relative.patch` and `utf8-window-splits-scalar.patch` plant defects of the one
+  windowed UTF-8 validator (`decode/utf8.rs`), which the parse and a verbatim text's construction
+  share: a refusal naming its place within its window instead of the whole payload, and a window
+  ending inside a scalar. `windows_agree_with_the_whole_payloads_validation`, which holds every
+  outcome to `core::str::from_utf8` on the whole payload, must fail on each.
 - `ruled-length-unchecked.patch` never decides a ruled text's length (`in_place/checked.rs`,
-  `check_window` and `build_checked`), so the empty text, below its rule's least length, is built:
+  `Windows::check` and `build_checked`), so the empty text, below its rule's least length, is built:
   `a_ruled_text_refuses_its_rules_lengths_and_code_points` must fail with
   `"" was not refused by its length`.
 - `ruled-rule-unchecked.patch` refuses no code point in a ruled text's bounded check

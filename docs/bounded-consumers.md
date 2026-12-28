@@ -324,6 +324,34 @@ where its text type is first used (E0080).
 - A type wanting its own name and inherent methods over a rule wraps it in a newtype, whose derived
   codecs delegate to the ruled text's.
 
+### Verbatim text
+
+`VerbatimText` is UTF-8 text kept exactly as given, in any normalization: a file name, a search
+query, a clipboard, any text that another spelling of the same characters would change. A dCBOR text
+string must be in NFC, so an encoder composes a text that is not; a byte string's one rule is a
+definite length. A verbatim text is therefore a CBOR byte string (major type 2) of its UTF-8, and
+the type, not the wire, says that it is text. Two texts are equal when their characters are: `é` as
+one code point and as two are different values with different encodings.
+
+- Construction (`From<String>`, `From<&str>`) refuses nothing. `TryFrom<CBOR>` refuses bytes that
+  are not UTF-8 as `Error::InvalidUtf8` and any other value, a CBOR text included, as
+  `Error::WrongType`, so a text has one encoding.
+- Bounded decoding validates the byte string in windows of at most a quantum, each ending before a
+  byte that begins a scalar and admitted before it is inspected, by the checker that validates every
+  CBOR text, before the binding allocates anything of its own. `Error::InvalidUtf8` reports what
+  `core::str::from_utf8` reports of the whole string, the length of its valid prefix and of the
+  invalid sequence, and never the bytes. The text is then built and reclaimed as a `String` is. Its
+  `COST` is `StabilizedText`'s; its wire profile is a scalar's (no nesting, no text).
+- `VerbatimText<Protected<S, str>>` holds a secret text in storage its owner supplies
+  (`ProtectedStorage`): bytes that are not text are refused before that storage is reserved, and
+  every byte copied is erased before a construction that fails or is cancelled releases it.
+  `from_inner` and `into_inner` move the storage in and out.
+- A `VerbatimText` in a `String` is read as `&str` with no further check. Reading one from protected
+  storage, and viewing one in an inspected message, scans it again: the first because the storage is
+  the owner's code, the second because a view is built from the input alone.
+- It has no CDDL rule: no control of a byte string requires its bytes to be UTF-8 (RFC 8610, section
+  3.8), so `bstr` would admit what the decoder refuses.
+
 ### Inline text
 
 `InlineText<N>` stores UTF-8 text inline with a capacity of `N` bytes, not characters.
