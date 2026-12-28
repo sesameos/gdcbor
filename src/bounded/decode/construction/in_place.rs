@@ -53,7 +53,7 @@ pub use entries::{
     EntryObservation as MapEntryObservation, EntryRecord as MapEntryRecord, MapEntry,
 };
 mod members;
-pub use members::CanonicalSet;
+pub use members::{CanonicalSet, MemberOf};
 mod vector;
 pub use vector::{
     ElementObservation, Phase as SequencePhase, SequenceClass, SequenceCustody, SequenceObservation,

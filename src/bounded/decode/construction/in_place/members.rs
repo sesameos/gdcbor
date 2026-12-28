@@ -48,30 +48,63 @@ impl<T: CanonicalKey> CanonicalMap<T, ()> {
         self.insert(member, ()).map(|held| held.is_none())
     }
 
-    /// Whether `other` holds every member of this set: one pass over both,
-    /// each in canonical order.
-    pub fn is_subset(&self, other: &Self) -> bool {
-        let mut held = other.members();
-        self.members().all(|member| {
-            loop {
-                let Some(candidate) = held.next() else {
-                    break false;
-                };
-                match candidate.canonical_cmp(member) {
-                    Ordering::Less => {}
-                    Ordering::Equal => break true,
-                    Ordering::Greater => break false,
+    /// Every member of either set once, in canonical order, each with which
+    /// of the two holds it: one pass over both, borrowing both and copying
+    /// nothing. The union is every item, the intersection those of
+    /// [`MemberOf::Both`], a difference those of one side; a caller counts
+    /// its selection (the iterator is `Clone`) to reserve a result exactly.
+    pub fn merged<'a>(
+        &'a self,
+        other: &'a Self,
+    ) -> impl Iterator<Item = (&'a T, MemberOf)> + Clone + 'a {
+        let mut left = self.entries();
+        let mut right = other.entries();
+        core::iter::from_fn(move || {
+            let order = match (left.first(), right.first()) {
+                (Some(ours), Some(theirs)) => ours.key.canonical_cmp(&theirs.key),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => return None,
+            };
+            let (from, holder) = match order {
+                Ordering::Less => (&mut left, MemberOf::Left),
+                Ordering::Greater => (&mut right, MemberOf::Right),
+                Ordering::Equal => {
+                    right = right.get(1..)?;
+                    (&mut left, MemberOf::Both)
                 }
-            }
+            };
+            let (member, rest) = from.split_first()?;
+            *from = rest;
+            Some((&member.key, holder))
         })
     }
+
+    /// Whether `other` holds every member of this set: the merge of the two
+    /// finds none that this set alone holds.
+    pub fn is_subset(&self, other: &Self) -> bool {
+        self.merged(other)
+            .all(|(_, holder)| holder != MemberOf::Left)
+    }
+}
+
+/// Which of two merged sets holds a member ([`CanonicalMap::merged`]): the
+/// set the merge was called on is the left one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberOf {
+    /// The left set alone.
+    Left,
+    /// The right set alone.
+    Right,
+    /// Both sets.
+    Both,
 }
 
 impl<T> CanonicalMap<T, ()> {
     /// Each member, in the set's order. A held member cannot be changed, so
     /// the order holds.
-    pub fn members(&self) -> impl ExactSizeIterator<Item = &T> {
-        self.iter().map(|(member, _)| member)
+    pub fn members(&self) -> impl ExactSizeIterator<Item = &T> + Clone {
+        self.entries().iter().map(|entry| &entry.key)
     }
 }
 
@@ -209,6 +242,57 @@ mod tests {
         assert!(Names::default().is_subset(&narrow));
         assert!(!of(&["a"]).is_subset(&narrow));
         assert_eq!(narrow.canonical_cmp(&wide), Ordering::Less);
+    }
+
+    /// A merge yields each member of either set once, in canonical order,
+    /// with the side that holds it; it is the same from either side but for
+    /// the sides' names, and an empty set contributes nothing.
+    #[test]
+    fn a_merge_yields_each_member_once_with_its_holder() {
+        use MemberOf::{Both, Left, Right};
+        let of = |members: &[&str]| {
+            let mut set = Names::default();
+            for member in members {
+                set.add(name(member)).expect("storage");
+            }
+            set
+        };
+        let merged = |left: &Names, right: &Names| -> Vec<(String, MemberOf)> {
+            left.merged(right)
+                .map(|(member, holder)| (String::from(member.as_str()), holder))
+                .collect()
+        };
+        let left = of(&["b", "aa", "abc"]);
+        let right = of(&["c", "aa", "zzzz"]);
+        let expected = [
+            ("b", Left),
+            ("c", Right),
+            ("aa", Both),
+            ("abc", Left),
+            ("zzzz", Right),
+        ]
+        .map(|(member, holder)| (String::from(member), holder));
+        assert_eq!(merged(&left, &right), expected);
+        let mirrored = expected.clone().map(|(member, holder)| {
+            let holder = match holder {
+                Left => Right,
+                Right => Left,
+                Both => Both,
+            };
+            (member, holder)
+        });
+        assert_eq!(merged(&right, &left), mirrored);
+        // The union's count and the intersection's, from clones of one pass.
+        let pass = left.merged(&right);
+        assert_eq!(pass.clone().count(), 5);
+        assert_eq!(pass.filter(|(_, holder)| *holder == Both).count(), 1);
+        let empty = Names::default();
+        assert!(merged(&empty, &empty).is_empty());
+        assert_eq!(
+            merged(&left, &empty),
+            [("b", Left), ("aa", Left), ("abc", Left)].map(|(m, h)| (String::from(m), h))
+        );
+        assert!(left.merged(&left).all(|(_, holder)| holder == Both));
     }
 
     /// Each key's canonical comparison is the bytewise comparison of the

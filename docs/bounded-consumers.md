@@ -475,6 +475,9 @@ the order dCBOR writes them: by encoded key, so a shorter text comes before a lo
   this crate beyond the map's.
 - `add` puts a member in, reporting whether it was new; `contains` and `is_subset` ask; `members`
   reads them in order. Everything else is the map's: `remove`, `retain`, `try_reserve`, `len`.
+- `merged` reads two sets in one pass: every member of either once, in order, with whether the left
+  set, the right set or both hold it (`MemberOf`). It borrows both and copies nothing, so a union,
+  an intersection or a difference is the caller's choice of items, counted first to reserve exactly.
 - A member is any `CanonicalKey`, a derived type included, so a set of records or of enum values is
   searched and edited in memory in the order it is written.
 
