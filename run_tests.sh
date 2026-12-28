@@ -42,11 +42,11 @@ usage: ./run_tests.sh CATEGORY
 
   --short   one feature selection, in both shells: every unit test of the
             library, the governed, admission, reclamation, resumption and
-            unsafe-census targets, the CDDL correspondence and the governed
-            codec's doctests;
+            unsafe-census targets, the CDDL correspondence and every
+            doctest;
             a no_std build of the library and its unit tests; and the lints
             of the narrowest and the widest feature sets
-            time: 9m15s (2026-12-27): stable 2m41s, custom-std 6m34s, their
+            time: 9m28s (2026-12-27): stable 3m15s, custom-std 6m13s, their
             dependencies already built
   --long    the whole feature matrix, sweeps, latency, workspace and lints
             time: UNMEASURED at either layer (DCBOR_RIGOR=fast, the default,
@@ -129,7 +129,7 @@ if [[ "$category" == --short ]]; then
     # Every target runs, so one run names every failing one.
     cargo test --no-fail-fast --features "$short_features" --lib "${short_tests[@]}"
     cargo test -p dcbor-cddl-check --test correspondence
-    cargo test --doc --features "$short_features" bounded::governance::codec
+    cargo test --doc --features "$short_features"
     # The lints --long refuses, over the narrowest and the widest build.
     cargo clippy --all-targets --no-default-features --features no_std -- -D warnings
     cargo clippy --workspace --all-targets \

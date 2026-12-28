@@ -43,8 +43,16 @@
 //!   wide, or a metacharacter left unescaped, admits an item its decoder
 //!   refuses, or the reverse; a byte string, an empty and a nonempty array,
 //!   an empty map;
-//! - a tagged item under a tag no fixture names (`2`, a bignum's, around a
-//!   byte string) and under one (`1`, around an integer).
+//! - byte strings on both sides of every edge of the verbatim-text fixture's
+//!   rule (`Path`): the empty string, one at its greatest length and one a
+//!   byte past it, each text it excludes and one that only begins with it,
+//!   the code point at each range's end and the one past it, a text not in
+//!   NFC, and bytes that are not UTF-8;
+//! - bignums on both sides of every edge of `MinimalBigInt`'s rule: tags 2
+//!   and 3 around no byte, around eight bytes whose first is below, at and
+//!   above `0x80`, around nine, and around ten with a leading zero;
+//! - a tagged item under a tag only a bignum has (`2`, around a byte
+//!   string), and under one no fixture names (`1`, around an integer).
 //!
 //! # The value classes it excludes, and why
 //!
@@ -74,20 +82,6 @@
 //!     generated for it;
 //!   - `Date` (`date.rs`:423-429): tag 1 around a timestamp decoded by the
 //!     float decoder above, the same set under a tag;
-//!   - `MinimalBigInt` (`minimal_bigint.rs`:116-125, its decoder :244):
-//!     tag 2 or 3 around a byte string accepted exactly when it is nonempty,
-//!     its first byte nonzero, and its value outside the plain range. A
-//!     byte string's controls are `.size` (section 3.8.1, its length),
-//!     `.bits` (section 3.8.2, which bits *may* be set, never that one
-//!     must), `.cbor` and `.cborseq` (section 3.8.4, its embedded item);
-//!     `.regexp` (section 3.8.3) applies to text strings only, and `.and`
-//!     and `.within` (section 3.8.5) intersect, with no complement. None
-//!     requires a nonzero first byte, so the leading-zero rule has no CDDL
-//!     form;
-//!   - `VerbatimText` (`verbatim_text.rs`): a byte string accepted exactly
-//!     when its bytes are UTF-8. Of a byte string's controls, listed above,
-//!     none constrains its bytes to an encoding, and `.regexp` applies to
-//!     text strings only;
 //!   - hash sets (`set.rs` `distinct`, :131-148): an array accepted exactly
 //!     when no two elements convert to one `T`. An array's group constrains
 //!     each element by its own entry and occurrence (sections 2.1, 3.2);
@@ -139,6 +133,11 @@ pub struct Item {
     pub cbor: CBOR,
 }
 
+/// The byte string `magnitude` under tag `tag`, a bignum's.
+fn bignum(tag: u64, magnitude: &[u8]) -> CBOR {
+    CBOR::to_tagged_value(tag, CBOR::to_byte_string(magnitude))
+}
+
 /// A value of every kind, each a replacement a mutation makes (the module's
 /// "The value classes the domain reaches").
 fn kinds() -> Vec<(&'static str, CBOR)> {
@@ -186,6 +185,45 @@ fn kinds() -> Vec<(&'static str, CBOR)> {
         ("U+0060, below the lowercase letters", CBOR::from("`")),
         ("U+007B, above the lowercase letters", CBOR::from("{")),
         ("a byte string", CBOR::to_byte_string([1u8])),
+        ("the empty byte string", CBOR::to_byte_string([0u8; 0])),
+        ("the bytes of `.`", CBOR::to_byte_string(b".")),
+        ("the bytes of `..`", CBOR::to_byte_string(b"..")),
+        ("the bytes of `...`", CBOR::to_byte_string(b"...")),
+        ("the bytes of `/`", CBOR::to_byte_string(b"/")),
+        ("the bytes of `0`", CBOR::to_byte_string(b"0")),
+        ("the byte 1F", CBOR::to_byte_string([0x1F])),
+        ("the bytes of a space", CBOR::to_byte_string(b" ")),
+        ("the bytes of `~`", CBOR::to_byte_string(b"~")),
+        ("the byte 7F", CBOR::to_byte_string([0x7F])),
+        ("the bytes of U+009F", CBOR::to_byte_string("\u{9F}")),
+        ("the bytes of U+00A0", CBOR::to_byte_string("\u{A0}")),
+        ("four bytes of UTF-8", CBOR::to_byte_string("\u{10FFFF}")),
+        ("five bytes of UTF-8", CBOR::to_byte_string(b"abcde")),
+        (
+            "the bytes of a text not NFC",
+            CBOR::to_byte_string("e\u{301}"),
+        ),
+        ("bytes not UTF-8", CBOR::to_byte_string([b'a', 0xFF])),
+        ("a cut-off scalar", CBOR::to_byte_string([b'a', 0xC3])),
+        ("tag 2 around no byte", bignum(2, &[])),
+        ("tag 2 around 2^64 - 1", bignum(2, &[0xFF; 8])),
+        ("tag 2 around 2^64", bignum(2, &[1, 0, 0, 0, 0, 0, 0, 0, 0])),
+        (
+            "tag 2 around 2^64 after a zero",
+            bignum(2, &[0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ),
+        ("tag 3 around no byte", bignum(3, &[])),
+        (
+            "tag 3 around 2^63 - 1",
+            bignum(3, &[0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]),
+        ),
+        ("tag 3 around 2^63", bignum(3, &[0x80, 0, 0, 0, 0, 0, 0, 0])),
+        ("tag 3 around 2^64 - 1", bignum(3, &[0xFF; 8])),
+        ("tag 3 around 2^64", bignum(3, &[1, 0, 0, 0, 0, 0, 0, 0, 0])),
+        (
+            "tag 3 around 2^63 after a zero",
+            bignum(3, &[0, 0x80, 0, 0, 0, 0, 0, 0, 0]),
+        ),
         ("an empty array", CBOR::from(Vec::<CBOR>::new())),
         ("an array", CBOR::from(vec![CBOR::from(0u64)])),
         ("an empty map", CBOR::from(Map::new())),

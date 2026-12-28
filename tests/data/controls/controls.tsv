@@ -199,6 +199,11 @@ protected-length-unchecked	tests/data/controls/protected-length-unchecked.patch	
 ruled-length-unchecked	tests/data/controls/ruled-length-unchecked.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::a_ruled_text_refuses_its_rules_lengths_and_code_points	-	failed	"" was not refused by its length
 ruled-rule-unchecked	tests/data/controls/ruled-rule-unchecked.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::a_ruled_text_refuses_its_rules_lengths_and_code_points	-	failed	a code point outside the rule was not refused by it
 ruled-wire-normalizing	tests/data/controls/ruled-wire-normalizing.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::a_ruled_text_refuses_its_rules_lengths_and_code_points	-	failed	an unproven text reached an ASCII rule's binding
+# A rule's excluded texts (ruled_text.rs, `refused`), one plant each: none
+# refused, so the first is built; and every window compared, not the whole
+# text alone, so a text whose last window is an excluded one is refused.
+ruled-excluded-admitted	tests/data/controls/ruled-excluded-admitted.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::an_excluded_text_is_refused_by_its_one_window	-	failed	failed: aux
+ruled-excluded-any-window	tests/data/controls/ruled-excluded-any-window.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::an_excluded_text_is_refused_by_its_one_window	-	failed	failed: yyyy
 # The windowed UTF-8 validation (decode/utf8.rs), one plant each: a refusal's
 # place counted from its window, not from the payload; and a window that ends
 # inside a scalar, so valid text is refused.
@@ -635,6 +640,10 @@ cddl-closed-keys-admitted	tests/data/controls/cddl-closed-keys-admitted.patch	na
 # its `Cddl`): Digest's item with a field one byte longer is refused by both
 # decoders and admitted by its CDDL.
 cddl-size-dropped	tests/data/controls/cddl-size-dropped.patch	native	nightly	dcbor-cddl-check	-	fast	correspondence	every_fixtures_cddl_admits_exactly_what_its_decoders_accept	-	failed	Digest: domain divergence: `key 0 > a byte longer`
+# A rule's excluded texts named by no control (src/cddl.rs, `constrained`):
+# Path's item with a segment of `.` is refused by both decoders and admitted
+# by its CDDL.
+cddl-excluded-text-dropped	tests/data/controls/cddl-excluded-text-dropped.patch	native	nightly	dcbor-cddl-check	-	fast	correspondence	every_fixtures_cddl_admits_exactly_what_its_decoders_accept	-	failed	Path: domain divergence: `key 1 > replaced by the bytes of `.``
 # The foreign-tag class dropped from the mutation domain (tests/cddl
 # src/lib.rs): the domain's own completeness check names the missing kind.
 cddl-domain-tag-kind-dropped	tests/data/controls/cddl-domain-tag-kind-dropped.patch	native	nightly	dcbor-cddl-check	-	fast	correspondence	the_domain_holds_every_kind_of_mutation_a_control_targets	-	failed	no `replaced by tag 2 around a byte string` item

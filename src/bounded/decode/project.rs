@@ -202,7 +202,7 @@ impl<R: crate::TextRule> Project for crate::RuledText<R> {
 /// construction would fill: inspection copies nothing. Viewing it validates
 /// the bytes again, a scan of the text, since a node can be presented as
 /// checked that was not ([`Checked::__part`]).
-impl<B: Buffer<Source = str>> Project for crate::VerbatimText<B> {
+impl<B: Buffer<Source = str>, R: crate::TextRule> Project for crate::VerbatimText<B, R> {
     type View<'d, 'a> = &'a str;
     fn rule() -> Rule {
         Rule::Text(Windows::of::<Self>())

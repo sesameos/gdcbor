@@ -295,22 +295,27 @@ text's canonical form never depends on Unicode data.
 
 `RuledText<R>` is text under a rule its type declares (`TextRule`): the code points it may hold, as
 ascending, disjoint, non-adjacent inclusive ranges (`PERMITTED`), and its least and greatest length
-in bytes (`MIN_BYTES`, `MAX_BYTES`, by default every length). A rule is data, never code: this
+in bytes (`MIN_BYTES`, `MAX_BYTES`, by default every length). `FIRST` gives the initial code point
+ranges of its own, and `EXCLUDED` lists whole texts the rule refuses though its ranges and bounds
+admit them, such as `.` and `..` for a path segment. A rule is data, never code: this
 crate's checked-text engine reads the constants and does every check itself, so no code of the
 rule's author runs inside a decoding step, and implementing a rule is safe. A rule with no range,
-ranges out of order, overlapping or touching, or a least length above its greatest fails to compile
-where its text type is first used (E0080).
+ranges out of order, overlapping or touching, a least length above its greatest, or an excluded text
+that is out of order, longer than 61 bytes or already refused fails to compile where its text type
+is first used (E0080).
 
 - Construction (`RuledText::new`, `TryFrom<String>`, `FromStr`, which checks a borrowed text before
   copying it, `TryFrom<CBOR>`; `RuledText::check` alone checks a borrowed text) refuses, in order:
   text not in NFC (`Error::NonCanonicalString`, checked only for a rule that is not ASCII, since
   every ASCII text is NFC), a length outside the bounds (`Error::TextLength`, naming the length and
-  both bounds), then the first code point outside the ranges (`Error::TextOutsideRule`).
+  both bounds), the first code point outside the ranges (`Error::TextOutsideRule`), then an excluded
+  text (`Error::TextExcluded`, which does not repeat it).
 - Bounded decoding refuses in the same order. The length is decided at the first window: a length
   the rule refuses is refused by one admitted unit of one value, before any byte is inspected and
   before the binding allocates anything, whatever the text's length; the empty text included. Every
   other text is checked as `StabilizedText`'s is, in windows of at most a quantum, each admitted
-  before it is inspected, by one binary search of the rule's table per scalar; a refusal is
+  before it is inspected, by one binary search of the rule's table per scalar, and an excluded text,
+  always one window, by one search of the excluded texts within that window's unit; a refusal is
   `DecodeError::Invalid` of class `Invalid`. Its `COST` is the engine's, the same for every rule.
 - A rule whose every range lies below U+0080 is an ASCII rule: its wire profile is
   `Options::quick_only(0)`, as `AsciiText`'s is, and a text the quick check cannot prove is refused
@@ -318,7 +323,8 @@ where its text type is first used (E0080).
 - Bounded encoding writes its text, as a `String` does. `Option<RuledText<R>>` decodes in bounded
   mode, its text moved into `Some` once complete.
 - Its CDDL is the XSD class of its ranges, every class metacharacter escaped, intersected with its
-  length bounds where it has any: `(tstr .size (MIN..MAX)) .and (tstr .regexp "[...]*")`. The ranges
+  length bounds where it has any, `(tstr .size (MIN..MAX)) .and (tstr .regexp "[...]*")`, and with a
+  `tstr .ne` for each excluded text. The ranges
   are the rule's definition, as U+0000 to U+007F is an ASCII text's, so the independent validator
   checks both decoders against them (`tests/cddl`).
 - A type wanting its own name and inherent methods over a rule wraps it in a newtype, whose derived
@@ -333,9 +339,16 @@ definite length. A verbatim text is therefore a CBOR byte string (major type 2) 
 the type, not the wire, says that it is text. Two texts are equal when their characters are: `é` as
 one code point and as two are different values with different encodings.
 
-- Construction (`From<String>`, `From<&str>`) refuses nothing. `TryFrom<CBOR>` refuses bytes that
-  are not UTF-8 as `Error::InvalidUtf8` and any other value, a CBOR text included, as
-  `Error::WrongType`, so a text has one encoding.
+- `VerbatimText<B, R>` is a verbatim text under a rule `R`, the `TextRule` a ruled text takes: a
+  path segment, an account or device name, any identifier whose spelling must survive. By default `R`
+  is `AnyText`, which every text satisfies. The rule is checked over the text as spelled, so `é` as
+  two code points is two code points to it.
+- Construction refuses nothing under `AnyText` (`From<String>`, `From<&str>`, `from_inner`). Under
+  any other rule those conversions do not exist: `new`, `FromStr` and `check` refuse, in order, a
+  length outside the bounds, the first code point outside the ranges and an excluded text, as a ruled
+  text does, normalization never a reason. `TryFrom<CBOR>` also refuses bytes that are not UTF-8 as
+  `Error::InvalidUtf8`, and any other value, a CBOR text included, as `Error::WrongType`, so a text
+  has one encoding.
 - Bounded decoding validates the byte string in windows of at most a quantum, each ending before a
   byte that begins a scalar and admitted before it is inspected, by the checker that validates every
   CBOR text, before the binding allocates anything of its own. `Error::InvalidUtf8` reports what
@@ -349,8 +362,13 @@ one code point and as two are different values with different encodings.
 - A `VerbatimText` in a `String` is read as `&str` with no further check. Reading one from protected
   storage, and viewing one in an inspected message, scans it again: the first because the storage is
   the owner's code, the second because a view is built from the input alone.
-- It has no CDDL rule: no control of a byte string requires its bytes to be UTF-8 (RFC 8610, section
-  3.8), so `bstr` would admit what the decoder refuses.
+- It is a canonical map's key (`CanonicalMap`), in the order of its bytes, two spellings of one text
+  two keys.
+- Its CDDL is `bstr .abnf "*%x0-10FFFF"`: `.abnf` reads a byte string as the code points of its
+  UTF-8, so bytes that are not UTF-8 match no grammar (RFC 9165, section 3). Under a rule the element
+  is the rule's ranges, intersected with its length bounds and its excluded texts:
+  `((bstr .size (MIN..MAX)) .and (bstr .abnf "*(...)")) .and (bstr .ne h'2e')`. The independent
+  validator checks both decoders against it (`tests/cddl`).
 
 ### Inline text
 
@@ -410,6 +428,9 @@ convert in.
   `DecodeError::Invalid`, made before the binding allocates its own magnitude or metadata; the
   document it reads, already parsed and held by the caller, is accounted by the parse, not by this
   guarantee. Its `COST` is a byte string's and one write of a `bool`.
+- Its CDDL is the plain integer range or a bignum whose bytes an ABNF element matches (`.abnfb`, RFC
+  9165, section 3): under tag 2 a nonzero byte and at least eight more, under tag 3 that or a byte
+  with its top bit set and seven more.
 - With `num-bigint`, `BigInt` converts to and from it, and `BigUint` into it, at the symbolic edge,
   outside any policy: the magnitude's bytes are the vector num-bigint's `to_bytes_be` allocates,
   moved in without a second copy.

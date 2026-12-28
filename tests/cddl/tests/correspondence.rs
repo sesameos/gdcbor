@@ -25,8 +25,10 @@
 //! document), integer ranges at both ends of `i64` and of the unsigned
 //! widths, text, ASCII text (`tstr .regexp "[\u0000-\u007F]*"`, required
 //! and optional), ruled text (a class of the rule's ranges, a metacharacter
-//! escaped, `.and` its length bounds' `.size`, required and optional), byte
-//! strings, fixed-length byte strings (`bstr .size N`, required and
+//! escaped, `.and` its length bounds' `.size`, required and optional; one
+//! with an excluded text, `.ne`), byte strings, verbatim text (`bstr .abnf`,
+//! of any text and under two rules), minimal big integers (`.abnfb` under
+//! each bignum tag), fixed-length byte strings (`bstr .size N`, required and
 //! optional), booleans and a table.
 //!
 //! Planted controls (`tests/data/controls/cddl-*.patch`), each in the
@@ -42,8 +44,8 @@ use dcbor::bounded::decode::decode_typed;
 use dcbor::cddl::document;
 use dcbor::prelude::*;
 use dcbor::{
-    AsciiText, CBORBoundedDecodable, CBORCddl, CBORCodable, FixedBytes, InlineText, RuledText,
-    TextRule,
+    AsciiText, CBORBoundedDecodable, CBORCddl, CBORCodable, FixedBytes, InlineText, MinimalBigInt,
+    RuledText, TextRule, VerbatimText,
 };
 use dcbor_cddl_check::{Decoder, findings, mutations};
 use std::collections::BTreeMap;
@@ -210,6 +212,61 @@ struct Handle {
     name: RuledText<Identifier>,
     #[cbor(n = 1)]
     alias: Option<RuledText<Identifier>>,
+}
+
+/// One lowercase letter or more, but not `t`: a ruled text's excluded text
+/// is a `.ne` of a text literal.
+struct Word;
+impl TextRule for Word {
+    const PERMITTED: &'static [(char, char)] = &[('a', 'z')];
+    const MIN_BYTES: usize = 1;
+    const EXCLUDED: &'static [&'static str] = &["t"];
+}
+
+/// No control character and no separator, one to four bytes, not `.` or
+/// `..`: a verbatim text's rule of several ranges, bounds and two excluded
+/// texts.
+struct Segment;
+impl TextRule for Segment {
+    const PERMITTED: &'static [(char, char)] = &[(' ', '.'), ('0', '~'), ('\u{A0}', char::MAX)];
+    const MIN_BYTES: usize = 1;
+    const MAX_BYTES: usize = 4;
+    const EXCLUDED: &'static [&'static str] = &[".", ".."];
+}
+
+/// An initial code point of its own, the empty text permitted.
+struct Drive;
+impl TextRule for Drive {
+    const FIRST: &'static [(char, char)] = &[('a', 'a')];
+    const PERMITTED: &'static [(char, char)] = &[('b', 'e'), ('\u{301}', '\u{301}')];
+}
+
+/// Verbatim texts (`VerbatimText`) of any text and under rules, required and
+/// optional: each field's map value is a byte string whose UTF-8 the rule's
+/// ABNF element matches.
+#[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
+#[cbor(closed)]
+struct Path {
+    #[cbor(n = 0)]
+    text: VerbatimText,
+    #[cbor(n = 1)]
+    segment: VerbatimText<String, Segment>,
+    #[cbor(n = 2)]
+    drive: Option<VerbatimText<String, Drive>>,
+    #[cbor(n = 3)]
+    word: Option<RuledText<Word>>,
+}
+
+/// Minimal big integers (`MinimalBigInt`), required and optional: each
+/// field's map value is a plain integer, or a bignum outside its range with
+/// no leading zero byte.
+#[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
+#[cbor(closed)]
+struct Amount {
+    #[cbor(n = 0)]
+    whole: MinimalBigInt,
+    #[cbor(n = 1)]
+    fee: Option<MinimalBigInt>,
 }
 
 #[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
@@ -501,6 +558,51 @@ fn every_finding() -> Vec<String> {
     );
     check(
         all_ref,
+        "Path",
+        document::<Path>(),
+        vec![
+            encoded(Path {
+                text: VerbatimText::from("e\u{301}\u{0}"),
+                segment: VerbatimText::new("...a").expect("a ruled fixture"),
+                drive: Some(VerbatimText::new("a\u{301}b").expect("a ruled fixture")),
+                word: Some(RuledText::new("tt").expect("a ruled fixture")),
+            }),
+            encoded(Path {
+                text: VerbatimText::from(""),
+                segment: VerbatimText::new("\u{A0}").expect("a ruled fixture"),
+                drive: Some(VerbatimText::new("").expect("a ruled fixture")),
+                word: None,
+            }),
+        ],
+        &[
+            ("symbolic", &symbolic::<Path>),
+            ("bounded", &bounded::<Path>),
+        ],
+    );
+    check(
+        all_ref,
+        "Amount",
+        document::<Amount>(),
+        vec![
+            encoded(Amount {
+                whole: MinimalBigInt::from(u64::MAX),
+                fee: Some(
+                    MinimalBigInt::from_parts(true, [0x80, 0, 0, 0, 0, 0, 0, 0])
+                        .expect("a minimal fixture"),
+                ),
+            }),
+            encoded(Amount {
+                whole: MinimalBigInt::from(i64::MIN),
+                fee: None,
+            }),
+        ],
+        &[
+            ("symbolic", &symbolic::<Amount>),
+            ("bounded", &bounded::<Amount>),
+        ],
+    );
+    check(
+        all_ref,
         "InlineLabel",
         document::<InlineLabel>(),
         vec![
@@ -618,6 +720,27 @@ fn every_fixtures_document_is_its_schema_in_rfc_8610() {
             "dcbor-root = Handle\n\
              Handle = {{ 0: {identifier}, ? 1: {identifier} }}\n"
         )
+    );
+    let segment = r#"(((bstr .size (1..4)) .and (bstr .abnf "*(%x20-2E / %x30-7E / %xA0-10FFFF)")) .and (bstr .ne h'2e')) .and (bstr .ne h'2e2e')"#;
+    let drive = r#"bstr .abnf "[%x61 *(%x62-65 / %x301)]""#;
+    let word = format!(
+        r#"((tstr .size (1..{})) .and (tstr .regexp "[a-z]*")) .and (tstr .ne "t")"#,
+        usize::MAX
+    );
+    assert_eq!(
+        document::<Path>(),
+        format!(
+            "dcbor-root = Path\n\
+             Path = {{ 0: bstr .abnf \"*%x0-10FFFF\", 1: {segment}, ? 2: {drive}, ? 3: {word} }}\n"
+        )
+    );
+    assert_eq!(
+        document::<Amount>(),
+        "dcbor-root = Amount\n\
+         Amount = { 0: MinimalBigInt, ? 1: MinimalBigInt }\n\
+         MinimalBigInt = -9223372036854775808..18446744073709551615 / \
+         #6.2(bstr .abnfb \"%x1-FF 8*%x0-FF\") / \
+         #6.3(bstr .abnfb \"%x1-FF 8*%x0-FF / %x80-FF 7%x0-FF\")\n"
     );
     assert_eq!(
         document::<InlineLabel>(),

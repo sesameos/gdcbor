@@ -1,0 +1,12 @@
+--- src/cddl.rs
++++ src/cddl.rs
+@@ -378,7 +378,8 @@
+         )
+     };
+     for text in R::EXCLUDED {
+-        expression = format!("({expression}) .and ({string} .ne {})", literal(text));
++        // Planted: an excluded text named by no control.
++        expression = format!("({expression}) .and ({string} .size (0..{}))", literal(text).len().max(R::MAX_BYTES));
+     }
+     expression
+ }

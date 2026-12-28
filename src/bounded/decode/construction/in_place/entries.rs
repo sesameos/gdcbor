@@ -67,6 +67,13 @@ impl<R: crate::TextRule> CanonicalKey for crate::RuledText<R> {
     }
 }
 
+/// The byte string of its UTF-8, so two spellings of one text are two keys.
+impl<B: AsRef<str>, R: crate::TextRule> CanonicalKey for crate::VerbatimText<B, R> {
+    fn canonical_cmp(&self, other: &Self) -> Ordering {
+        self.as_str().canonical_cmp(other.as_str())
+    }
+}
+
 impl CanonicalKey for crate::ByteString {
     fn canonical_cmp(&self, other: &Self) -> Ordering {
         self.data().canonical_cmp(other.data())
@@ -581,6 +588,9 @@ mod tests {
         ]);
         check(&["", "a", "b", "aa", "ab", "zz", "aaa"].map(alloc::string::String::from));
         check(&["z".repeat(23), "a".repeat(24), "a".repeat(256)]);
+        check(
+            &["", "b", "\u{e9}", "e\u{301}", "aaa", "\u{10ffff}"].map(<crate::VerbatimText>::from),
+        );
         check(&[&[][..], &[0], &[255], &[0, 0], &[0, 255]].map(crate::ByteString::from));
     }
 

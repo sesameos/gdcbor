@@ -173,7 +173,7 @@ mod ascii_text;
 pub use ascii_text::AsciiText;
 
 mod ruled_text;
-pub use ruled_text::{RuledText, TextRule};
+pub use ruled_text::{AnyText, RuledText, TextRule};
 
 mod verbatim_text;
 pub use verbatim_text::VerbatimText;

@@ -1,6 +1,6 @@
 --- src/bounded/decode/construction/in_place/checked.rs
 +++ src/bounded/decode/construction/in_place/checked.rs
-@@ -309,7 +309,7 @@
+@@ -327,7 +327,7 @@
              return Err(BoundedError::PlanMismatch.into());
          }
          if let Some(refusal) = (start == 0)
@@ -9,7 +9,7 @@
              .flatten()
          {
              WINDOW.admit(a, 0)?;
-@@ -362,7 +362,7 @@
+@@ -380,7 +380,7 @@
      let (mut slot, pending) = ctx.into_acquiring();
      let checked = slot.custody().checked;
      let length = source.bytes().len();

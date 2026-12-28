@@ -33,7 +33,7 @@ use crate::{
 /// The types whose `From<_> for CBOR` cannot fail (integers, floats,
 /// `bool`, text, byte strings, [`CBOR`], [`CBORCase`], [`Map`], [`Set`],
 /// [`Date`], [`Simple`], [`StabilizedText`], [`AsciiText`], [`crate::RuledText`],
-/// [`crate::MinimalBigInt`],
+/// [`crate::VerbatimText`], [`crate::MinimalBigInt`],
 /// [`crate::FixedBytes`], and the num-bigint integers) implement it by that
 /// conversion, so the two
 /// agree wherever both apply; that conversion stays their infallible form,
@@ -168,6 +168,7 @@ infallible!(by value:
 );
 
 infallible!(by value [R: crate::TextRule] crate::RuledText<R>);
+infallible!(by value [R: crate::TextRule] crate::VerbatimText<String, R>);
 
 infallible!(by reference: Map, Set, MinimalBigInt);
 
@@ -384,6 +385,8 @@ mod tests {
             const PERMITTED: &'static [(char, char)] = &[('a', 'z')];
         }
         agree(crate::RuledText::<Lowercase>::new("x").unwrap());
+        agree(crate::VerbatimText::<String, Lowercase>::new("x").unwrap());
+        agree(<crate::VerbatimText>::from("e\u{301}"));
         agree(MinimalBigInt::from(u64::MAX));
         agree(MinimalBigInt::from(i64::MIN));
         assert_eq!("x".encode_cbor().unwrap(), CBOR::from("x"));

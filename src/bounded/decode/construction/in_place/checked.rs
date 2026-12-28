@@ -106,9 +106,11 @@ pub(crate) unsafe trait CheckedText: Sized {
         Source::text(kind)
     }
 
-    /// The rule's refusal of the first code point of `window` it refuses,
-    /// if any. `window` is a whole number of scalars of the text.
-    fn refused(window: &str, start: usize) -> Option<crate::Error>;
+    /// The rule's refusal of `window`, if any: of its first code point the
+    /// rule refuses, or of the whole text when `window` is all of it.
+    /// `window` is a whole number of scalars from byte `start` of a text of
+    /// `length` bytes.
+    fn refused(window: &str, start: usize, length: usize) -> Option<crate::Error>;
 
     /// The rule's refusal of a text of `length` bytes, if any: decided at
     /// the first window, before any byte is inspected. Every length, by
@@ -124,7 +126,7 @@ pub(crate) unsafe trait CheckedText: Sized {
 unsafe impl CheckedText for StabilizedText {
     type Buffer = String;
 
-    fn refused(window: &str, _: usize) -> Option<crate::Error> {
+    fn refused(window: &str, _: usize, _: usize) -> Option<crate::Error> {
         crate::stabilized_text::first_unassigned(window)
             .map(|c| crate::Error::UnassignedCodePoint(u32::from(c)))
     }
@@ -136,23 +138,24 @@ unsafe impl CheckedText for StabilizedText {
 unsafe impl CheckedText for AsciiText {
     type Buffer = String;
 
-    fn refused(window: &str, _: usize) -> Option<crate::Error> {
+    fn refused(window: &str, _: usize, _: usize) -> Option<crate::Error> {
         crate::ascii_text::first_non_ascii(window).map(|c| crate::Error::NonAsciiText(u32::from(c)))
     }
 }
 
 // SAFETY: layout: `RuledText<R>` is `#[repr(transparent)]` over its `String`
 // (its other field a zero-sized marker). checks: both are this crate's code,
-// over the rule's constants alone: `first_outside` is one binary search of
-// the rule's constant table per scalar, and `length_refused` two
-// comparisons; each allocation-free and non-unwinding, the error they build
-// holding no allocation.
+// over the rule's constants alone: `refused` is one binary search of the
+// rule's constant table per scalar, then, in a window that is the whole
+// text, one of its excluded texts, whose number is the rule's constant and
+// each comparison at most the window; `length_refused` is two comparisons;
+// each allocation-free and non-unwinding, the error they build holding no
+// allocation.
 unsafe impl<R: TextRule> CheckedText for RuledText<R> {
     type Buffer = String;
 
-    fn refused(window: &str, start: usize) -> Option<crate::Error> {
-        crate::ruled_text::first_outside::<R>(window, start)
-            .map(|c| crate::Error::TextOutsideRule(u32::from(c)))
+    fn refused(window: &str, start: usize, length: usize) -> Option<crate::Error> {
+        crate::ruled_text::refused::<R>(window, start, length)
     }
 
     fn length_refused(length: usize) -> Option<crate::Error> {
@@ -160,25 +163,30 @@ unsafe impl<R: TextRule> CheckedText for RuledText<R> {
     }
 }
 
-// SAFETY: layout: `VerbatimText<B>` is `#[repr(transparent)]` over its
-// buffer. checks: it has no rule beyond UTF-8, which the engine validates as
-// it admits each window of a byte string (`utf8::validate`); `source` reads
+// SAFETY: layout: `VerbatimText<B, R>` is `#[repr(transparent)]` over its
+// buffer (its other field a zero-sized marker). checks: `refused` and
+// `length_refused` are `RuledText<R>`'s; the engine validates each window of
+// a byte string as UTF-8 as it admits it (`utf8::validate`); `source` reads
 // the node's kind alone.
-unsafe impl<B: Buffer<Source = str>> CheckedText for VerbatimText<B> {
+unsafe impl<B: Buffer<Source = str>, R: TextRule> CheckedText for VerbatimText<B, R> {
     type Buffer = B;
 
     fn source(kind: Kind<'_>) -> Option<Source<'_>> {
         Source::byte_string(kind)
     }
 
-    fn refused(_: &str, _: usize) -> Option<crate::Error> {
-        None
+    fn refused(window: &str, start: usize, length: usize) -> Option<crate::Error> {
+        crate::ruled_text::refused::<R>(window, start, length)
+    }
+
+    fn length_refused(length: usize) -> Option<crate::Error> {
+        crate::ruled_text::length_refused::<R>(length)
     }
 }
 
 /// The bytes every window but the last covers at least
-/// ([`text::scalar_window`]).
-const CHECKED: u64 = text::scalar_window(WINDOW.cap());
+/// ([`text::scalar_window`]): a text of no more is one window.
+pub(crate) const CHECKED: u64 = text::scalar_window(WINDOW.cap());
 
 /// A checked text's construction state: the bytes of the decoded text
 /// checked so far, then the `String` it is built as. Checking completes
@@ -279,7 +287,7 @@ pub(crate) const fn checked_cost<H, P>() -> Option<ConstructionCost> {
 #[derive(Clone, Copy)]
 pub struct Windows {
     source: fn(Kind<'_>) -> Option<Source<'_>>,
-    refused: fn(&str, usize) -> Option<crate::Error>,
+    refused: fn(&str, usize, usize) -> Option<crate::Error>,
     length_refused: fn(usize) -> Option<crate::Error>,
 }
 
@@ -304,7 +312,8 @@ impl Windows {
     /// ([`window_end`]), admitted before any byte of it is inspected. Its
     /// end; or the refusal of the first byte that is not UTF-8
     /// ([`validate`]), of a byte string's window; or the rule's refusal of
-    /// the first code point it refuses within it. The first window (`start`
+    /// the first code point it refuses within it, or of the whole text when
+    /// the window is all of it. The first window (`start`
     /// 0) decides the text's length first: a length the rule refuses is
     /// refused by one admitted unit of one value, no byte inspected.
     pub(crate) fn check<A: Allocator>(
@@ -335,7 +344,7 @@ impl Windows {
             }
             Carried::Bytes(bytes) => validate(bytes, start, a)?,
         };
-        match (self.refused)(window, start) {
+        match (self.refused)(window, start, length) {
             Some(refusal) => Err(DecodeError::Invalid(refusal)),
             None => Ok(end),
         }
@@ -625,7 +634,7 @@ unsafe impl<R: TextRule> crate::bounded::encoding::TransferableSchema for RuledT
 // released. order: a step after `Done` reports `Done`; the count and
 // observation read the state alone. depth: a leaf. count:
 // `buffer_remaining` of the text.
-unsafe impl<B: Buffer<Source = str>, A: Allocator> Reclaim<A> for VerbatimText<B> {
+unsafe impl<B: Buffer<Source = str>, R: TextRule, A: Allocator> Reclaim<A> for VerbatimText<B, R> {
     const DISPATCH_DEPTH: usize = 1;
     type State = CheckedState<A::Permit>;
     const INITIAL: Self::State = CheckedState::INITIAL;
@@ -650,10 +659,11 @@ unsafe impl<B: Buffer<Source = str>, A: Allocator> Reclaim<A> for VerbatimText<B
     }
 }
 
-// SAFETY: the engine's (`build_checked`), as `StabilizedText`'s above; the
-// source is a byte string, validated as UTF-8 as it is checked, and the
-// buffer is `B`. admission: each window is admitted (`WINDOW`) before any
-// byte of it is inspected, then `copy_buffer` admits each phase first.
+// SAFETY: the engine's (`build_checked`), as `RuledText`'s above; the source
+// is a byte string, validated as UTF-8 as it is checked against `R`, and the
+// buffer is `B`. admission: the length is decided, and each window admitted
+// (`WINDOW`), before any byte of it is inspected, then `copy_buffer` admits
+// each phase first.
 // state: checking writes nothing and acquires nothing; a refused or rejected
 // window leaves the state as it was, and `checked` is recorded before the
 // step returns; every phase of the text is the text's state, which cleanup
@@ -664,8 +674,11 @@ unsafe impl<B: Buffer<Source = str>, A: Allocator> Reclaim<A> for VerbatimText<B
 // is refused `PlanMismatch`, and the copy refuses a phase it does not
 // continue; a node not a byte string is refused by one admitted unit. cost:
 // `checked_cost`, the text's and the check's.
-unsafe impl<B: Buffer<Source = str>, A: Allocator> InPlace<A> for VerbatimText<B> {
-    const COST: ConstructionCost = crate::const_cost!(checked_cost::<B, A::Permit>());
+unsafe impl<B: Buffer<Source = str>, R: TextRule, A: Allocator> InPlace<A> for VerbatimText<B, R> {
+    const COST: ConstructionCost = {
+        let () = RuledText::<R>::WELL_FORMED;
+        crate::const_cost!(checked_cost::<B, A::Permit>())
+    };
     /// A byte string: no nesting, and no CBOR text.
     const WIRE: crate::bounded::decode::Options = crate::bounded::decode::Options::SCALAR;
 
@@ -678,11 +691,11 @@ unsafe impl<B: Buffer<Source = str>, A: Allocator> InPlace<A> for VerbatimText<B
 }
 
 // SAFETY: references: a head, then the text's bytes, borrowed from the
-// value, which `B: Sync` lets any thread read while the value is retained.
-// cursors: none, no instruction is `Entries`. recursion: none, no
-// instruction is a child.
-unsafe impl<B: Buffer<Source = str> + AsRef<str> + Sync>
-    crate::bounded::encoding::TransferableSchema for VerbatimText<B>
+// value, which `B: Sync` lets any thread read while the value is retained;
+// its marker field holds nothing. cursors: none, no instruction is
+// `Entries`. recursion: none, no instruction is a child.
+unsafe impl<B: Buffer<Source = str> + AsRef<str> + Sync, R: TextRule>
+    crate::bounded::encoding::TransferableSchema for VerbatimText<B, R>
 {
 }
 
@@ -723,16 +736,66 @@ mod tests {
     /// what its type holds.
     #[test]
     fn each_rule_refuses_what_its_type_excludes() {
-        assert!(<AsciiText as CheckedText>::refused("id-7\u{7F}", 0).is_none());
+        fn refused<T: CheckedText>(text: &str) -> Option<crate::Error> {
+            T::refused(text, 0, text.len())
+        }
+        assert!(refused::<AsciiText>("id-7\u{7F}").is_none());
         assert!(matches!(
-            <AsciiText as CheckedText>::refused("a\u{80}", 0),
+            refused::<AsciiText>("a\u{80}"),
             Some(crate::Error::NonAsciiText(0x80))
         ));
-        assert!(<StabilizedText as CheckedText>::refused("\u{E9}", 0).is_none());
+        assert!(refused::<StabilizedText>("\u{E9}").is_none());
         assert!(matches!(
-            <StabilizedText as CheckedText>::refused("a\u{378}", 0),
+            refused::<StabilizedText>("a\u{378}"),
             Some(crate::Error::UnassignedCodePoint(0x378))
         ));
+    }
+
+    /// An excluded text of the greatest length one has, 61 bytes, is refused
+    /// by its one window, in a ruled and in a verbatim text, with nothing
+    /// built; the text one byte longer that begins with it, and one of two
+    /// windows whose last is an excluded text, are built.
+    #[test]
+    fn an_excluded_text_is_refused_by_its_one_window() {
+        use crate::bounded::decode::{DecodeError, decode_typed};
+        struct Reserved;
+        impl TextRule for Reserved {
+            const PERMITTED: &'static [(char, char)] = &[('a', 'z')];
+            const EXCLUDED: &'static [&'static str] = &[
+                "aux",
+                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            ];
+        }
+        fn built<T: Transferable<Limits> + 'static>(wire: crate::CBOR) -> bool {
+            let mut a = Limits::unlimited();
+            let built = match decode_typed::<T, _>(&wire.to_cbor_data(), &mut a).map(|_| ()) {
+                Ok(()) => true,
+                Err(DecodeError::Invalid(crate::Error::TextExcluded)) => false,
+                Err(error) => panic!("{error:?}"),
+            };
+            assert_eq!(a.live_bytes(), 0);
+            built
+        }
+        assert_eq!(Reserved::EXCLUDED[1].len() as u64, CHECKED);
+        let longer = "x".repeat(62);
+        let last_window = alloc::format!("{}aux", "y".repeat(64));
+        for (text, admitted) in [
+            (Reserved::EXCLUDED[0], false),
+            (Reserved::EXCLUDED[1], false),
+            (longer.as_str(), true),
+            (last_window.as_str(), true),
+        ] {
+            assert_eq!(
+                built::<RuledText<Reserved>>(crate::CBOR::from(text)),
+                admitted,
+                "{text}"
+            );
+            assert_eq!(
+                built::<VerbatimText<String, Reserved>>(crate::CBOR::to_byte_string(text)),
+                admitted,
+                "{text}"
+            );
+        }
     }
 
     /// The wire profiles differ as the rules do: U+0301 alone is NFC text

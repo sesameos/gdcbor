@@ -1574,6 +1574,10 @@ disagreement by its kind and item:
 - `cddl-size-dropped.patch` renders a fixed-length byte string (`FixedBytes`, `src/fixed_bytes.rs`)
   as any byte string, without `.size N`. `Digest`'s item with a field one byte longer is refused by
   both decoders and admitted by its CDDL: a domain divergence on `key 0 > a byte longer`.
+- `cddl-excluded-text-dropped.patch` renders a rule's excluded texts as length bounds every text
+  already meets, without `.ne` (`src/cddl.rs`, `constrained`). `Path`'s item with a segment of `.`
+  is refused by both decoders and admitted by its CDDL: a domain divergence on
+  ``key 1 > replaced by the bytes of `.` ``.
 - `cddl-domain-length-kind-dropped.patch` removes the longer byte string from the mutation domain
   (`tests/cddl/src/lib.rs`, `mutate`); `the_domain_holds_every_kind_of_mutation_a_control_targets`
   must fail naming the missing `key 0 > a byte longer` item.
@@ -1696,6 +1700,12 @@ registry names each exact instantiated test:
 - `ruled-rule-unchecked.patch` refuses no code point in a ruled text's bounded check
   (`in_place/checked.rs`, `CheckedText::refused`): the same test must fail with "a code point
   outside the rule was not refused by it".
+- `ruled-excluded-admitted.patch` refuses no excluded text (`ruled_text.rs`, `refused`), so a ruled
+  text decodes as one its rule excludes: `an_excluded_text_is_refused_by_its_one_window` must fail
+  at `aux`.
+- `ruled-excluded-any-window.patch` compares every window with the excluded texts, not the whole text
+  alone (`ruled_text.rs`, `refused`), so a text of two windows is refused for its last: the same test
+  must fail at its text of 64 `y`s and `aux`.
 - `ruled-wire-normalizing.patch` declares an ASCII rule's wire profile strict
   (`in_place/checked.rs`, `InPlace::WIRE`), so a text the quick check cannot prove is normalized and
   reaches the binding, which refuses it by its code point instead: the same test must fail with "an

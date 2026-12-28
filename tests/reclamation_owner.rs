@@ -838,6 +838,88 @@ fn a_verbatim_text_is_certified_its_transitions_legal_and_within_its_cost() {
     suite::<VerbatimText<Protected<Pages, str>>>("VerbatimText in Pages", VerbatimText::as_str);
 }
 
+/// A verbatim text under a rule, in a `String` and in storage its owner
+/// supplies: certified, every transition legal, within its cost, whether
+/// built or refused, a refusal leaving nothing allocated and naming its
+/// reason. Refused by the length, below and above the bounds; by a code
+/// point, in the first window and past it; and as an excluded text.
+#[test]
+fn a_verbatim_text_under_a_rule_is_certified_built_and_refused() {
+    use dcbor::bounded::decode::construction::in_place::Protected;
+    use dcbor::{Error, TextRule, VerbatimText};
+    use support::legality::checked;
+    use support::{builds_within_cost, certified, legal, rejects_within_cost};
+    struct Segment;
+    impl TextRule for Segment {
+        const PERMITTED: &'static [(char, char)] = &[(' ', '.'), ('0', '~'), ('\u{A0}', char::MAX)];
+        const MIN_BYTES: usize = 1;
+        const MAX_BYTES: usize = 70;
+        const EXCLUDED: &'static [&'static str] = &[".", ".."];
+    }
+    fn suite<T>(type_name: &str, text_of: fn(&T) -> &str)
+    where
+        T: Transferable<Limits> + 'static,
+        T::State: dcbor::bounded::decode::construction::reclamation::Reduction
+            + Custody<
+                Observation = dcbor::bounded::decode::construction::in_place::CheckedObservation,
+            >,
+    {
+        let wire = |text: &str| dcbor::CBOR::to_byte_string(text).to_cbor_data();
+        let straddling = format!("{}e\u{301}x", "p".repeat(62));
+        for source in ["...", "e\u{301}", &"x".repeat(70), &straddling] {
+            let wire = wire(source);
+            let name = format!("{type_name} from {wire:02x?}");
+            legal(&name, &certified::<T>(&name, &wire), &checked());
+            builds_within_cost::<T>(&wire, |v| assert_eq!(text_of(v), source));
+        }
+        type Refusal = fn(&Error) -> bool;
+        let late = format!("{}/", "x".repeat(66));
+        let past = "x".repeat(71);
+        let length: Refusal = |error| {
+            matches!(
+                error,
+                Error::TextLength {
+                    min: 1,
+                    max: 70,
+                    ..
+                }
+            )
+        };
+        let separator: Refusal = |error| matches!(error, Error::TextOutsideRule(0x2F));
+        let excluded: Refusal = |error| matches!(error, Error::TextExcluded);
+        for (source, refusal) in [
+            ("", length),
+            (past.as_str(), length),
+            ("a/b", separator),
+            (late.as_str(), separator),
+            (".", excluded),
+            ("..", excluded),
+        ] {
+            let wire = wire(source);
+            let name = format!("{type_name} from {wire:02x?}");
+            let states = certified::<T>(&name, &wire);
+            assert!(
+                states.iter().all(|state| state.allocations.is_empty()),
+                "{name}: a refused text allocated"
+            );
+            legal(&name, &states, &checked());
+            rejects_within_cost::<T>(&wire);
+            let built = constructed::<T>(
+                &wire,
+                Discipline::RefusedFirst,
+                |error| matches!(error, DecodeError::Invalid(error) if refusal(error)),
+                |_| {},
+            );
+            assert!(!built, "{name}: built");
+        }
+    }
+    suite::<VerbatimText<String, Segment>>("VerbatimText under a rule", VerbatimText::as_str);
+    suite::<VerbatimText<Protected<Pages, str>, Segment>>(
+        "VerbatimText under a rule in Pages",
+        VerbatimText::as_str,
+    );
+}
+
 /// A length the rule refuses is refused by the first window's one admitted
 /// value, no byte of the text inspected and nothing allocated, whatever the
 /// text's length: the empty text, below the least length, and texts one past

@@ -204,7 +204,7 @@ dependencies = [
 [[package]]
 name = "cddl"
 version = "0.10.7"
-source = "git+https://github.com/usrbinkat/cddl.git?rev=1e2d11a33c7ae5355ab57209495ff950414b41e6#1e2d11a33c7ae5355ab57209495ff950414b41e6"
+source = "git+https://github.com/usrbinkat/cddl.git?rev=a0d11c98d84902bff28ebfa202af0769ee12d2bc#a0d11c98d84902bff28ebfa202af0769ee12d2bc"
 dependencies = [
  "abnf_to_pest",
  "base16",
