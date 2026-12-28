@@ -52,6 +52,8 @@ pub use entries::{
     CanonicalKey, CanonicalMap, EntryClass as MapEntryClass,
     EntryObservation as MapEntryObservation, EntryRecord as MapEntryRecord, MapEntry,
 };
+mod members;
+pub use members::CanonicalSet;
 mod vector;
 pub use vector::{
     ElementObservation, Phase as SequencePhase, SequenceClass, SequenceCustody, SequenceObservation,

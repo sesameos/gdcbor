@@ -223,6 +223,7 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{Data, DeriveInput, Error, Fields, Ident, Result, Type, parse_macro_input};
+mod canonical;
 mod cddl;
 mod construction;
 mod encoding;
@@ -300,6 +301,40 @@ pub fn derive_cbor_bounded_encodable(input: TokenStream) -> TokenStream {
 pub fn derive_cbor_bounded_decodable(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match Schema::parse(&input).map(|schema| construction::expand(&schema)) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// Derive `CanonicalKey`
+/// (`dcbor::bounded::decode::construction::in_place`): how two values'
+/// encodings stand bytewise, decided from the values without encoding
+/// either, from the same schema as the bounded encoding. What makes a
+/// derived type a canonical map's key and a canonical set's member.
+///
+/// ```
+/// use core::cmp::Ordering;
+/// use dcbor::bounded::decode::construction::in_place::CanonicalKey;
+/// use dcbor_derive::CBORCanonicalKey;
+///
+/// #[derive(CBORCanonicalKey)]
+/// enum Grant {
+///     #[cbor(n = 9)]
+///     All,
+///     #[cbor(n = 0)]
+///     Read { #[cbor(n = 0)] depth: u64, #[cbor(n = 1)] note: Option<bool> },
+/// }
+/// // A bare discriminant, `09`, encodes before any array, `82 00 ..`.
+/// let read = |note| Grant::Read { depth: 1, note };
+/// assert_eq!(Grant::All.canonical_cmp(&read(None)), Ordering::Less);
+/// // A map of one entry, `a1 ..`, encodes before a map of two, `a2 ..`.
+/// assert_eq!(read(None).canonical_cmp(&read(Some(false))), Ordering::Less);
+/// assert_eq!(read(Some(false)).canonical_cmp(&read(Some(true))), Ordering::Less);
+/// ```
+#[proc_macro_derive(CBORCanonicalKey, attributes(cbor))]
+pub fn derive_cbor_canonical_key(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match Schema::parse(&input).map(|schema| canonical::expand(&schema)) {
         Ok(tokens) => tokens.into(),
         Err(e) => e.to_compile_error().into(),
     }

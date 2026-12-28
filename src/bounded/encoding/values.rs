@@ -347,6 +347,16 @@ impl Schema for bool {
         simple(if *self { 21 } else { 20 }, index)
     }
 }
+/// `null`, as its construction reads it: the value of a member of a set,
+/// which is a map of its members to nothing.
+impl Schema for () {
+    fn instruction(&self, index: usize) -> Instruction<'_> {
+        simple(NULL, index)
+    }
+}
+// SAFETY: references: none, its one instruction is a head. cursors: none.
+// recursion: none, no instruction is a child.
+unsafe impl TransferableSchema for () {}
 impl Schema for str {
     fn instruction(&self, index: usize) -> Instruction<'_> {
         if index == 0 {

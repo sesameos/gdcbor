@@ -224,7 +224,8 @@ mod conveniences;
 // Re-export derive macros when the `derive` feature is enabled
 #[cfg(feature = "derive")]
 pub use dcbor_derive::{
-    CBORBoundedDecodable, CBORBoundedEncodable, CBORCddl, CBORCodable, CBORDecodable, CBOREncodable,
+    CBORBoundedDecodable, CBORBoundedEncodable, CBORCanonicalKey, CBORCddl, CBORCodable,
+    CBORDecodable, CBOREncodable,
 };
 
 /// The same derive expansions serve the library's carriers and consumers.

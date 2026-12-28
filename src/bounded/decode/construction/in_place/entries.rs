@@ -128,6 +128,71 @@ macro_rules! ranged {
 }
 crate::ranged::ranged_integers!(ranged);
 
+/// `false` is `0xf4`, `true` `0xf5`.
+impl CanonicalKey for bool {
+    fn canonical_cmp(&self, other: &Self) -> Ordering {
+        u8::from(*self).canonical_cmp(&u8::from(*other))
+    }
+}
+
+/// Nothing has one encoding, `null`.
+impl CanonicalKey for () {
+    fn canonical_cmp(&self, _: &Self) -> Ordering {
+        Ordering::Equal
+    }
+}
+
+/// How two arrays' encodings stand: the counts' heads, then the first
+/// elements that differ. The one order of every array-encoded carrier.
+fn sequence_cmp<T: CanonicalKey>(left: &[T], right: &[T]) -> Ordering {
+    left.len().canonical_cmp(&right.len()).then_with(|| {
+        left.iter()
+            .zip(right)
+            .map(|(left, right)| left.canonical_cmp(right))
+            .find(|order| order.is_ne())
+            .unwrap_or(Ordering::Equal)
+    })
+}
+
+/// An array of its elements, bytes included: a `Vec<u8>` encodes integers.
+impl<T: CanonicalKey> CanonicalKey for Vec<T> {
+    fn canonical_cmp(&self, other: &Self) -> Ordering {
+        sequence_cmp(self, other)
+    }
+}
+
+impl<T: CanonicalKey, const N: usize> CanonicalKey for [T; N] {
+    fn canonical_cmp(&self, other: &Self) -> Ordering {
+        sequence_cmp(self, other)
+    }
+}
+
+/// A box is encoded as its payload.
+impl<T: CanonicalKey, const LEVELS: usize> CanonicalKey for super::StableBox<T, LEVELS> {
+    fn canonical_cmp(&self, other: &Self) -> Ordering {
+        self.get().canonical_cmp(other.get())
+    }
+}
+
+/// A map's encoding is its count's head, then each key and its value in the
+/// map's order.
+impl<K: CanonicalKey, V: CanonicalKey> CanonicalKey for CanonicalMap<K, V> {
+    fn canonical_cmp(&self, other: &Self) -> Ordering {
+        self.0.len().canonical_cmp(&other.0.len()).then_with(|| {
+            self.0
+                .iter()
+                .zip(&other.0)
+                .map(|(left, right)| {
+                    left.key
+                        .canonical_cmp(&right.key)
+                        .then_with(|| left.value.canonical_cmp(&right.value))
+                })
+                .find(|order| order.is_ne())
+                .unwrap_or(Ordering::Equal)
+        })
+    }
+}
+
 /// A map of distinct keys, its entries in one buffer in canonical order,
 /// bytewise over their encoded keys: the order a decoded map has and its
 /// builder checks ([`Self::from_entries`]). So two maps of the same entries

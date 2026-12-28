@@ -2318,6 +2318,7 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
     ),
     (VALUES, "TransferableSchema", "Date"),
     (VALUES, "TransferableSchema", "Simple"),
+    (VALUES, "TransferableSchema", "()"),
     (VALUES, "TransferableSchema", "usize"),
     (VALUES, "TransferableSchema", "f16"),
     (VALUES, "TransferableSchema", "f32"),

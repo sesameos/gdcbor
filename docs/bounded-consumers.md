@@ -460,8 +460,23 @@ the order dCBOR writes them: by encoded key, so a shorter text comes before a lo
   and cannot be refused for an entry `try_reserve` made room for.
 - `get`, `get_mut` and `remove` take any borrowed form of the key: a map of `RuledText` keys is
   searched by a `str`.
-- A key is any type that implements `CanonicalKey`. A newtype over a key implements it by comparing
-  what it wraps.
+- A key is any type that implements `CanonicalKey`: how its encoding stands to another's, bytewise.
+  Texts, byte strings, integers, booleans, sequences, boxes and canonical maps implement it. A
+  derived record, newtype or enum takes it from `#[derive(CBORCanonicalKey)]`, generated from the
+  same `#[cbor(n = N)]` schema as its encoding. Floats and a standalone `Option` do not implement it.
+
+### Canonical sets
+
+`CanonicalSet<T>` is `CanonicalMap<T, ()>`: a set is the map of each member to nothing.
+
+- It is encoded as a CBOR map of each member to `null`, one byte more per member than an array.
+  dCBOR requires a map's keys distinct and in encoded order and requires nothing of an array's
+  elements, so every dCBOR decoder refuses a repeated or misordered member, and none is needed in
+  this crate beyond the map's.
+- `add` puts a member in, reporting whether it was new; `contains` and `is_subset` ask; `members`
+  reads them in order. Everything else is the map's: `remove`, `retain`, `try_reserve`, `len`.
+- A member is any `CanonicalKey`, a derived type included, so a set of records or of enum values is
+  searched and edited in memory in the order it is written.
 
 ### Fixed-length byte string
 
