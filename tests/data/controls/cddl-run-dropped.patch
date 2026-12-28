@@ -1,0 +1,12 @@
+--- src/cddl.rs
++++ src/cddl.rs
+@@ -342,7 +342,8 @@
+     if !(rule.any(greatest) && string == C::CDDL) {
+         parts.push(format!("{string} {control} \"{}\"", grammar(rule)));
+     }
+-    if let Some((separators, longest)) = rule.runs() {
++    // Planted: a rule's longest run named by no control.
++    if let Some((separators, longest)) = rule.runs().filter(|_| false) {
+         let element = runs(separators, longest, greatest);
+         parts.push(format!("{string} {control} \"{element}\""));
+     }

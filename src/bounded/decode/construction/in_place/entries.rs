@@ -16,6 +16,7 @@
 //! `MapEntry` an `InPlace` of its own allocator, so a second binding of the
 //! vector would overlap it (E0119).
 extern crate alloc;
+use super::text::Buffer;
 use super::vector::{
     Complete, Element, Parts, Sequence, SequenceState, build_sequence, element_sequence_cost,
     permits_sequence, reclaim_sequence, remaining_sequence,
@@ -61,16 +62,16 @@ impl CanonicalKey for alloc::string::String {
     }
 }
 
-impl<R: crate::TextRule> CanonicalKey for crate::RuledText<R> {
+impl<R: crate::ValueRule> CanonicalKey for crate::RuledText<R> {
     fn canonical_cmp(&self, other: &Self) -> Ordering {
         self.as_str().canonical_cmp(other.as_str())
     }
 }
 
-/// The byte string of its UTF-8, so two spellings of one text are two keys.
-impl<B: AsRef<str>, R: crate::TextRule> CanonicalKey for crate::VerbatimText<B, R> {
+/// The byte string of its bytes, so two spellings of one text are two keys.
+impl<B: Buffer + AsRef<B::Source>, R: crate::ValueRule> CanonicalKey for crate::Verbatim<B, R> {
     fn canonical_cmp(&self, other: &Self) -> Ordering {
-        self.as_str().canonical_cmp(other.as_str())
+        self.as_bytes().canonical_cmp(other.as_bytes())
     }
 }
 
@@ -97,6 +98,20 @@ macro_rules! integer_keys {
     )*};
 }
 integer_keys!(u8, u16, u32, u64, usize, i8, i16, i32, i64);
+
+/// An integer of a declared range (`ranged.rs`), ordered as its primitive.
+macro_rules! ranged {
+    ($($ranged:ident => $integer:ty),* $(,)?) => {$(
+        impl<const MIN: $integer, const MAX: $integer> CanonicalKey
+            for deranged::$ranged<MIN, MAX>
+        {
+            fn canonical_cmp(&self, other: &Self) -> Ordering {
+                self.get().canonical_cmp(&other.get())
+            }
+        }
+    )*};
+}
+crate::ranged::ranged_integers!(ranged);
 
 /// A map of distinct keys, its entries in one buffer in canonical order,
 /// bytewise over their encoded keys: the order a decoded map has and its
@@ -515,14 +530,12 @@ unsafe impl<K: TransferableSchema, V: TransferableSchema> TransferableSchema
 mod tests {
     use super::*;
     use crate::bounded::Limits;
-    use crate::{RuledText, TextRule};
+    use crate::{Rule, RuledText, State, Step, ValueRule};
 
     /// One to eight lowercase letters.
     struct Word;
-    impl TextRule for Word {
-        const PERMITTED: &'static [(char, char)] = &[('a', 'z')];
-        const MIN_BYTES: usize = 1;
-        const MAX_BYTES: usize = 8;
+    impl ValueRule for Word {
+        const RULE: Rule = Rule::new(&[State::ending(&[Step::chars('a', 'z', 0)])]).length(1, 8);
     }
 
     fn entry(key: &str, value: u64) -> MapEntry<RuledText<Word>, u64> {
@@ -588,10 +601,21 @@ mod tests {
         ]);
         check(&["", "a", "b", "aa", "ab", "zz", "aaa"].map(alloc::string::String::from));
         check(&["z".repeat(23), "a".repeat(24), "a".repeat(256)]);
+        check(&["", "b", "\u{e9}", "e\u{301}", "aaa", "\u{10ffff}"].map(<crate::Verbatim>::from));
+        let bytes = [&[][..], &[0], &[255], &[0, 0], &[0, 255]];
+        check(&bytes.map(crate::ByteString::from));
+        /// Any bytes.
+        struct Octets;
+        impl ValueRule for Octets {
+            const RULE: Rule = Rule::new(&[State::ending(&[Step::bytes(0, 0xFF, 0)])]);
+        }
+        check(&bytes.map(|bytes| {
+            crate::Verbatim::<crate::ByteString, Octets>::try_from(bytes).expect("any bytes")
+        }));
         check(
-            &["", "b", "\u{e9}", "e\u{301}", "aaa", "\u{10ffff}"].map(<crate::VerbatimText>::from),
+            &[-300i16, -24, -1, 0, 1, 23, 24, 300]
+                .map(|n| deranged::RangedI16::<-300, 300>::new(n).expect("within the range")),
         );
-        check(&[&[][..], &[0], &[255], &[0, 0], &[0, 255]].map(crate::ByteString::from));
     }
 
     /// A duplicate key reaching the encoder is refused there: its builder

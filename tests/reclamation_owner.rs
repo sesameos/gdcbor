@@ -31,6 +31,7 @@ use dcbor::bounded::decode::{DecodeError, Options};
 use dcbor::bounded::{
     BoundedError, BoundedResult, Budget, CustodySink, Limits, PermitsObserved, Releasing, Step,
 };
+use rules::{Identifier, Latin};
 use std::cell::Cell;
 use support::{CustodyBatch, Finding, Lent, Retirement, Stopped, pipeline::Unwitnessed};
 
@@ -683,41 +684,50 @@ fn an_ascii_text_is_certified_its_transitions_legal_and_within_its_cost() {
         &["", "x", &long, &edges],
         &[("ab\u{80}", 0x80), ("\u{e9}", 0xE9)],
         |error| match error {
-            Error::NonAsciiText(point) => Some(*point),
+            Error::OutsideRule(point) => Some(*point),
             _ => None,
         },
     );
 }
 
-/// Lowercase letters, digits and hyphens, one to 70 bytes: an ASCII rule
-/// declared outside the crate, as its users declare one, whose length
-/// bound lies beyond one copy unit.
-struct Identifier;
-impl dcbor::TextRule for Identifier {
-    const PERMITTED: &'static [(char, char)] = &[('-', '-'), ('0', '9'), ('a', 'z')];
-    const MIN_BYTES: usize = 1;
-    const MAX_BYTES: usize = 70;
+/// Rules declared outside the crate, as its users declare them.
+mod rules {
+    use dcbor::{Rule, State, Step, ValueRule};
+
+    /// Lowercase letters, digits and hyphens, one to 70 bytes: an ASCII rule
+    /// whose length bound lies beyond one copy unit.
+    pub struct Identifier;
+    impl ValueRule for Identifier {
+        const RULE: Rule = Rule::new(&[State::ending(&[
+            Step::chars('-', '-', 0),
+            Step::chars('0', '9', 0),
+            Step::chars('a', 'z', 0),
+        ])])
+        .length(1, 70);
+    }
+
+    /// U+00C0 to U+024F, Latin letters with diacritics, any length: a rule
+    /// that is not ASCII, of two-byte scalars.
+    pub struct Latin;
+    impl ValueRule for Latin {
+        const RULE: Rule = Rule::new(&[State::ending(&[Step::chars('\u{C0}', '\u{24F}', 0)])]);
+    }
 }
 
-/// U+00C0 to U+024F, Latin letters with diacritics, any length: a rule
-/// that is not ASCII, of two-byte scalars.
-struct Latin;
-impl dcbor::TextRule for Latin {
-    const PERMITTED: &'static [(char, char)] = &[('\u{C0}', '\u{24F}')];
-}
-
-/// [`checked_text_is_certified`] under a rule whose first scalar has ranges
-/// of its own: a capital, then lowercase letters and hyphens. Texts: the
-/// capital alone, and with a second window, whose first scalar the rule's
-/// `PERMITTED` governs; refused: another first scalar, and a capital at the
-/// second window's start.
+/// [`checked_text_is_certified`] under a rule of two states: a capital, then
+/// lowercase letters and hyphens. Texts: the capital alone, and with a second
+/// window, whose first scalar the state the first window reached takes;
+/// refused: another first scalar, and a capital at the second window's start,
+/// which only the state a text begins in takes.
 #[test]
-fn a_rule_applies_its_first_scalar_once_across_admission_windows() {
+fn a_rules_state_continues_across_admission_windows() {
+    use dcbor::{Rule, State, Step};
     struct Name;
-    impl dcbor::TextRule for Name {
-        const FIRST: &'static [(char, char)] = &[('A', 'Z')];
-        const PERMITTED: &'static [(char, char)] = &[('-', '-'), ('a', 'z')];
-        const MIN_BYTES: usize = 1;
+    impl dcbor::ValueRule for Name {
+        const RULE: Rule = Rule::new(&[
+            State::open(&[Step::chars('A', 'Z', 1)]),
+            State::ending(&[Step::chars('-', '-', 1), Step::chars('a', 'z', 1)]),
+        ]);
     }
     let prefix = format!("A{}", "b".repeat(63));
     let accepted = format!("{prefix}-def");
@@ -728,7 +738,7 @@ fn a_rule_applies_its_first_scalar_once_across_admission_windows() {
         &["A", "Z-a", &accepted],
         &[("-a", 0x2d), ("a", 0x61), (&refused, 0x5a)],
         |error| match error {
-            dcbor::Error::TextOutsideRule(point) => Some(*point),
+            dcbor::Error::OutsideRule(point) => Some(*point),
             _ => None,
         },
     );
@@ -759,7 +769,7 @@ fn a_ruled_text_is_certified_its_transitions_legal_and_within_its_cost() {
             ("aB", 0x42),
         ],
         |error| match error {
-            Error::TextOutsideRule(point) => Some(*point),
+            Error::OutsideRule(point) => Some(*point),
             _ => None,
         },
     );
@@ -770,7 +780,7 @@ fn a_ruled_text_is_certified_its_transitions_legal_and_within_its_cost() {
         &["", "\u{c0}", "\u{24f}", &accented],
         &[("\u{e9}\u{bf}", 0xBF), ("\u{e9}\u{250}", 0x250)],
         |error| match error {
-            Error::TextOutsideRule(point) => Some(*point),
+            Error::OutsideRule(point) => Some(*point),
             _ => None,
         },
     );
@@ -790,7 +800,7 @@ fn a_ruled_text_checks_every_byte_once_before_building() {
     );
 }
 
-/// A verbatim text's construction ([`dcbor::VerbatimText`]), the checked-text
+/// A verbatim text's construction ([`dcbor::Verbatim`]), the checked-text
 /// engine over a byte string: certified on every state it reaches, every
 /// transition legal, within its cost, in a `String` and in storage its owner
 /// supplies. Texts: empty, one byte, across a copy unit, and one not in NFC
@@ -798,7 +808,7 @@ fn a_ruled_text_checks_every_byte_once_before_building() {
 /// UTF-8 in the first window and past it, and a CBOR text, the wrong kind.
 #[test]
 fn a_verbatim_text_is_certified_its_transitions_legal_and_within_its_cost() {
-    use dcbor::VerbatimText;
+    use dcbor::Verbatim;
     use dcbor::bounded::decode::construction::in_place::Protected;
     use support::legality::checked;
     use support::{builds_within_cost, certified, legal, rejects_within_cost};
@@ -834,27 +844,59 @@ fn a_verbatim_text_is_certified_its_transitions_legal_and_within_its_cost() {
             rejects_within_cost::<T>(&wire);
         }
     }
-    suite::<VerbatimText>("VerbatimText", VerbatimText::as_str);
-    suite::<VerbatimText<Protected<Pages, str>>>("VerbatimText in Pages", VerbatimText::as_str);
+    suite::<Verbatim>("Verbatim", Verbatim::as_str);
+    suite::<Verbatim<Protected<Pages, str>>>("Verbatim in Pages", Verbatim::as_str);
 }
 
 /// A verbatim text under a rule, in a `String` and in storage its owner
 /// supplies: certified, every transition legal, within its cost, whether
 /// built or refused, a refusal leaving nothing allocated and naming its
 /// reason. Refused by the length, below and above the bounds; by a code
-/// point, in the first window and past it; and as an excluded text.
+/// point, in the first window and past it; by a run that begins in the first
+/// window and is too long in the second; and by where it ends, `.`, `..` and
+/// a text whose last window ends in a space.
 #[test]
 fn a_verbatim_text_under_a_rule_is_certified_built_and_refused() {
     use dcbor::bounded::decode::construction::in_place::Protected;
-    use dcbor::{Error, TextRule, VerbatimText};
+    use dcbor::{Error, Rule, State, Step, ValueRule, Verbatim};
     use support::legality::checked;
     use support::{builds_within_cost, certified, legal, rejects_within_cost};
+    /// No separator or control, not `.` or `..`, no space at the end, and at
+    /// most 66 code points between two spaces.
     struct Segment;
-    impl TextRule for Segment {
-        const PERMITTED: &'static [(char, char)] = &[(' ', '.'), ('0', '~'), ('\u{A0}', char::MAX)];
-        const MIN_BYTES: usize = 1;
-        const MAX_BYTES: usize = 70;
-        const EXCLUDED: &'static [&'static str] = &[".", ".."];
+    impl ValueRule for Segment {
+        const RULE: Rule = Rule::new(&[
+            State::open(&[
+                Step::chars(' ', ' ', 2),
+                Step::chars('!', '-', 3),
+                Step::chars('.', '.', 1),
+                Step::chars('0', '~', 3),
+                Step::chars('\u{A0}', char::MAX, 3),
+            ]),
+            // After `.`.
+            State::open(&[
+                Step::chars(' ', ' ', 2),
+                Step::chars('!', '-', 3),
+                Step::chars('.', '.', 2),
+                Step::chars('0', '~', 3),
+                Step::chars('\u{A0}', char::MAX, 3),
+            ]),
+            // After `..`, or a space.
+            State::open(&[
+                Step::chars(' ', ' ', 2),
+                Step::chars('!', '.', 3),
+                Step::chars('0', '~', 3),
+                Step::chars('\u{A0}', char::MAX, 3),
+            ]),
+            State::ending(&[
+                Step::chars(' ', ' ', 2),
+                Step::chars('!', '.', 3),
+                Step::chars('0', '~', 3),
+                Step::chars('\u{A0}', char::MAX, 3),
+            ]),
+        ])
+        .length(1, 70)
+        .run(&[Step::chars(' ', ' ', 0)], 66);
     }
     fn suite<T>(type_name: &str, text_of: fn(&T) -> &str)
     where
@@ -866,7 +908,8 @@ fn a_verbatim_text_under_a_rule_is_certified_built_and_refused() {
     {
         let wire = |text: &str| dcbor::CBOR::to_byte_string(text).to_cbor_data();
         let straddling = format!("{}e\u{301}x", "p".repeat(62));
-        for source in ["...", "e\u{301}", &"x".repeat(70), &straddling] {
+        let greatest = format!("{} {}", "x".repeat(3), "y".repeat(66));
+        for source in ["...", "e\u{301}", &greatest, &straddling] {
             let wire = wire(source);
             let name = format!("{type_name} from {wire:02x?}");
             legal(&name, &certified::<T>(&name, &wire), &checked());
@@ -878,22 +921,27 @@ fn a_verbatim_text_under_a_rule_is_certified_built_and_refused() {
         let length: Refusal = |error| {
             matches!(
                 error,
-                Error::TextLength {
+                Error::RuleLength {
                     min: 1,
                     max: 70,
                     ..
                 }
             )
         };
-        let separator: Refusal = |error| matches!(error, Error::TextOutsideRule(0x2F));
-        let excluded: Refusal = |error| matches!(error, Error::TextExcluded);
+        let separator: Refusal = |error| matches!(error, Error::OutsideRule(0x2F));
+        let long: Refusal = |error| matches!(error, Error::RunTooLong { max: 66 });
+        let unfinished: Refusal = |error| matches!(error, Error::Unfinished);
+        let run = "x".repeat(67);
+        let spaced = format!("{} ", "x".repeat(66));
         for (source, refusal) in [
             ("", length),
             (past.as_str(), length),
             ("a/b", separator),
             (late.as_str(), separator),
-            (".", excluded),
-            ("..", excluded),
+            (run.as_str(), long),
+            (".", unfinished),
+            ("..", unfinished),
+            (spaced.as_str(), unfinished),
         ] {
             let wire = wire(source);
             let name = format!("{type_name} from {wire:02x?}");
@@ -913,11 +961,174 @@ fn a_verbatim_text_under_a_rule_is_certified_built_and_refused() {
             assert!(!built, "{name}: built");
         }
     }
-    suite::<VerbatimText<String, Segment>>("VerbatimText under a rule", VerbatimText::as_str);
-    suite::<VerbatimText<Protected<Pages, str>, Segment>>(
-        "VerbatimText under a rule in Pages",
-        VerbatimText::as_str,
+    suite::<Verbatim<String, Segment>>("Verbatim under a rule", Verbatim::as_str);
+    suite::<Verbatim<Protected<Pages, str>, Segment>>(
+        "Verbatim under a rule in Pages",
+        Verbatim::as_str,
     );
+}
+
+/// Bytes under a rule, none of them zero after a slash: certified, every
+/// transition legal, within their cost, built or refused, a refusal leaving
+/// nothing allocated. Built, they cost a byte string's construction and one
+/// window of at most a quantum per 64 bytes, every byte once: a byte window
+/// backs off to no boundary, so 130 bytes that are not UTF-8 are windows of
+/// 64, 64 and 2. Refused: the first byte, a zero byte in the first window and
+/// past it, no byte at all, and a CBOR text, the wrong kind.
+#[test]
+fn bytes_under_a_rule_are_certified_built_and_refused() {
+    use dcbor::bounded::WriteWork;
+    use dcbor::{Error, Rule, State, Step, ValueRule, Verbatim};
+    use support::legality::checked;
+    use support::{builds_within_cost, certified, legal, rejects_within_cost};
+    struct Slashed;
+    impl ValueRule for Slashed {
+        const RULE: Rule = Rule::new(&[
+            State::open(&[Step::bytes(b'/', b'/', 1)]),
+            State::ending(&[Step::bytes(1, 0xFF, 1)]),
+        ])
+        .length(1, 130);
+    }
+    type Path = Verbatim<ByteString, Slashed>;
+    let path = |length: usize| {
+        let mut bytes = vec![0xE9u8; length];
+        bytes[0] = b'/';
+        bytes
+    };
+    let wire = |bytes: &[u8]| dcbor::CBOR::to_byte_string(bytes).to_cbor_data();
+    for (length, windows) in [(1, 1), (64, 1), (65, 2), (130, 3)] {
+        let source = path(length);
+        let wire = wire(&source);
+        let name = format!("Path of {length} bytes");
+        legal(&name, &certified::<Path>(&name, &wire), &checked());
+        builds_within_cost::<Path>(&wire, |v| assert_eq!(v.as_bytes(), source));
+        let ruled = support::construction::<Path>(&wire, None, |_| {});
+        let plain = support::construction::<ByteString>(&wire, None, |_| {});
+        assert!(ruled.built && plain.built, "{name}");
+        assert_eq!(
+            WriteWork::new(
+                ruled.used.values - plain.used.values,
+                ruled.used.bytes - plain.used.bytes
+            ),
+            WriteWork::new(windows, length as u64),
+            "the check of {length} bytes"
+        );
+        assert_eq!(ruled.allocations, plain.allocations);
+    }
+    type Refusal = fn(&Error) -> bool;
+    let zero: Refusal = |error| matches!(error, Error::OutsideRule(0));
+    let early = [&path(3)[..], &[0]].concat();
+    let late = [&path(66)[..], &[0]].concat();
+    let refused: [(Vec<u8>, Refusal); 5] = [
+        (wire(&early), zero),
+        (wire(&late), zero),
+        (wire(b"a"), |error| {
+            matches!(error, Error::OutsideRule(0x61))
+        }),
+        (wire(b""), |error| {
+            matches!(
+                error,
+                Error::RuleLength {
+                    length: 0,
+                    min: 1,
+                    max: 130
+                }
+            )
+        }),
+        (dcbor::CBOR::from("/a").to_cbor_data(), |error| {
+            matches!(error, Error::WrongType)
+        }),
+    ];
+    for (wire, refusal) in refused {
+        let name = format!("Path from {wire:02x?}");
+        let states = certified::<Path>(&name, &wire);
+        assert!(
+            states.iter().all(|state| state.allocations.is_empty()),
+            "{name}: refused bytes allocated"
+        );
+        legal(&name, &states, &checked());
+        rejects_within_cost::<Path>(&wire);
+        let built = constructed::<Path>(
+            &wire,
+            Discipline::RefusedFirst,
+            |error| matches!(error, DecodeError::Invalid(error) if refusal(error)),
+            |_| {},
+        );
+        assert!(!built, "{name}: built");
+    }
+}
+
+/// A fixed-length byte string under a rule is checked in the units that copy
+/// it: built, it admits exactly what the same bytes under no rule do. Its
+/// state continues across windows: 130 bytes whose last alone is not zero are
+/// a value, all zeroes are none. A window the rule refuses is admitted and
+/// writes nothing: refused in its second, the value admits, at the root, the
+/// session's bind (1, 0), the copies' (1, 64) twice, the begin-cleanup unit
+/// (1, 0) and one wipe of the 64 bytes copied (1, 64). Certified, legal and
+/// within its cost, built and refused.
+#[test]
+fn a_fixed_byte_strings_rule_is_checked_in_the_units_that_copy_it() {
+    use dcbor::bounded::WriteWork;
+    use dcbor::{Error, FixedBytes, Rule, State, Step, ValueRule};
+    use support::legality::fixed;
+    use support::{builds_within_cost, certified, legal, rejects_within_cost, uniform};
+    /// Any bytes at or below `0x7F`, but not all zeroes.
+    struct Nonzero;
+    impl ValueRule for Nonzero {
+        const RULE: Rule = Rule::new(&[
+            State::open(&[Step::bytes(0, 0, 0), Step::bytes(1, 0x7F, 1)]),
+            State::ending(&[Step::bytes(0, 0x7F, 1)]),
+        ]);
+    }
+    type Ruled = FixedBytes<130, Nonzero>;
+    let with = |at: usize, byte: u8| {
+        let mut bytes = [0u8; 130];
+        bytes[at] = byte;
+        bytes
+    };
+    let wire = |bytes: [u8; 130]| dcbor::CBOR::to_byte_string(bytes).to_cbor_data();
+    for source in [with(0, 1), with(129, 1)] {
+        let wire = wire(source);
+        let name = format!("FixedBytes<130, Nonzero> from {wire:02x?}");
+        legal(&name, &uniform::<Ruled>(&name, &wire), &fixed());
+        builds_within_cost::<Ruled>(&wire, |v| assert_eq!(v.as_array(), &source));
+        assert_eq!(
+            support::construction::<Ruled>(&wire, None, |_| {}).used,
+            support::construction::<FixedBytes<130>>(&wire, None, |_| {}).used,
+            "the rule was charged beyond the copy"
+        );
+    }
+    type Refusal = fn(&Error) -> bool;
+    let refused: [([u8; 130], Refusal, WriteWork); 2] = [
+        (
+            with(100, 0x80),
+            |error| matches!(error, Error::OutsideRule(0x80)),
+            WriteWork::new(5, 192),
+        ),
+        // The third window, of 2 bytes, ends the value: two wipes of 128.
+        (
+            [0; 130],
+            |error| matches!(error, Error::Unfinished),
+            WriteWork::new(7, 258),
+        ),
+    ];
+    for (source, refusal, used) in refused {
+        let wire = wire(source);
+        let name = format!("FixedBytes<130, Nonzero> from {wire:02x?}");
+        legal(&name, &certified::<Ruled>(&name, &wire), &fixed());
+        rejects_within_cost::<Ruled>(&wire);
+        let refused = support::construction::<Ruled>(&wire, None, |_| {});
+        assert!(refused.rejected && !refused.built, "{name}");
+        assert!(refused.allocations.is_empty(), "{name}");
+        assert_eq!(refused.used, used, "{name}");
+        let built = constructed::<Ruled>(
+            &wire,
+            Discipline::RefusedFirst,
+            |error| matches!(error, DecodeError::Invalid(error) if refusal(error)),
+            |_| {},
+        );
+        assert!(!built, "{name}: built");
+    }
 }
 
 /// A length the rule refuses is refused by the first window's one admitted
@@ -965,7 +1176,7 @@ fn a_ruled_text_refuses_a_length_by_one_unit_and_no_byte() {
             |error| {
                 matches!(
                     error,
-                    DecodeError::Invalid(dcbor::Error::TextLength { length: l, min: 1, max: 70 })
+                    DecodeError::Invalid(dcbor::Error::RuleLength { length: l, min: 1, max: 70 })
                         if *l == length
                 )
             },

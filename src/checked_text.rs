@@ -1,6 +1,6 @@
 //! The symbolic surface every refinement of dCBOR text shares: a type
 //! transparent over its `String` whose `new` checks the type's rule
-//! ([`crate::StabilizedText`], [`crate::AsciiText`], [`crate::RuledText`]).
+//! ([`crate::StabilizedText`], [`crate::RuledText`]).
 //! One definition, so the accessors, conversions and encoding of every
 //! refinement are the same code; each type states only its rule and its
 //! construction.

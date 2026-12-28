@@ -1,0 +1,12 @@
+--- src/bounded/decode/construction/in_place/checked.rs
++++ src/bounded/decode/construction/in_place/checked.rs
+@@ -505,7 +505,8 @@
+     let checked = slot.custody().checked;
+     let length = source.bytes().len();
+     if checked != length || T::length_refused(length).is_some() {
+-        let walk = slot.custody().walk;
++        // Planted: each window begins the rule again.
++        let walk = if checked == 0 { slot.custody().walk } else { Walk::START };
+         let (end, walk) = Windows::of::<T>().check(source, checked, walk, a)?;
+         let state = slot.custody();
+         state.checked = end;

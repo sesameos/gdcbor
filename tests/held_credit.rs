@@ -127,23 +127,24 @@ fn a_sequences_held_credit_is_its_ledgers_held() {
 
 /// Lowercase letters, one to two bytes: a rule declared outside the crate.
 struct Lowercase;
-impl dcbor::TextRule for Lowercase {
-    const PERMITTED: &'static [(char, char)] = &[('a', 'z')];
-    const MIN_BYTES: usize = 1;
-    const MAX_BYTES: usize = 2;
+impl dcbor::ValueRule for Lowercase {
+    const RULE: dcbor::Rule =
+        dcbor::Rule::new(&[dcbor::State::ending(&[dcbor::Step::chars('a', 'z', 0)])]).length(1, 2);
 }
 
-/// Byte buffers: a text, a stabilized text, an ASCII text, a ruled text and
-/// a minimal big integer's magnitude, each holding its payload's release
-/// from its admission to its grant.
+/// Byte buffers: a text, a stabilized text, a ruled text, bytes under the
+/// same rule and a minimal big integer's magnitude, each holding its
+/// payload's release from its admission to its grant.
 #[test]
 fn a_buffers_held_credit_is_its_ledgers_held() {
     matrix::<String>("String", &[0x63, b'a', b'b', b'c'], |v| v == "abc");
     matrix::<dcbor::StabilizedText>("StabilizedText", &[0x62, b'a', b'b'], |v| {
         v.as_str() == "ab"
     });
-    matrix::<dcbor::AsciiText>("AsciiText", &[0x62, b'a', b'b'], |v| v.as_str() == "ab");
     matrix::<dcbor::RuledText<Lowercase>>("RuledText", &[0x62, b'a', b'b'], |v| v.as_str() == "ab");
+    matrix::<dcbor::Verbatim<dcbor::ByteString, Lowercase>>("Verbatim", &[0x42, b'a', b'b'], |v| {
+        v.as_bytes() == b"ab"
+    });
     // A bignum whose magnitude fits an integer is not minimal; 2^64 is.
     let mut bignum = vec![0xc2, 0x49, 0x01];
     bignum.extend([0; 8]);

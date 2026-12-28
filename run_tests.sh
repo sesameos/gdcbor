@@ -46,7 +46,7 @@ usage: ./run_tests.sh CATEGORY
             doctest;
             a no_std build of the library and its unit tests; and the lints
             of the narrowest and the widest feature sets
-            time: 9m28s (2026-12-27): stable 3m15s, custom-std 6m13s, their
+            time: 12m38s (2026-12-28): stable 2m52s, custom-std 9m46s, their
             dependencies already built
   --long    the whole feature matrix, sweeps, latency, workspace and lints
             time: UNMEASURED at either layer (DCBOR_RIGOR=fast, the default,
@@ -116,7 +116,9 @@ if [[ "$category" == --short ]]; then
         --test governed_destination
         --test governed_inspection
         --test governed_protected
+        --test held_credit
         --test optional_admission
+        --test owned_pipeline_matrix
         --test reclamation_owner
         --test resumable_contract
         --test unsafe_census

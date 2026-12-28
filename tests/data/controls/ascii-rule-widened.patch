@@ -1,8 +1,8 @@
 --- src/ascii_text.rs
 +++ src/ascii_text.rs
-@@ -19,3 +19,4 @@
- pub(crate) fn first_non_ascii(text: &str) -> Option<char> {
--    text.chars().find(|c| !c.is_ascii())
+@@ -10,3 +10,4 @@
+ impl ValueRule for Ascii {
+-    const RULE: Rule = Rule::new(&[State::ending(&[Step::chars('\0', '\u{7F}', 0)])]);
 +    // Planted: U+0080 admitted as ASCII.
-+    text.chars().find(|c| u32::from(*c) > 0x80)
++    const RULE: Rule = Rule::new(&[State::ending(&[Step::chars('\0', '\u{80}', 0)])]);
  }

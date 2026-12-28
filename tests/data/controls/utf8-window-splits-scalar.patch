@@ -1,9 +1,9 @@
 --- src/bounded/decode/utf8.rs
 +++ src/bounded/decode/utf8.rs
-@@ -26,7 +26,7 @@
-         .checked_sub(start)
-         .ok_or(BoundedError::PlanMismatch)?;
-     let whole = start + Bound::new(Predicate::Quantum, stable::QUANTUM).clamp(budget, remaining);
+@@ -35,7 +35,7 @@
+     budget: &mut B,
+ ) -> BoundedResult<usize, B> {
+     let whole = quantum_end(bytes.len(), start, budget)?;
 -    let begins = |at: &usize| bytes.get(*at).is_none_or(|byte| byte & 0xC0 != 0x80);
 +    let begins = |at: &usize| *at <= whole; // Planted: a window ends inside a scalar.
      Ok((0..char::MAX.len_utf8())

@@ -23,11 +23,11 @@
 //! a unit struct,
 //! a generic type at two instantiations (alone and side by side in one
 //! document), integer ranges at both ends of `i64` and of the unsigned
-//! widths, text, ASCII text (`tstr .regexp "[\u0000-\u007F]*"`, required
-//! and optional), ruled text (a class of the rule's ranges, a metacharacter
-//! escaped, `.and` its length bounds' `.size`, required and optional; one
-//! with an excluded text, `.ne`), byte strings, verbatim text (`bstr .abnf`,
-//! of any text and under two rules), minimal big integers (`.abnfb` under
+//! widths, text, ruled text (`tstr .abnf`, the grammar of the rule's states,
+//! `.and` its length bounds' `.size` and its longest run: of one state, an
+//! ASCII text's among them, and of several, one with a text it excludes and
+//! one of bounded runs, required and optional), byte strings, verbatim text
+//! (`bstr .abnf`, of any text and under two rules), minimal big integers (`.abnfb` under
 //! each bignum tag), fixed-length byte strings (`bstr .size N`, required and
 //! optional), booleans and a table.
 //!
@@ -42,10 +42,11 @@ use dcbor::bounded::Limits;
 use dcbor::bounded::decode::construction::in_place::Transferable;
 use dcbor::bounded::decode::decode_typed;
 use dcbor::cddl::document;
+use dcbor::deranged::{RangedI8, RangedU32};
 use dcbor::prelude::*;
 use dcbor::{
     AsciiText, CBORBoundedDecodable, CBORCddl, CBORCodable, FixedBytes, InlineText, MinimalBigInt,
-    RuledText, TextRule, VerbatimText,
+    Rule, RuledText, State, Step, ValueRule, Verbatim,
 };
 use dcbor_cddl_check::{Decoder, findings, mutations};
 use std::collections::BTreeMap;
@@ -182,8 +183,8 @@ struct Digest {
 }
 
 /// ASCII texts (`AsciiText`), required and optional: each field's map value
-/// is `tstr .regexp "[\u0000-\u007F]*"`, a text with a code point at or past
-/// U+0080 refused by both decoders.
+/// is `tstr .abnf "*%x0-7F"`, a text with a code point at or past U+0080
+/// refused by both decoders.
 #[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
 #[cbor(closed)]
 struct Label {
@@ -193,17 +194,20 @@ struct Label {
     alias: Option<AsciiText>,
 }
 
-/// Lowercase letters, digits and hyphens, one to four bytes: a rule whose
-/// class holds a metacharacter (`-`), ranges and a single code point.
+/// Lowercase letters, digits and hyphens, one to four bytes: a rule of one
+/// state, of ranges and a single code point.
 struct Identifier;
-impl TextRule for Identifier {
-    const PERMITTED: &'static [(char, char)] = &[('-', '-'), ('0', '9'), ('a', 'z')];
-    const MIN_BYTES: usize = 1;
-    const MAX_BYTES: usize = 4;
+impl ValueRule for Identifier {
+    const RULE: Rule = Rule::new(&[State::ending(&[
+        Step::chars('-', '-', 0),
+        Step::chars('0', '9', 0),
+        Step::chars('a', 'z', 0),
+    ])])
+    .length(1, 4);
 }
 
 /// Ruled texts (`RuledText`), required and optional: each field's map value
-/// is the rule's class intersected with its length bounds, a text outside
+/// is the rule's grammar intersected with its length bounds, a text outside
 /// either refused by both decoders.
 #[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
 #[cbor(closed)]
@@ -214,47 +218,117 @@ struct Handle {
     alias: Option<RuledText<Identifier>>,
 }
 
-/// One lowercase letter or more, but not `t`: a ruled text's excluded text
-/// is a `.ne` of a text literal.
+/// One lowercase letter or more, but not `t`, a state no text ends in.
 struct Word;
-impl TextRule for Word {
-    const PERMITTED: &'static [(char, char)] = &[('a', 'z')];
-    const MIN_BYTES: usize = 1;
-    const EXCLUDED: &'static [&'static str] = &["t"];
+impl ValueRule for Word {
+    const RULE: Rule = Rule::new(&[
+        State::open(&[
+            Step::chars('a', 's', 2),
+            Step::chars('t', 't', 1),
+            Step::chars('u', 'z', 2),
+        ]),
+        State::open(&[Step::chars('a', 'z', 2)]),
+        State::ending(&[Step::chars('a', 'z', 2)]),
+    ]);
+}
+
+/// Labels of one to three lowercase letters, two or more joined by dots: a
+/// rule with a separator, a longest run and an ending of its own.
+struct Labels;
+impl ValueRule for Labels {
+    const RULE: Rule = Rule::new(&[
+        State::open(&[Step::chars('a', 'z', 1)]),
+        State::open(&[Step::chars('.', '.', 2), Step::chars('a', 'z', 1)]),
+        State::open(&[Step::chars('a', 'z', 3)]),
+        State::ending(&[Step::chars('.', '.', 2), Step::chars('a', 'z', 3)]),
+    ])
+    .run(&[Step::chars('.', '.', 0)], 3);
 }
 
 /// No control character and no separator, one to four bytes, not `.` or
-/// `..`: a verbatim text's rule of several ranges, bounds and two excluded
-/// texts.
+/// `..`: a verbatim text's rule of several states and ranges, with bounds.
 struct Segment;
-impl TextRule for Segment {
-    const PERMITTED: &'static [(char, char)] = &[(' ', '.'), ('0', '~'), ('\u{A0}', char::MAX)];
-    const MIN_BYTES: usize = 1;
-    const MAX_BYTES: usize = 4;
-    const EXCLUDED: &'static [&'static str] = &[".", ".."];
+impl ValueRule for Segment {
+    const RULE: Rule = Rule::new(&[
+        State::open(&[
+            Step::chars(' ', '-', 3),
+            Step::chars('.', '.', 1),
+            Step::chars('0', '~', 3),
+            Step::chars('\u{A0}', char::MAX, 3),
+        ]),
+        State::open(&[
+            Step::chars(' ', '-', 3),
+            Step::chars('.', '.', 2),
+            Step::chars('0', '~', 3),
+            Step::chars('\u{A0}', char::MAX, 3),
+        ]),
+        State::open(&[
+            Step::chars(' ', '.', 3),
+            Step::chars('0', '~', 3),
+            Step::chars('\u{A0}', char::MAX, 3),
+        ]),
+        State::ending(&[
+            Step::chars(' ', '.', 3),
+            Step::chars('0', '~', 3),
+            Step::chars('\u{A0}', char::MAX, 3),
+        ]),
+    ])
+    .length(1, 4);
 }
 
 /// An initial code point of its own, the empty text permitted.
 struct Drive;
-impl TextRule for Drive {
-    const FIRST: &'static [(char, char)] = &[('a', 'a')];
-    const PERMITTED: &'static [(char, char)] = &[('b', 'e'), ('\u{301}', '\u{301}')];
+impl ValueRule for Drive {
+    const RULE: Rule = Rule::new(&[
+        State::ending(&[Step::chars('a', 'a', 1)]),
+        State::ending(&[
+            Step::chars('b', 'e', 1),
+            Step::chars('\u{301}', '\u{301}', 1),
+        ]),
+    ]);
 }
 
-/// Verbatim texts (`VerbatimText`) of any text and under rules, required and
-/// optional: each field's map value is a byte string whose UTF-8 the rule's
-/// ABNF element matches.
+/// Verbatim texts (`Verbatim`) of any text and under rules, required and
+/// optional, and ruled texts of several states: each field's map value is a
+/// string its rule's ABNF grammar matches whole.
 #[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
 #[cbor(closed)]
 struct Path {
     #[cbor(n = 0)]
-    text: VerbatimText,
+    text: Verbatim,
     #[cbor(n = 1)]
-    segment: VerbatimText<String, Segment>,
+    segment: Verbatim<String, Segment>,
     #[cbor(n = 2)]
-    drive: Option<VerbatimText<String, Drive>>,
+    drive: Option<Verbatim<String, Drive>>,
     #[cbor(n = 3)]
     word: Option<RuledText<Word>>,
+    #[cbor(n = 4)]
+    labels: Option<RuledText<Labels>>,
+}
+
+/// A slash, then no zero byte, one to four bytes: a rule over bytes, which
+/// need not be UTF-8.
+struct Slashed;
+impl ValueRule for Slashed {
+    const RULE: Rule = Rule::new(&[
+        State::open(&[Step::bytes(b'/', b'/', 1)]),
+        State::ending(&[Step::bytes(1, 0xFF, 1)]),
+    ])
+    .length(1, 4);
+}
+
+/// A byte string under a rule over its bytes, matched whole by an `.abnfb`
+/// grammar, and integers of a declared range, unsigned and signed, each its
+/// range.
+#[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
+#[cbor(closed)]
+struct Mount {
+    #[cbor(n = 0)]
+    point: Verbatim<ByteString, Slashed>,
+    #[cbor(n = 1)]
+    mode: RangedU32<0, 0o7777>,
+    #[cbor(n = 2)]
+    nice: Option<RangedI8<-5, 7>>,
 }
 
 /// Minimal big integers (`MinimalBigInt`), required and optional: each
@@ -528,7 +602,7 @@ fn every_finding() -> Vec<String> {
                 alias: Some(AsciiText::new("k").expect("an ASCII fixture")),
             }),
             encoded(Label {
-                name: AsciiText::empty(),
+                name: AsciiText::new("").expect("an ASCII fixture"),
                 alias: None,
             }),
         ],
@@ -562,21 +636,44 @@ fn every_finding() -> Vec<String> {
         document::<Path>(),
         vec![
             encoded(Path {
-                text: VerbatimText::from("e\u{301}\u{0}"),
-                segment: VerbatimText::new("...a").expect("a ruled fixture"),
-                drive: Some(VerbatimText::new("a\u{301}b").expect("a ruled fixture")),
+                text: Verbatim::from("e\u{301}\u{0}"),
+                segment: Verbatim::new("...a").expect("a ruled fixture"),
+                drive: Some(Verbatim::new("a\u{301}b").expect("a ruled fixture")),
                 word: Some(RuledText::new("tt").expect("a ruled fixture")),
+                labels: Some(RuledText::new("abc.d.ef").expect("a ruled fixture")),
             }),
             encoded(Path {
-                text: VerbatimText::from(""),
-                segment: VerbatimText::new("\u{A0}").expect("a ruled fixture"),
-                drive: Some(VerbatimText::new("").expect("a ruled fixture")),
+                text: Verbatim::from(""),
+                segment: Verbatim::new("\u{A0}").expect("a ruled fixture"),
+                drive: Some(Verbatim::new("").expect("a ruled fixture")),
                 word: None,
+                labels: None,
             }),
         ],
         &[
             ("symbolic", &symbolic::<Path>),
             ("bounded", &bounded::<Path>),
+        ],
+    );
+    check(
+        all_ref,
+        "Mount",
+        document::<Mount>(),
+        vec![
+            encoded(Mount {
+                point: Verbatim::new(b"/\xe9\xff".to_vec()).expect("a ruled fixture"),
+                mode: RangedU32::new(0o7777).expect("within the range"),
+                nice: Some(RangedI8::new(-5).expect("within the range")),
+            }),
+            encoded(Mount {
+                point: Verbatim::new(b"/".to_vec()).expect("a ruled fixture"),
+                mode: RangedU32::new(0).expect("within the range"),
+                nice: None,
+            }),
+        ],
+        &[
+            ("symbolic", &symbolic::<Mount>),
+            ("bounded", &bounded::<Mount>),
         ],
     );
     check(
@@ -711,9 +808,9 @@ fn every_fixtures_document_is_its_schema_in_rfc_8610() {
     assert_eq!(
         document::<Label>(),
         "dcbor-root = Label\n\
-         Label = { 0: tstr .regexp \"[\\u0000-\\u007F]*\", ? 1: tstr .regexp \"[\\u0000-\\u007F]*\" }\n"
+         Label = { 0: tstr .abnf \"*%x0-7F\", ? 1: tstr .abnf \"*%x0-7F\" }\n"
     );
-    let identifier = r#"(tstr .size (1..4)) .and (tstr .regexp "[\\-0-9a-z]*")"#;
+    let identifier = r#"(tstr .size (1..4)) .and (tstr .abnf "*(%x2D / %x30-39 / %x61-7A)")"#;
     assert_eq!(
         document::<Handle>(),
         format!(
@@ -721,17 +818,44 @@ fn every_fixtures_document_is_its_schema_in_rfc_8610() {
              Handle = {{ 0: {identifier}, ? 1: {identifier} }}\n"
         )
     );
-    let segment = r#"(((bstr .size (1..4)) .and (bstr .abnf "*(%x20-2E / %x30-7E / %xA0-10FFFF)")) .and (bstr .ne h'2e')) .and (bstr .ne h'2e2e')"#;
-    let drive = r#"bstr .abnf "[%x61 *(%x62-65 / %x301)]""#;
-    let word = format!(
-        r#"((tstr .size (1..{})) .and (tstr .regexp "[a-z]*")) .and (tstr .ne "t")"#,
-        usize::MAX
+    // Each state a rule, its alternatives by the state they lead to, optional
+    // where a text may end; the lines separated by CDDL's `\n` escape.
+    let segment = concat!(
+        r#"(bstr .size (1..4)) .and (bstr .abnf "s0"#,
+        r"\ns0 = %x2E s1 / (%x20-2D / %x30-7E / %xA0-10FFFF) s3",
+        r"\ns1 = %x2E s2 / (%x20-2D / %x30-7E / %xA0-10FFFF) s3",
+        r"\ns2 = (%x20-2E / %x30-7E / %xA0-10FFFF) s3",
+        r#"\ns3 = [(%x20-2E / %x30-7E / %xA0-10FFFF) s3]")"#,
     );
+    let drive = r#"bstr .abnf "s0\ns0 = [%x61 s1]\ns1 = [(%x62-65 / %x301) s1]""#;
+    let size = format!("tstr .size (1..{})", usize::MAX);
+    let word = concat!(
+        r#"tstr .abnf "s0\ns0 = %x74 s1 / (%x61-73 / %x75-7A) s2"#,
+        r#"\ns1 = %x61-7A s2\ns2 = [%x61-7A s2]""#,
+    );
+    let labels = concat!(
+        r#"tstr .abnf "s0\ns0 = %x61-7A s1\ns1 = %x61-7A s1 / %x2E s2"#,
+        r#"\ns2 = %x61-7A s3\ns3 = [%x2E s2 / %x61-7A s3]""#,
+    );
+    let run = r#"tstr .abnf "*3(%x0-2D / %x2F-10FFFF) *(%x2E *3(%x0-2D / %x2F-10FFFF))""#;
     assert_eq!(
         document::<Path>(),
         format!(
             "dcbor-root = Path\n\
-             Path = {{ 0: bstr .abnf \"*%x0-10FFFF\", 1: {segment}, ? 2: {drive}, ? 3: {word} }}\n"
+             Path = {{ 0: bstr .abnf \"*%x0-10FFFF\", 1: {segment}, ? 2: {drive}, \
+             ? 3: ({size}) .and ({word}), ? 4: (({size}) .and ({labels})) .and ({run}) }}\n"
+        )
+    );
+    let slashed = concat!(
+        r#"(bstr .size (1..4)) .and (bstr .abnfb "s0"#,
+        r"\ns0 = %x2F s1",
+        r#"\ns1 = [%x1-FF s1]")"#,
+    );
+    assert_eq!(
+        document::<Mount>(),
+        format!(
+            "dcbor-root = Mount\n\
+             Mount = {{ 0: {slashed}, 1: 0..4095, ? 2: -5..7 }}\n"
         )
     );
     assert_eq!(

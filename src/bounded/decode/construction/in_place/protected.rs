@@ -98,12 +98,12 @@ impl<S: ProtectedStorage, T: Content + ?Sized> Protected<S, T> {
     }
 }
 
-/// The text ([`Protected::content`]).
+/// The content ([`Protected::content`]).
 ///
 /// # Panics
 /// As [`Protected::content`].
-impl<S: ProtectedStorage> AsRef<str> for Protected<S, str> {
-    fn as_ref(&self) -> &str {
+impl<S: ProtectedStorage, T: Content + ?Sized> AsRef<T> for Protected<S, T> {
+    fn as_ref(&self) -> &T {
         self.content()
     }
 }

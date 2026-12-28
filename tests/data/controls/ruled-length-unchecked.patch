@@ -1,6 +1,6 @@
 --- src/bounded/decode/construction/in_place/checked.rs
 +++ src/bounded/decode/construction/in_place/checked.rs
-@@ -327,7 +327,7 @@
+@@ -442,7 +442,7 @@
              return Err(BoundedError::PlanMismatch.into());
          }
          if let Some(refusal) = (start == 0)
@@ -9,12 +9,12 @@
              .flatten()
          {
              WINDOW.admit(a, 0)?;
-@@ -380,7 +380,7 @@
+@@ -504,7 +504,7 @@
      let (mut slot, pending) = ctx.into_acquiring();
      let checked = slot.custody().checked;
      let length = source.bytes().len();
 -    if checked != length || T::length_refused(length).is_some() {
 +    if checked != length {
-         let end = Windows::of::<T>().check(source, checked, a)?;
-         slot.custody().checked = end;
-         return Ok(Building::Progress);
+         let walk = slot.custody().walk;
+         let (end, walk) = Windows::of::<T>().check(source, checked, walk, a)?;
+         let state = slot.custody();

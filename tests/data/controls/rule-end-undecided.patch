@@ -1,0 +1,12 @@
+--- src/rule.rs
++++ src/rule.rs
+@@ -262,7 +262,8 @@
+             return Ok(walk);
+         }
+         let walk = walk.over(self, symbols)?;
+-        match walk.end_refused(self).filter(|_| last) {
++        // Planted: a value ends in any state.
++        match walk.end_refused(self).filter(|_| false && last) {
+             Some(refusal) => Err(refusal),
+             None => Ok(walk),
+         }

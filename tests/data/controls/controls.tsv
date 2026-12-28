@@ -176,13 +176,14 @@ governor-terminal-operation-uncounted	tests/data/controls/governor-terminal-oper
 governor-group-cancellation-unobserved	tests/data/controls/governor-group-cancellation-unobserved.patch	native	nightly	dcbor	all	fast	lib	bounded::governance::tests::a_cancellation_is_sticky_and_spares_cleanup	-	failed	a group cancellation was not observed
 governor-cancellation-gates-cleanup	tests/data/controls/governor-cancellation-gates-cleanup.patch	native	nightly	dcbor	all	fast	lib	bounded::governance::tests::a_cancellation_is_sticky_and_spares_cleanup	-	failed	cleanup was refused for a cancellation
 governor-allocation-standing-unchecked	tests/data/controls/governor-allocation-standing-unchecked.patch	native	nightly	dcbor	all	fast	lib	bounded::governance::tests::a_monotonic_deadline_refuses_foreground_and_spares_cleanup	-	failed	unwrap_err()` on an `Ok` value
-# The ASCII text (ascii_text.rs, in_place/checked.rs), one plant each: the
-# rule widened to admit U+0080; and the wire profile strict, so a text the
-# quick check cannot prove reaches the binding, observed there and, by its
-# own row, at the parse that normalized it.
-ascii-rule-widened	tests/data/controls/ascii-rule-widened.patch	native	nightly	dcbor	all	fast	lib	ascii_text::tests::the_ascii_range_is_exactly_below_u_0080	-	failed	U+0080 was accepted as ASCII
-ascii-wire-normalizing	tests/data/controls/ascii-wire-normalizing.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::an_ascii_text_decodes_quick_only	-	failed	an unproven text reached an ASCII text's binding
-ascii-wire-normalizing-parse	tests/data/controls/ascii-wire-normalizing.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction_tests::an_ascii_text_is_decoded_under_quick_checks_alone	-	failed	an ASCII text's parse normalized an unproven text
+# The ASCII text, a ruled text (ascii_text.rs, in_place/checked.rs), one plant
+# each: the rule widened to admit U+0080, so it is no ASCII rule, which its
+# test asserts in a constant; and an ASCII rule's wire profile strict, so a
+# text the quick check cannot prove reaches the binding, observed there and, by
+# its own row, at the parse that normalized it.
+ascii-rule-widened	tests/data/controls/ascii-rule-widened.patch	native	nightly	dcbor	all	fast	lib	ascii_text::tests::the_ascii_range_is_exactly_below_u_0080	-	build_refused	assertion failed: AsciiText::ASCII
+ascii-wire-normalizing	tests/data/controls/ruled-wire-normalizing.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::an_ascii_text_decodes_quick_only	-	failed	an unproven text reached an ASCII text's binding
+ascii-wire-normalizing-parse	tests/data/controls/ruled-wire-normalizing.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction_tests::an_ascii_text_is_decoded_under_quick_checks_alone	-	failed	an ASCII text's parse normalized an unproven text
 # A value in storage its owner supplies (in_place/protected.rs, over the byte
 # buffer engine of in_place/text.rs), one plant each: the drop recorded only
 # once it returns, so a destructor that unwinds is run again; the bytes
@@ -199,11 +200,12 @@ protected-length-unchecked	tests/data/controls/protected-length-unchecked.patch	
 ruled-length-unchecked	tests/data/controls/ruled-length-unchecked.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::a_ruled_text_refuses_its_rules_lengths_and_code_points	-	failed	"" was not refused by its length
 ruled-rule-unchecked	tests/data/controls/ruled-rule-unchecked.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::a_ruled_text_refuses_its_rules_lengths_and_code_points	-	failed	a code point outside the rule was not refused by it
 ruled-wire-normalizing	tests/data/controls/ruled-wire-normalizing.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::a_ruled_text_refuses_its_rules_lengths_and_code_points	-	failed	an unproven text reached an ASCII rule's binding
-# A rule's excluded texts (ruled_text.rs, `refused`), one plant each: none
-# refused, so the first is built; and every window compared, not the whole
-# text alone, so a text whose last window is an excluded one is refused.
-ruled-excluded-admitted	tests/data/controls/ruled-excluded-admitted.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::an_excluded_text_is_refused_by_its_one_window	-	failed	failed: aux
-ruled-excluded-any-window	tests/data/controls/ruled-excluded-any-window.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::an_excluded_text_is_refused_by_its_one_window	-	failed	failed: yyyy
+# A rule's machine over a value's windows, one plant each: a value let end in
+# any state (rule.rs, `Rule::window`); and each window beginning the rule again
+# (in_place/checked.rs, `build_checked`), so a run is never counted past its
+# window.
+rule-end-undecided	tests/data/controls/rule-end-undecided.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::a_rules_state_and_run_continue_across_windows	-	failed	Some("Unfinished")
+rule-walk-restarted	tests/data/controls/rule-walk-restarted.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::in_place::checked::tests::a_rules_state_and_run_continue_across_windows	-	failed	Some("RunTooLong { max: 70 }")
 # The windowed UTF-8 validation (decode/utf8.rs), one plant each: a refusal's
 # place counted from its window, not from the payload; and a window that ends
 # inside a scalar, so valid text is refused.
@@ -636,14 +638,18 @@ cddl-tag-omitted	tests/data/controls/cddl-tag-omitted.patch	native	nightly	dcbor
 cddl-range-one-too-wide	tests/data/controls/cddl-range-one-too-wide.patch	native	nightly	dcbor-cddl-check	-	fast	correspondence	every_fixtures_cddl_admits_exactly_what_its_decoders_accept	-	failed	Record: domain divergence: `key 1 > replaced by u8::MAX + 1`
 cddl-unknown-keys-forbidden	tests/data/controls/cddl-unknown-keys-forbidden.patch	native	nightly	dcbor-cddl-check	-	fast	correspondence	every_fixtures_cddl_admits_exactly_what_its_decoders_accept	-	failed	Record: unknown-key divergence: `unknown key 99 added`
 cddl-closed-keys-admitted	tests/data/controls/cddl-closed-keys-admitted.patch	native	nightly	dcbor-cddl-check	-	fast	correspondence	every_fixtures_cddl_admits_exactly_what_its_decoders_accept	-	failed	Sealed: unknown-key divergence: `unknown key 99 added`
-# A fixed-length byte string rendered as any byte string (src/fixed_bytes.rs,
-# its `Cddl`): Digest's item with a field one byte longer is refused by both
+# A fixed-length byte string rendered without its length (src/cddl.rs,
+# `FixedBytes`' `Cddl`): Digest's item with a field one byte longer is refused by both
 # decoders and admitted by its CDDL.
 cddl-size-dropped	tests/data/controls/cddl-size-dropped.patch	native	nightly	dcbor-cddl-check	-	fast	correspondence	every_fixtures_cddl_admits_exactly_what_its_decoders_accept	-	failed	Digest: domain divergence: `key 0 > a byte longer`
-# A rule's excluded texts named by no control (src/cddl.rs, `constrained`):
-# Path's item with a segment of `.` is refused by both decoders and admitted
-# by its CDDL.
-cddl-excluded-text-dropped	tests/data/controls/cddl-excluded-text-dropped.patch	native	nightly	dcbor-cddl-check	-	fast	correspondence	every_fixtures_cddl_admits_exactly_what_its_decoders_accept	-	failed	Path: domain divergence: `key 1 > replaced by the bytes of `.``
+# A rule's parts left out of its CDDL (src/cddl.rs), one plant each, each item
+# refused by both decoders and admitted by the CDDL: every state let end
+# (`grammar`), Path's segment of `.`; no run bounded (`ruled`), Path's label
+# past its longest; and a declared range rendered as its primitive's
+# (`ranged!`), Mount's mode one past its greatest.
+cddl-ending-dropped	tests/data/controls/cddl-ending-dropped.patch	native	nightly	dcbor-cddl-check	-	fast	correspondence	every_fixtures_cddl_admits_exactly_what_its_decoders_accept	-	failed	Path: domain divergence: `key 1 > replaced by the bytes of `.``
+cddl-run-dropped	tests/data/controls/cddl-run-dropped.patch	native	nightly	dcbor-cddl-check	-	fast	correspondence	every_fixtures_cddl_admits_exactly_what_its_decoders_accept	-	failed	Path: domain divergence: `key 4 > replaced by a label past its longest`
+cddl-declared-range-dropped	tests/data/controls/cddl-declared-range-dropped.patch	native	nightly	dcbor-cddl-check	-	fast	correspondence	every_fixtures_cddl_admits_exactly_what_its_decoders_accept	-	failed	Mount: domain divergence: `key 1 > replaced by 0o7777 + 1`
 # The foreign-tag class dropped from the mutation domain (tests/cddl
 # src/lib.rs): the domain's own completeness check names the missing kind.
 cddl-domain-tag-kind-dropped	tests/data/controls/cddl-domain-tag-kind-dropped.patch	native	nightly	dcbor-cddl-check	-	fast	correspondence	the_domain_holds_every_kind_of_mutation_a_control_targets	-	failed	no `replaced by tag 2 around a byte string` item
@@ -652,10 +658,12 @@ cddl-domain-tag-kind-dropped	tests/data/controls/cddl-domain-tag-kind-dropped.pa
 cddl-domain-length-kind-dropped	tests/data/controls/cddl-domain-length-kind-dropped.patch	native	nightly	dcbor-cddl-check	-	fast	correspondence	the_domain_holds_every_kind_of_mutation_a_control_targets	-	failed	no `key 0 > a byte longer` item
 # A fixed-length byte string's bounded binding (in_place/fixed_bytes.rs,
 # `build_step`): its copy written without its admission, which the charge
-# witness names at the first length; and a byte string longer than the
-# type's accepted, which the rejection check names at the empty type.
+# witness names at the first length; a byte string longer than the type's
+# accepted, which the rejection check names at the empty type; and no byte
+# refused by the type's rule, which the rejection check names.
+fixed-rule-unchecked	tests/data/controls/fixed-rule-unchecked.patch	native	nightly	dcbor	all	fast	reclamation_owner	a_fixed_byte_strings_rule_is_checked_in_the_units_that_copy_it	-	failed	Nonzero> was built from
 fixed-copy-unadmitted	tests/data/controls/fixed-copy-unadmitted.patch	native	nightly	dcbor	all	fast	reclamation_owner	a_fixed_byte_string_copies_and_wipes_every_byte_once_without_allocation	-	failed	FixedBytes<0>: bind, 1 copies, begin cleanup and 1 wipes
-fixed-length-unchecked	tests/data/controls/fixed-length-unchecked.patch	native	nightly	dcbor	all	fast	reclamation_owner	a_fixed_byte_string_is_certified_its_transitions_legal_and_within_its_cost	-	failed	FixedBytes<0> was built from
+fixed-length-unchecked	tests/data/controls/fixed-length-unchecked.patch	native	nightly	dcbor	all	fast	reclamation_owner	a_fixed_byte_string_is_certified_its_transitions_legal_and_within_its_cost	-	failed	FixedBytes<0, dcbor::ruled_text::AnyBytes> was built from
 # The preparation's window custody (encoding/preparation/cleanup.rs): the
 # window arena counted as one cleanup unit while unreleased, as a plain-data
 # clear, understating its per-part drains (`reclaim_remaining`), which the

@@ -142,7 +142,7 @@ unsafe impl TreeKey for String {
 // that `String`'s, the lexicographic order of its UTF-8 bytes. variant:
 // always `Bytes`. span: the view is the text payload itself, borrowed, no
 // longer than its encoded subtree.
-unsafe impl<R: crate::TextRule> TreeKey for crate::RuledText<R> {
+unsafe impl<R: crate::ValueRule> TreeKey for crate::RuledText<R> {
     fn view(kind: Kind<'_>) -> Option<TreeKeyView<'_>> {
         match kind {
             Kind::Text(text) => Some(TreeKeyView::Bytes(text.as_bytes())),
@@ -1502,7 +1502,7 @@ mod ruled_keys {
             assert!(
                 matches!(
                     decode(&map(&["work", refused])),
-                    Err(Some(Error::TextOutsideRule(p))) if p == point
+                    Err(Some(Error::OutsideRule(p))) if p == point
                 ),
                 "{refused:?} keyed a map"
             );
@@ -1511,7 +1511,7 @@ mod ruled_keys {
             assert!(
                 matches!(
                     decode(&map(&["work", refused])),
-                    Err(Some(Error::TextLength { length: l, min: 1, max: 64 }))
+                    Err(Some(Error::RuleLength { length: l, min: 1, max: 64 }))
                         if l == length
                 ),
                 "a key of {length} bytes keyed a map"

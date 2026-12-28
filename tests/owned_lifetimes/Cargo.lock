@@ -115,6 +115,7 @@ name = "dcbor"
 version = "0.25.2"
 dependencies = [
  "chrono",
+ "deranged",
  "half",
  "hex",
  "loom",
@@ -129,6 +130,12 @@ version = "0.0.0"
 dependencies = [
  "dcbor",
 ]
+
+[[package]]
+name = "deranged"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "find-msvc-tools"

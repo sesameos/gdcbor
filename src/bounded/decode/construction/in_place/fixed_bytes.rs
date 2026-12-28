@@ -1,25 +1,28 @@
 //! A fixed-length byte string's construction ([`FixedBytes`]): the node's
 //! length checked against `N` in every step, before anything is admitted
 //! beyond that step's one unit, then the document's bytes copied into the
-//! value's own place, inline, in units of at most a quantum, each admitted
-//! before it is copied. Cleanup wipes only the initialized prefix, working
-//! backwards in independently admitted windows without reading the bytes.
+//! value's own place, inline, in units of at most a quantum, each admitted,
+//! then checked against the type's rule, before it is copied. Cleanup wipes
+//! only the initialized prefix, working backwards in independently admitted
+//! windows without reading the bytes.
 
 use super::text::{COPY, copy_inline, wipe_window};
 use super::*;
 use crate::bounded::boundary::{Bound, Predicate};
-use crate::{Error, FixedBytes};
+use crate::rule::Walk;
+use crate::{Error, FixedBytes, ValueRule};
 
 /// The construction state of `WIPE` inline bytes held in a value's own place
-/// ([`FixedBytes`], [`crate::InlineText`]): the bytes written so far, whether
-/// the value is published, and whether its cleanup has erased them all. The
-/// one engine of inline bytes: every write of them is an admitted copy
-/// window ([`Self::copy_step`]) and every erasure an admitted wipe window
-/// ([`Self::wipe_step`]), so the fields change only here. Plain data,
-/// acquiring nothing.
+/// ([`FixedBytes`], [`crate::InlineText`]): the bytes written so far and where
+/// they left the value's rule, whether the value is published, and whether
+/// its cleanup has erased them all. The one engine of inline bytes: every
+/// write of them is an admitted copy window ([`Self::copy_step`]) and every
+/// erasure an admitted wipe window ([`Self::wipe_step`]), so the fields
+/// change only here. Plain data, acquiring nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FixedState<const WIPE: usize> {
     copied: usize,
+    walk: Walk,
     complete: bool,
     released: bool,
 }
@@ -28,6 +31,7 @@ impl<const WIPE: usize> FixedState<WIPE> {
     /// Nothing copied.
     pub const INITIAL: Self = Self {
         copied: 0,
+        walk: Walk::START,
         complete: false,
         released: false,
     };
@@ -48,8 +52,10 @@ impl<const WIPE: usize> FixedState<WIPE> {
 
     /// One admitted copy window of `source` into the `WIPE` bytes at
     /// `destination`, the rest of the window zeroed ([`copy_inline`]); true
-    /// once all `WIPE` bytes are written. Refused once published or
-    /// released, nothing changed.
+    /// once all `WIPE` bytes are written. `check` takes the value's rule over
+    /// the window, from where the windows before it left it, the last of the
+    /// source when `true`: a window it refuses is not written, nothing
+    /// changed. Refused once published or released, nothing changed.
     ///
     /// # Safety
     /// `destination` is the value's own `WIPE` writable bytes, held
@@ -59,13 +65,21 @@ impl<const WIPE: usize> FixedState<WIPE> {
         &mut self,
         source: &[u8],
         destination: *mut u8,
+        check: impl FnOnce(Walk, &[u8], bool) -> Result<Walk, Error>,
         a: &mut A,
-    ) -> BoundedResult<bool, A> {
+    ) -> ConstructResult<bool, A> {
         if self.complete || self.released {
-            return Err(BoundedError::PlanMismatch);
+            return Err(BoundedError::PlanMismatch.into());
         }
+        let mut walk = self.walk;
+        let checked = |window: &[u8], last: bool| -> Result<(), Error> {
+            walk = check(walk, window, last)?;
+            Ok(())
+        };
         // SAFETY: forwarded from the caller; `copied` is the prefix written.
-        self.copied = unsafe { copy_inline(source, destination, WIPE, self.copied, a)? };
+        let copied = unsafe { copy_inline(source, destination, WIPE, self.copied, checked, a)? };
+        self.walk = walk;
+        self.copied = copied;
         Ok(self.copied == WIPE)
     }
 
@@ -250,7 +264,7 @@ pub(crate) fn exact<const N: usize>(kind: Kind<'_>) -> Result<&[u8; N], Error> {
 // have been erased. order: released custody prevents further admissions,
 // stores and construction. depth: a leaf. count: each successful step erases a
 // full quantum or finishes, including the empty prefix.
-unsafe impl<A: Allocator, const N: usize> Reclaim<A> for FixedBytes<N> {
+unsafe impl<A: Allocator, const N: usize, R: ValueRule> Reclaim<A> for FixedBytes<N, R> {
     const DISPATCH_DEPTH: usize = 1;
     type State = FixedState<N>;
     const INITIAL: Self::State = FixedState::INITIAL;
@@ -281,18 +295,27 @@ unsafe impl<A: Allocator, const N: usize> Reclaim<A> for FixedBytes<N> {
 
 // SAFETY: admission: a node of the wrong kind or length is refused by one
 // admitted unit (`refused`, `STEP`), and each copy is admitted (`COPY`)
-// before any byte of it is written. state: `copied` is recorded with each
-// copy before the step returns; a refused or rejected step leaves the state
-// as it was. done: `Done` only once all `N` bytes are copied, `complete`
-// recording it. escape: the place's pointer is used for the copy alone and
-// never kept or returned. provenance: the bytes are written through the
-// slot's place (`Place::as_ptr`), at offsets within the value, which the
-// transparent representation makes its array's. order: a step once
-// complete, or one whose copied count lies past the value, is refused
-// `PlanMismatch`, nothing changed; every step re-reads the node, so the
-// length checked is the bytes copied's. cost: `fixed_cost`.
-unsafe impl<A: Allocator, const N: usize> InPlace<A> for FixedBytes<N> {
-    const COST: ConstructionCost = crate::const_cost!(fixed_cost());
+// before any byte of it is read or written, then checked against the rule
+// (`FixedBytes::window`: this crate's code over the rule's constants, one or
+// two constant searches per byte, neither allocating nor unwinding) before
+// it is written. state: `copied` and the rule's walk are recorded with each
+// copy before the step returns; a refused or rejected step writes nothing
+// and leaves the state as it was. done: `Done` only once all `N` bytes are
+// checked and copied, `complete` recording it. escape: the place's pointer
+// is used for the copy alone and never kept or returned. provenance: the
+// bytes are written through the slot's place (`Place::as_ptr`), at offsets
+// within the value, which the transparent representation makes its array's.
+// order: a step once complete, or one whose copied count lies past the
+// value, is refused `PlanMismatch`, nothing changed; every step re-reads the
+// node, so the length and bytes checked are the bytes copied's. cost:
+// `fixed_cost`, the check within each copy's unit.
+unsafe impl<A: Allocator, const N: usize, R: ValueRule> InPlace<A> for FixedBytes<N, R> {
+    const COST: ConstructionCost = {
+        // Evaluated, so that a malformed rule, or one admitting no value of
+        // `N` bytes, does not compile here.
+        let _: crate::Rule = Self::RULE;
+        crate::const_cost!(fixed_cost())
+    };
     const WIRE: crate::bounded::decode::Options = crate::bounded::decode::Options::SCALAR;
 
     fn build_step<'b>(
@@ -313,7 +336,7 @@ unsafe impl<A: Allocator, const N: usize> InPlace<A> for FixedBytes<N> {
         let destination = place.as_ptr(state).cast::<u8>();
         // SAFETY: the transparent representation is exactly N writable bytes;
         // the document is disjoint and the engine admits each window.
-        if !unsafe { state.copy_step(bytes, destination, a)? } {
+        if !unsafe { state.copy_step(bytes, destination, Self::window, a)? } {
             return Ok(Building::Progress);
         }
         // No tail: the bytes are the whole value.
@@ -367,6 +390,7 @@ mod tests {
             let mut value = MaybeUninit::new(FixedBytes::new([0x5a; N]));
             let mut state = FixedState::<N> {
                 copied: initialized,
+                walk: Walk::START,
                 complete: initialized == N,
                 released: false,
             };

@@ -1,10 +1,12 @@
---- src/fixed_bytes.rs
-+++ src/fixed_bytes.rs
-@@ -145,5 +145,6 @@
- impl<const N: usize> crate::cddl::Cddl for FixedBytes<N> {
-     fn cddl(_: &mut crate::cddl::Rules) -> String {
--        format!("bstr .size {N}")
-+        // Planted: a fixed-length byte string rendered as any byte string.
-+        "bstr".to_string()
+--- src/cddl.rs
++++ src/cddl.rs
+@@ -307,7 +307,8 @@
+ /// whole ([`ruled`]), any bytes by default: `bstr .size N`.
+ impl<const N: usize, R: crate::ValueRule> Cddl for crate::FixedBytes<N, R> {
+     fn cddl(_: &mut Rules) -> String {
+-        ruled::<[u8]>("bstr", const { &Self::RULE })
++        // Planted: the type's length left out of its rule.
++        ruled::<[u8]>("bstr", const { &Declared::<R, [u8]>::RULE })
      }
  }
+

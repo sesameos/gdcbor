@@ -1345,19 +1345,19 @@ mod canonical_map {
         // {"-a": 1}
         assert!(matches!(
             decode(&[0xa1, 0x62, b'-', b'a', 0x01]),
-            Err(Some(Error::TextOutsideRule(0x2d)))
+            Err(Some(Error::OutsideRule(0x2d)))
         ));
         // {"ok": 1, "p.": 2}: the second entry's key, after a whole entry.
         assert!(matches!(
             decode(&[0xa2, 0x62, b'o', b'k', 0x01, 0x62, b'p', b'.', 0x02]),
-            Err(Some(Error::TextOutsideRule(0x2e)))
+            Err(Some(Error::OutsideRule(0x2e)))
         ));
         let mut long = Vec::from([0xa1, 0x78, 65]);
         long.extend(core::iter::repeat_n(b'a', 65));
         long.push(0x01);
         assert!(matches!(
             decode(&long),
-            Err(Some(Error::TextLength {
+            Err(Some(Error::RuleLength {
                 length: 65,
                 min: 1,
                 max: 64

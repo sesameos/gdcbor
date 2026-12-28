@@ -7,12 +7,12 @@ error[E0277]: the trait bound `VecDeque<bool>: TransferableSchema` is not satisf
   = help: the following other types implement trait `TransferableSchema`:
             &T
             Arc<T>
-            AsciiText
             BTreeMap<K, V>
             Box<T>
             CanonicalMap<K, V>
             Date
-            FixedBytes<N>
+            FixedBytes<N, R>
+            InlineText<N>
           and $N others
 note: required by a bound in `__dcbor_bound`
  --> tests/ui/fail/unsupported_type.rs:3:10
@@ -30,12 +30,12 @@ error[E0277]: the trait bound `VecDeque<bool>: Schema` is not satisfied
   = help: the following other types implement trait `Schema`:
             &T
             Arc<T>
-            AsciiText
             BTreeMap<K, V>
             Box<T>
             CBOR
             CanonicalMap<K, V>
             Date
+            FixedBytes<N, R>
           and $N others
 note: required by a bound in `__dcbor_schema`
  --> tests/ui/fail/unsupported_type.rs:3:10

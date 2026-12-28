@@ -1,0 +1,12 @@
+--- src/bounded/decode/construction/in_place/fixed_bytes.rs
++++ src/bounded/decode/construction/in_place/fixed_bytes.rs
+@@ -336,7 +336,8 @@
+         let destination = place.as_ptr(state).cast::<u8>();
+         // SAFETY: the transparent representation is exactly N writable bytes;
+         // the document is disjoint and the engine admits each window.
+-        if !unsafe { state.copy_step(bytes, destination, Self::window, a)? } {
++        // Planted: no byte refused by the rule.
++        if !unsafe { state.copy_step(bytes, destination, |walk, _, _| Ok(walk), a)? } {
+             return Ok(Building::Progress);
+         }
+         // No tail: the bytes are the whole value.

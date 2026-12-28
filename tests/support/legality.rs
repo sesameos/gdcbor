@@ -315,13 +315,13 @@ pub fn buffer() -> Legality<BufferObservation> {
     }
 }
 
-/// A checked text (`StabilizedText`, `AsciiText`, one engine): its check,
-/// then its text, a byte buffer ([`buffer`]).
-/// Built: each window checked advances the bytes checked, the text's state
-/// still initial; then the text's own build steps, the bytes checked fixed.
-/// Cleaned: the text's own units, the bytes checked fixed. Its remaining
-/// cleanup and its claims are the text's: the check holds nothing. The
-/// observation does not carry the text's length, so a text step taken before
+/// A checked value (`StabilizedText`, `RuledText`, `Verbatim`, one engine):
+/// its check, then its content, a byte buffer ([`buffer`]).
+/// Built: each window checked advances the bytes checked, the buffer's state
+/// still initial; then the buffer's own build steps, the bytes checked fixed.
+/// Cleaned: the buffer's own units, the bytes checked fixed. Its remaining
+/// cleanup and its claims are the buffer's: the check holds nothing. The
+/// observation does not carry the content's length, so a copy taken before
 /// every byte is checked is not refused here; the binding's charge witness
 /// (`reclamation_owner.rs`, `checked_text_checks_every_byte_once`) holds
 /// that.
@@ -334,22 +334,25 @@ pub fn checked() -> Legality<CheckedObservation> {
         permits: claims,
         physical: allocations,
     } = buffer();
-    let text = first.expect("a byte buffer names its initial observation");
+    let content = first.expect("a byte buffer names its initial observation");
     Legality {
-        initial: Some(CheckedObservation { checked: 0, text }),
+        initial: Some(CheckedObservation {
+            checked: 0,
+            content,
+        }),
         build: Rc::new(move |before, after| {
-            if before.text == text && after.text == text {
+            if before.content == content && after.content == content {
                 after.checked > before.checked
             } else {
-                after.checked == before.checked && grow(&before.text, &after.text)
+                after.checked == before.checked && grow(&before.content, &after.content)
             }
         }),
         clean: Rc::new(move |before, after| {
-            after.checked == before.checked && shrink(&before.text, &after.text)
+            after.checked == before.checked && shrink(&before.content, &after.content)
         }),
-        remaining: Rc::new(move |observation| rest(&observation.text)),
-        permits: Rc::new(move |observation| claims(&observation.text)),
-        physical: Rc::new(move |observation| allocations(&observation.text)),
+        remaining: Rc::new(move |observation| rest(&observation.content)),
+        permits: Rc::new(move |observation| claims(&observation.content)),
+        physical: Rc::new(move |observation| allocations(&observation.content)),
     }
 }
 

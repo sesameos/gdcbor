@@ -10,22 +10,31 @@ use crate::bounded::text::QuickCheck;
 /// every byte of the window inspected once. The caller supplies the place.
 pub(crate) const WINDOW: Capped<Caller> = Capped::new(Caller, 1, stable::QUANTUM as u64);
 
-/// The end of the window of `bytes` from `start`: at most a quantum, ending
-/// before a byte that begins a scalar, or at the payload's end. A scalar has
-/// at most three continuation bytes, so a boundary lies at most three bytes
-/// back in valid UTF-8; where none does, the bytes are invalid and the whole
-/// quantum is the window, whose validation, or the next window's, refuses
-/// them. A `start` past the payload is refused.
+/// The end of the window from `start` of a payload of `length` bytes: at most
+/// a quantum, wherever that falls. A `start` past the payload is refused.
+pub(crate) fn quantum_end<B: Budget>(
+    length: usize,
+    start: usize,
+    budget: &mut B,
+) -> BoundedResult<usize, B> {
+    let remaining = length
+        .checked_sub(start)
+        .ok_or(BoundedError::PlanMismatch)?;
+    Ok(start + Bound::new(Predicate::Quantum, stable::QUANTUM).clamp(budget, remaining))
+}
+
+/// The end of the window of `bytes` from `start`, which are text: at most a
+/// quantum ([`quantum_end`]), ending before a byte that begins a scalar, or
+/// at the payload's end. A scalar has at most three continuation bytes, so a
+/// boundary lies at most three bytes back in valid UTF-8; where none does, the
+/// bytes are invalid and the whole quantum is the window, whose validation, or
+/// the next window's, refuses them.
 pub(crate) fn window_end<B: Budget>(
     bytes: &[u8],
     start: usize,
     budget: &mut B,
 ) -> BoundedResult<usize, B> {
-    let remaining = bytes
-        .len()
-        .checked_sub(start)
-        .ok_or(BoundedError::PlanMismatch)?;
-    let whole = start + Bound::new(Predicate::Quantum, stable::QUANTUM).clamp(budget, remaining);
+    let whole = quantum_end(bytes.len(), start, budget)?;
     let begins = |at: &usize| bytes.get(*at).is_none_or(|byte| byte & 0xC0 != 0x80);
     Ok((0..char::MAX.len_utf8())
         .filter_map(|back| whole.checked_sub(back))

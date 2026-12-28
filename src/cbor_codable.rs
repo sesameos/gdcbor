@@ -3,8 +3,7 @@ import_stdlib!();
 use half::f16;
 
 use crate::{
-    AsciiText, ByteString, CBOR, CBORCase, Date, Map, MinimalBigInt, Result, Set, Simple,
-    StabilizedText,
+    ByteString, CBOR, CBORCase, Date, Map, MinimalBigInt, Result, Set, Simple, StabilizedText,
 };
 
 /// # CBOR Encoding and Decoding Traits
@@ -32,9 +31,10 @@ use crate::{
 ///
 /// The types whose `From<_> for CBOR` cannot fail (integers, floats,
 /// `bool`, text, byte strings, [`CBOR`], [`CBORCase`], [`Map`], [`Set`],
-/// [`Date`], [`Simple`], [`StabilizedText`], [`AsciiText`], [`crate::RuledText`],
-/// [`crate::VerbatimText`], [`crate::MinimalBigInt`],
-/// [`crate::FixedBytes`], and the num-bigint integers) implement it by that
+/// [`Date`], [`Simple`], [`StabilizedText`], [`crate::RuledText`],
+/// [`crate::Verbatim`], [`crate::MinimalBigInt`],
+/// [`crate::FixedBytes`], the integers of a declared range
+/// ([`crate::deranged`]) and the num-bigint integers) implement it by that
 /// conversion, so the two
 /// agree wherever both apply; that conversion stays their infallible form,
 /// and the owned encoding moves the value into it. Every other type
@@ -164,11 +164,11 @@ infallible!(by value:
     Date,
     Simple,
     StabilizedText,
-    AsciiText,
 );
 
-infallible!(by value [R: crate::TextRule] crate::RuledText<R>);
-infallible!(by value [R: crate::TextRule] crate::VerbatimText<String, R>);
+infallible!(by value [R: crate::ValueRule] crate::RuledText<R>);
+infallible!(by value [R: crate::ValueRule] crate::Verbatim<String, R>);
+infallible!(by value [R: crate::ValueRule] crate::Verbatim<ByteString, R>);
 
 infallible!(by reference: Map, Set, MinimalBigInt);
 
@@ -379,14 +379,9 @@ mod tests {
         agree(CBORCase::Unsigned(2));
         agree(Date::from_timestamp(1.5));
         agree(StabilizedText::new("x".to_string()).unwrap());
-        agree(AsciiText::new("x").unwrap());
-        struct Lowercase;
-        impl crate::TextRule for Lowercase {
-            const PERMITTED: &'static [(char, char)] = &[('a', 'z')];
-        }
-        agree(crate::RuledText::<Lowercase>::new("x").unwrap());
-        agree(crate::VerbatimText::<String, Lowercase>::new("x").unwrap());
-        agree(<crate::VerbatimText>::from("e\u{301}"));
+        agree(crate::AsciiText::new("x").unwrap());
+        agree(crate::Verbatim::<String, crate::Ascii>::new("x").unwrap());
+        agree(<crate::Verbatim>::from("e\u{301}"));
         agree(MinimalBigInt::from(u64::MAX));
         agree(MinimalBigInt::from(i64::MIN));
         assert_eq!("x".encode_cbor().unwrap(), CBOR::from("x"));

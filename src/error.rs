@@ -84,27 +84,28 @@ pub enum Error {
     #[error("code point U+{0:04X} is not assigned in the pinned Unicode version")]
     UnassignedCodePoint(u32),
 
-    /// An ASCII text ([`crate::AsciiText`]) holds a code point at or above
-    /// U+0080. The parameter is the first such code point.
-    #[error("code point U+{0:04X} is not ASCII")]
-    NonAsciiText(u32),
+    /// A value under a rule ([`crate::ValueRule`]) holds a symbol, a text's
+    /// code point or a byte string's byte, that the rule does not take where
+    /// it stands. The parameter is the first such symbol.
+    #[error("symbol {0:#04X} is not permitted there by the value's rule")]
+    OutsideRule(u32),
 
-    /// A text under a rule ([`crate::TextRule`]) holds a code point the rule
-    /// does not permit. The parameter is the first such code point.
-    #[error("code point U+{0:04X} is not permitted by the text's rule")]
-    TextOutsideRule(u32),
+    /// A value under a rule ([`crate::ValueRule`]) ends where the rule lets
+    /// none end: without a required ending, or as a whole value the rule does
+    /// not admit. The value is not part of the error.
+    #[error("the value ends where its rule lets none end")]
+    Unfinished,
 
-    /// A text under a rule ([`crate::TextRule`]) is one of the whole texts the
-    /// rule excludes, each of its code points and its length permitted. The
-    /// text is not part of the error.
-    #[error("the text is one its rule excludes")]
-    TextExcluded,
+    /// A value under a rule ([`crate::ValueRule`]) holds more than `max`
+    /// symbols between two of the rule's separators.
+    #[error("the value holds more than {max} symbols between separators")]
+    RunTooLong { max: u32 },
 
-    /// A text under a rule ([`crate::TextRule`]) has a length, in bytes,
-    /// outside the rule's bounds. `length` is the text's, `min` and `max` the
-    /// rule's.
-    #[error("a text of {length} bytes is outside its rule's {min} to {max} bytes")]
-    TextLength {
+    /// A value under a rule ([`crate::ValueRule`]) has a length, in bytes,
+    /// outside the rule's bounds. `length` is the value's, `min` and `max`
+    /// the rule's.
+    #[error("a value of {length} bytes is outside its rule's {min} to {max} bytes")]
+    RuleLength {
         length: usize,
         min: usize,
         max: usize,

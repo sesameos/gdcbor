@@ -8,4 +8,4 @@
 +    // Planted: the derive's generated `Variants` impl unlisted.
      (VARIANTS, "InPlace", "expand"),
      (VARIANTS, "Reclaim", "expand"),
-     (CHECKED, "CheckedText", "StabilizedText"),
+     (CHECKED, "CheckedBuffer", "StabilizedText"),

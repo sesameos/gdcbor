@@ -5,7 +5,7 @@ use dcbor::bounded::decode::DecodeError;
 use dcbor::bounded::decode::construction::in_place::{Protected, ProtectedStorage};
 use dcbor::bounded::governance::{Governor, Progress};
 use dcbor::bounded::{BoundedError, Ceilings, LimitRefusal, Limits, encode};
-use dcbor::{CBORBoundedDecodable, VerbatimText};
+use dcbor::{CBORBoundedDecodable, Verbatim};
 use std::cell::{Cell, RefCell};
 
 /// What `Pages::reserve` answers.
@@ -248,7 +248,7 @@ fn storage_is_reserved_only_for_content_of_the_right_kind() {
 /// the same place.
 #[test]
 fn a_verbatim_secret_is_validated_before_its_storage_is_reserved() {
-    type Secret = VerbatimText<Protected<Pages, str>>;
+    type Secret = Verbatim<Protected<Pages, str>>;
     let governor = Governor::new(Ceilings::UNLIMITED);
     let mut scope = governor.serialization(Ceilings::UNLIMITED);
     // 66 bytes: the combining mark straddles the end of the first window.
@@ -298,7 +298,7 @@ fn a_verbatim_secret_is_validated_before_its_storage_is_reserved() {
 /// byte it copied before its storage is released.
 #[test]
 fn a_verbatim_secret_stopped_at_any_step_erases_what_it_copied() {
-    type Secret = VerbatimText<Protected<Pages, str>>;
+    type Secret = Verbatim<Protected<Pages, str>>;
     let governor = Governor::new(Ceilings::UNLIMITED);
     let mut wire = vec![0x58, 130];
     wire.extend_from_slice(&[b's'; 130]);

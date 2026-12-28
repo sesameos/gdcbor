@@ -39,15 +39,22 @@
 //!   ranges' edge code points (`-`, `0`, `9`, `a`, `z` through the texts
 //!   above and the hyphen) and the code point just past each edge, the empty
 //!   text below its least length, a text at its greatest length and one a
-//!   byte past it, so a class or a bound rendered one too narrow or one too
-//!   wide, or a metacharacter left unescaped, admits an item its decoder
-//!   refuses, or the reverse; a byte string, an empty and a nonempty array,
-//!   an empty map;
+//!   byte past it, so a range or a bound rendered one too narrow or one too
+//!   wide admits an item its decoder refuses, or the reverse; texts of
+//!   labels, on both sides of each way the label rule (`Path`'s `labels`)
+//!   refuses one: a first and a later label at its longest and one past it,
+//!   an empty label first, between and last, and one label alone; a byte
+//!   string, an empty and a nonempty array, an empty map;
 //! - byte strings on both sides of every edge of the verbatim-text fixture's
 //!   rule (`Path`): the empty string, one at its greatest length and one a
 //!   byte past it, each text it excludes and one that only begins with it,
 //!   the code point at each range's end and the one past it, a text not in
 //!   NFC, and bytes that are not UTF-8;
+//! - byte strings on both sides of every edge of the byte rule (`Mount`'s
+//!   `point`): no slash first, a slash alone, then the zero byte it refuses
+//!   and both ends of the range it takes, at its greatest length and one byte
+//!   past it; and integers at each end of the ranged fields (`mode`, `nice`)
+//!   and one past it;
 //! - bignums on both sides of every edge of `MinimalBigInt`'s rule: tags 2
 //!   and 3 around no byte, around eight bytes whose first is below, at and
 //!   above `0x80`, around nine, and around ten with a leading zero;
@@ -89,17 +96,16 @@
 //!   - `StabilizedText` (`stabilized_text.rs` `new`, through
 //!     `checked_text.rs`'s `TryFrom<CBOR>`): a text accepted
 //!     exactly when every code point is assigned in the pinned Unicode
-//!     version. Not inexpressible: `tstr .regexp` (section 3.8.3, XSD
-//!     regular expressions) with a character class of the pinned assigned
-//!     ranges would name it. Excluded instead because that class would be
-//!     generated from the one `DerivedAge.txt` the decoder's table is built
-//!     from (`build.rs`), so the check would compare the table with itself,
-//!     not with an independent oracle. Its own tests are the type's
-//!     (`tests/stabilized_text.rs`). An ASCII text (`AsciiText`) has a rule:
-//!     its class, U+0000 to U+007F, is the range's definition, not a table,
-//!     and the validator's regular-expression engine checks it. So has a
-//!     ruled text (`RuledText`): its class is its rule's declared ranges,
-//!     its length bounds a `.size`, each the rule's definition.
+//!     version. Not inexpressible: `tstr .abnf` (RFC 9165, section 3) with
+//!     an element of the pinned assigned ranges would name it. Excluded
+//!     instead because that element would be generated from the one
+//!     `DerivedAge.txt` the decoder's table is built from (`build.rs`), so
+//!     the check would compare the table with itself, not with an
+//!     independent oracle. Its own tests are the type's
+//!     (`tests/stabilized_text.rs`). A ruled text (`RuledText`) has a rule:
+//!     its grammar is its rule's declared states, its length bounds a
+//!     `.size` and its longest run a second element, each the rule's
+//!     definition, not a table, and the validator's own parser checks them.
 //! - Mutations more than one level below a sample: the domain stops at one
 //!   nested level ([`mutations`]). A rule is generated per type, independent
 //!   of where the type occurs: `Cddl::cddl` takes only the rules being
@@ -184,6 +190,14 @@ fn kinds() -> Vec<(&'static str, CBOR)> {
         ("U+003A, above the digits", CBOR::from(":")),
         ("U+0060, below the lowercase letters", CBOR::from("`")),
         ("U+007B, above the lowercase letters", CBOR::from("{")),
+        ("two labels", CBOR::from("a.b")),
+        ("a label at its longest", CBOR::from("abc.a")),
+        ("a label past its longest", CBOR::from("abcd.a")),
+        ("a later label at its longest", CBOR::from("a.abc")),
+        ("a later label past its longest", CBOR::from("a.abcd")),
+        ("an empty label between two", CBOR::from("a..b")),
+        ("an empty first label", CBOR::from(".a")),
+        ("an empty last label", CBOR::from("a.")),
         ("a byte string", CBOR::to_byte_string([1u8])),
         ("the empty byte string", CBOR::to_byte_string([0u8; 0])),
         ("the bytes of `.`", CBOR::to_byte_string(b".")),
@@ -203,6 +217,20 @@ fn kinds() -> Vec<(&'static str, CBOR)> {
             "the bytes of a text not NFC",
             CBOR::to_byte_string("e\u{301}"),
         ),
+        ("a slash and a zero byte", CBOR::to_byte_string([b'/', 0])),
+        ("a slash and the byte 01", CBOR::to_byte_string([b'/', 1])),
+        (
+            "a slash and the byte FF",
+            CBOR::to_byte_string([b'/', 0xFF]),
+        ),
+        ("a slash in four bytes", CBOR::to_byte_string(b"/abc")),
+        ("a slash in five bytes", CBOR::to_byte_string(b"/abcd")),
+        ("0o7777", CBOR::from(0o7777u64)),
+        ("0o7777 + 1", CBOR::from(0o10000u64)),
+        ("-5", CBOR::from(-5i64)),
+        ("-6", CBOR::from(-6i64)),
+        ("7", CBOR::from(7u64)),
+        ("8", CBOR::from(8u64)),
         ("bytes not UTF-8", CBOR::to_byte_string([b'a', 0xFF])),
         ("a cut-off scalar", CBOR::to_byte_string([b'a', 0xC3])),
         ("tag 2 around no byte", bignum(2, &[])),

@@ -25,14 +25,14 @@
 //!
 //! Exactly the types whose accepted set CDDL can denote and whose rule has
 //! an oracle independent of the decoder's own tables. Integers are their
-//! ranges, text `tstr`, an ASCII text ([`crate::AsciiText`]) `tstr .regexp
-//! "[\u0000-\u007F]*"`, which the validator matches against the whole text
-//! with its own regular-expression engine, a ruled text
-//! ([`crate::RuledText`]) the class of its rule's declared ranges, its
-//! length bounds a `.size` intersected with it and each text it excludes a
-//! `.ne`, byte strings `bstr`, a verbatim text ([`crate::VerbatimText`]) a
-//! byte string whose UTF-8 an ABNF element matches ([RFC 9165], section 3),
-//! a fixed-length byte string
+//! ranges, one of a declared range ([`crate::deranged`]) that range, text
+//! `tstr`, a ruled text ([`crate::RuledText`], an ASCII text
+//! among them) `tstr .abnf` with its rule's states as the grammar
+//! ([RFC 9165], section 3), which the validator matches against the whole
+//! text with a parser of its own, intersected with the rule's length bounds
+//! as `.size` and its longest run, byte strings `bstr`, a verbatim text
+//! ([`crate::Verbatim`]) a byte string whose UTF-8 the same grammar
+//! matches, a fixed-length byte string
 //! ([`crate::FixedBytes`]) `bstr .size N`, a minimal big integer
 //! ([`crate::MinimalBigInt`]) its integer range or a bignum whose bytes an
 //! ABNF element matches, sequences arrays of their
@@ -43,8 +43,8 @@
 //! [`crate::Date`] (tag 1 around a timestamp the float rule decodes)
 //! or a hash set (its decoder refuses two elements converting to one, a
 //! distinctness no CDDL array states): CDDL cannot name what each accepts.
-//! Nor does [`crate::StabilizedText`], by the second criterion: a `.regexp`
-//! class could name its assigned code points, but one generated from the
+//! Nor does [`crate::StabilizedText`], by the second criterion: an `.abnf`
+//! element could name its assigned code points, but one generated from the
 //! pinned table its decoder reads, with no independent check of it
 //! (`tests/cddl`'s "The value classes it excludes" states each case with its
 //! RFC sections). A derived type with
@@ -60,6 +60,8 @@
 
 import_stdlib!();
 
+use crate::bounded::decode::construction::in_place::text::{Buffer, Content};
+use crate::rule::Declared;
 use crate::{ByteString, CBOR, Map};
 
 /// A type's CDDL: the type expression of `Self` where it is used, every rule
@@ -264,6 +266,21 @@ macro_rules! integer {
 
 integer!(u8, u16, u32, u64, usize, i8, i16, i32, i64);
 
+/// An integer of a declared range (`ranged.rs`): that range (RFC 8610,
+/// section 2.2.2.1).
+macro_rules! ranged {
+    ($($ranged:ident => $integer:ty),* $(,)?) => {$(
+        impl<const MIN: $integer, const MAX: $integer> Cddl
+            for deranged::$ranged<MIN, MAX>
+        {
+            fn cddl(_: &mut Rules) -> String {
+                format!("{MIN}..{MAX}")
+            }
+        }
+    )*};
+}
+crate::ranged::ranged_integers!(ranged);
+
 impl Cddl for String {
     fn cddl(_: &mut Rules) -> String {
         "tstr".to_string()
@@ -278,118 +295,134 @@ impl<const N: usize> Cddl for crate::InlineText<N> {
     }
 }
 
-/// The ASCII texts: a text matched as a whole by the XSD class of U+0000 to
-/// U+007F (RFC 8610, section 3.8.3, the code points written with CDDL's
-/// `\u` escapes as its section 3.8.3.1 recommends). The validator checks it
-/// with its own regular-expression engine, independent of the decoder's
-/// per-code-point comparison ([`crate::AsciiText`]).
-impl Cddl for crate::AsciiText {
+/// A ruled text ([`crate::RuledText`]): a text whose code points its rule's
+/// grammar matches as a whole ([`ruled`]).
+impl<R: crate::ValueRule> Cddl for crate::RuledText<R> {
     fn cddl(_: &mut Rules) -> String {
-        r#"tstr .regexp "[\u0000-\u007F]*""#.to_string()
+        ruled::<str>("tstr", const { &Declared::<R, str>::RULE })
     }
 }
 
-/// A ruled text ([`crate::RuledText`]): a text matched as a whole by the XSD
-/// class of its rule's ranges (RFC 8610, section 3.8.3), and, where the rule
-/// bounds its length, of that many bytes (`.size`, section 3.8.1, which
-/// counts a text string's bytes), the two intersected by `.and` (section
-/// 3.8.5). The ranges are the rule's declaration, as the ASCII range is an
-/// ASCII text's, not a table generated from data, and the validator checks
-/// every code point and the length with its own engine, independent of the
-/// decoder's lookup and comparison.
-impl<R: crate::TextRule> Cddl for crate::RuledText<R> {
+/// Exactly `N` bytes ([`crate::FixedBytes`]) its rule's grammar matches as a
+/// whole ([`ruled`]), any bytes by default: `bstr .size N`.
+impl<const N: usize, R: crate::ValueRule> Cddl for crate::FixedBytes<N, R> {
     fn cddl(_: &mut Rules) -> String {
-        let () = Self::WELL_FORMED;
-        let rest = character_class(R::PERMITTED);
-        let expression = if R::FIRST == R::PERMITTED {
-            format!("{rest}*")
-        } else {
-            let first = character_class(R::FIRST);
-            if R::MIN_BYTES == 0 {
-                format!("({first}{rest}*)?")
+        ruled::<[u8]>("bstr", const { &Self::RULE })
+    }
+}
+
+/// A verbatim value ([`crate::Verbatim`]): a byte string its rule's grammar
+/// matches as a whole ([`ruled`]), a text's over the code points of its UTF-8
+/// (`.abnf`, RFC 9165, section 3), so that bytes that are not UTF-8 match no
+/// grammar, any other's over its bytes (`.abnfb`).
+impl<B: Buffer, R: crate::ValueRule> Cddl for crate::Verbatim<B, R> {
+    fn cddl(_: &mut Rules) -> String {
+        ruled::<B::Source>("bstr", const { &Declared::<R, B::Source>::RULE })
+    }
+}
+
+/// The strings of type `string` holding `C` that `rule` admits: its length
+/// bounds where it has any (`.size`, RFC 8610, section 3.8.1, which counts a
+/// string's bytes), its grammar ([`grammar`]) over `C`'s symbols, and its
+/// longest run where it has one ([`runs`]), intersected by `.and` (section
+/// 3.8.5). A grammar that takes every symbol says only that the string holds
+/// `C`, which `string` alone says where it is `C`'s own type: it is left out
+/// there, and kept for a text held in a byte string. The rule is its own
+/// declaration, not a table generated from data, and the validator matches it
+/// with a parser of its own, independent of the decoder's walk.
+fn ruled<C: Content + ?Sized>(string: &str, rule: &crate::Rule) -> String {
+    let (control, greatest) = (C::GRAMMAR, C::GREATEST);
+    let mut parts = Vec::new();
+    let (min, max) = rule.bounds();
+    if min == max {
+        parts.push(format!("{string} .size {min}"));
+    } else if (min, max) != (0, usize::MAX) {
+        parts.push(format!("{string} .size ({min}..{max})"));
+    }
+    if !(rule.any(greatest) && string == C::CDDL) {
+        parts.push(format!("{string} {control} \"{}\"", grammar(rule)));
+    }
+    if let Some((separators, longest)) = rule.runs() {
+        let element = runs(separators, longest, greatest);
+        parts.push(format!("{string} {control} \"{element}\""));
+    }
+    parts
+        .into_iter()
+        .reduce(|both, part| format!("({both}) .and ({part})"))
+        .unwrap_or_else(|| string.to_string())
+}
+
+/// `rule`'s states as ABNF (RFC 5234): one state that every symbol leads back
+/// to is a repetition; any other rule is a right-linear grammar, one ABNF rule
+/// `sN` per state, each alternative the symbols leading to one state and that
+/// state's name, all of them optional where a value may end. A state that
+/// takes nothing is the end itself and has no rule. A state's alternatives
+/// begin with distinct symbols, so a parser that takes the first alternative
+/// to match takes the only one. The lines are written with CDDL's `\n`.
+fn grammar(rule: &crate::Rule) -> String {
+    let states = rule.states();
+    if let [state] = states {
+        return format!("*{}", alternation(state.steps().iter()));
+    }
+    let mut lines = String::from("s0");
+    for (at, state) in states.iter().enumerate() {
+        if state.steps().is_empty() {
+            continue;
+        }
+        let mut alternatives = Vec::new();
+        for (next, leads) in states.iter().enumerate() {
+            let taking: Vec<&crate::Step> = state
+                .steps()
+                .iter()
+                .filter(|step| usize::from(step.next()) == next)
+                .collect();
+            if taking.is_empty() {
+                continue;
+            }
+            let symbols = alternation(taking.into_iter());
+            alternatives.push(if leads.steps().is_empty() {
+                symbols
             } else {
-                format!("{first}{rest}*")
-            }
-        };
-        constrained::<R>("tstr", format!("tstr .regexp \"{expression}\""), |text| {
-            let mut literal = String::from("\"");
-            for c in text.chars() {
-                match c {
-                    '\\' => literal.push_str(r"\\"),
-                    '"' | '\u{0}'..='\u{1F}' | '\u{7F}'..='\u{9F}' => {
-                        literal.push_str(&format!("\\u{:04X}", u32::from(c)));
-                    }
-                    _ => literal.push(c),
-                }
-            }
-            literal.push('"');
-            literal
-        })
+                format!("{symbols} s{next}")
+            });
+        }
+        let alternatives = alternatives.join(" / ");
+        let (open, close) = if state.ends() { ("[", "]") } else { ("", "") };
+        lines.push_str(&format!("\\ns{at} = {open}{alternatives}{close}"));
     }
+    lines
 }
 
-/// A verbatim text ([`crate::VerbatimText`]): a byte string whose UTF-8 is
-/// matched as a whole by an ABNF element of its rule's ranges, `.abnf`
-/// reading a byte string as the code points of its UTF-8 (RFC 9165, section
-/// 3), so bytes that are not UTF-8 match no element. Its length bounds and
-/// its excluded texts are a ruled text's, over the bytes. ABNF names a range
-/// by its code points' numbers, so nothing is escaped.
-impl<B, R: crate::TextRule> Cddl for crate::VerbatimText<B, R> {
-    fn cddl(_: &mut Rules) -> String {
-        let () = crate::RuledText::<R>::WELL_FORMED;
-        let rest = alternation(R::PERMITTED);
-        let element = if R::FIRST == R::PERMITTED {
-            format!("*{rest}")
-        } else {
-            let first = alternation(R::FIRST);
-            if R::MIN_BYTES == 0 {
-                format!("[{first} *{rest}]")
-            } else {
-                format!("{first} *{rest}")
-            }
-        };
-        constrained::<R>("bstr", format!("bstr .abnf \"{element}\""), |text| {
-            let mut literal = String::from("h'");
-            for byte in text.bytes() {
-                literal.push_str(&format!("{byte:02x}"));
-            }
-            literal.push('\'');
-            literal
-        })
+/// The values holding at most `longest` symbols between two of `separators`,
+/// as one ABNF element over the symbols 0 to `greatest`.
+fn runs(separators: &'static [crate::Step], longest: u32, greatest: u32) -> String {
+    let mut others = Vec::new();
+    let mut from = 0;
+    for step in separators {
+        let (first, last) = step.range();
+        if from < first {
+            others.push((from, first - 1));
+        }
+        from = last + 1;
     }
+    if from <= greatest {
+        others.push((from, greatest));
+    }
+    let other = values(others.into_iter());
+    let separator = alternation(separators.iter());
+    format!("*{longest}{other} *({separator} *{longest}{other})")
 }
 
-/// `pattern`, over the string type `string`, intersected by `.and` (RFC 8610,
-/// section 3.8.5) with the rest of `R`: its length bounds where it has any
-/// (`.size`, section 3.8.1, which counts a string's bytes), then each text it
-/// excludes, written by `literal`, by `.ne` (section 3.8.6).
-fn constrained<R: crate::TextRule>(
-    string: &str,
-    pattern: String,
-    literal: fn(&str) -> String,
-) -> String {
-    let mut expression = if R::MIN_BYTES == 0 && R::MAX_BYTES == usize::MAX {
-        pattern
-    } else {
-        format!(
-            "({string} .size ({}..{})) .and ({pattern})",
-            R::MIN_BYTES,
-            R::MAX_BYTES
-        )
-    };
-    for text in R::EXCLUDED {
-        expression = format!("({expression}) .and ({string} .ne {})", literal(text));
-    }
-    expression
+/// `steps`' symbols as one ABNF element.
+fn alternation<'a>(steps: impl Iterator<Item = &'a crate::Step>) -> String {
+    values(steps.map(crate::Step::range))
 }
 
 /// `ranges` as one ABNF element (RFC 5234, sections 3.2 and 3.4): each a
 /// value range, or one value, several of them a group of alternatives.
-fn alternation(ranges: &[(char, char)]) -> String {
+fn values(ranges: impl Iterator<Item = (u32, u32)>) -> String {
     let values: Vec<String> = ranges
-        .iter()
-        .map(|&(start, end)| {
-            let (start, end) = (u32::from(start), u32::from(end));
+        .map(|(start, end)| {
             if start == end {
                 format!("%x{start:X}")
             } else {
@@ -428,40 +461,6 @@ impl Cddl for crate::MinimalBigInt {
                 )
             )
         })
-    }
-}
-
-fn character_class(ranges: &[(char, char)]) -> String {
-    let mut class = String::from("[");
-    for &(start, end) in ranges {
-        class_member(&mut class, start);
-        if start != end {
-            class.push('-');
-            class_member(&mut class, end);
-        }
-    }
-    class.push(']');
-    class
-}
-
-/// `c` as one member of an XSD character class inside a CDDL text string:
-/// a class metacharacter (`\`, `[`, `]`, `-`, `^`) escaped for the regular
-/// expression (XML Schema Part 2, Appendix F, `SingleCharEsc`), its
-/// backslash itself escaped for the CDDL string (RFC 8610, section 3.1); a
-/// control character, a C1 control or `"` as a CDDL `\u` escape, which the
-/// CDDL string resolves to the code point itself; any other code point as
-/// itself, CDDL text being UTF-8.
-fn class_member(class: &mut String, c: char) {
-    match c {
-        '\\' => class.push_str(r"\\\\"),
-        '[' | ']' | '-' | '^' => {
-            class.push_str(r"\\");
-            class.push(c);
-        }
-        '"' | '\u{0}'..='\u{1F}' | '\u{7F}'..='\u{9F}' => {
-            class.push_str(&format!("\\u{:04X}", u32::from(c)));
-        }
-        _ => class.push(c),
     }
 }
 
@@ -565,10 +564,15 @@ mod tests {
             i64::cddl(&mut rules),
             "-9223372036854775808..9223372036854775807"
         );
+        assert_eq!(
+            deranged::RangedU32::<0, 0o7777>::cddl(&mut rules),
+            "0..4095"
+        );
+        assert_eq!(deranged::RangedI8::<-5, 7>::cddl(&mut rules), "-5..7");
         assert_eq!(String::cddl(&mut rules), "tstr");
         assert_eq!(
             crate::AsciiText::cddl(&mut rules),
-            r#"tstr .regexp "[\u0000-\u007F]*""#
+            r#"tstr .abnf "*%x0-7F""#
         );
         assert_eq!(ByteString::cddl(&mut rules), "bstr");
         assert_eq!(CBOR::cddl(&mut rules), "any");
@@ -580,104 +584,53 @@ mod tests {
         assert!(rules.rules.is_empty(), "a primitive defined a rule");
     }
 
-    /// A ruled text's expression: its ranges as one class, every class
-    /// metacharacter and CDDL string metacharacter escaped, a single code
-    /// point as itself; its length bounds intersected with it, and no
-    /// `.size` for a rule bounding no length.
+    /// A rule's expression, over a text and over a byte string alike: one
+    /// state is a repetition; more are a grammar, a rule a state, optional
+    /// where a text may end, a state that takes nothing left out; length
+    /// bounds and a run are intersected with it. No code point needs an
+    /// escape, a quote and a line feed among them.
     #[test]
-    fn optional_empty_text_does_not_make_the_initial_scalar_optional_in_nonempty_text() {
-        struct Code;
-        impl crate::TextRule for Code {
-            const FIRST: &'static [(char, char)] = &[('A', 'Z')];
-            const PERMITTED: &'static [(char, char)] = &[('0', '9')];
-        }
-        assert_eq!(
-            crate::RuledText::<Code>::cddl(&mut Rules::new()),
-            r#"tstr .regexp "([A-Z][0-9]*)?""#
-        );
-    }
-
-    #[test]
-    fn a_ruled_text_names_its_rules_ranges_and_lengths() {
+    fn a_ruled_text_names_its_rules_states_lengths_and_runs() {
+        use crate::{Rule, RuledText, State, Step, ValueRule, Verbatim};
         struct Identifier;
-        impl crate::TextRule for Identifier {
-            const PERMITTED: &'static [(char, char)] = &[('-', '-'), ('0', '9'), ('a', 'z')];
-            const MIN_BYTES: usize = 1;
-            const MAX_BYTES: usize = 63;
+        impl ValueRule for Identifier {
+            const RULE: Rule = Rule::new(&[State::ending(&[
+                Step::chars('\n', '\n', 0),
+                Step::chars('"', '"', 0),
+                Step::chars('a', 'z', 0),
+            ])])
+            .length(1, 63);
         }
-        struct Escaped;
-        impl crate::TextRule for Escaped {
-            const PERMITTED: &'static [(char, char)] = &[
-                ('\u{0}', '\u{1F}'),
-                ('"', '"'),
-                ('[', '^'),
-                ('\u{E9}', '\u{E9}'),
-            ];
+        struct Labels;
+        impl ValueRule for Labels {
+            const RULE: Rule = Rule::new(&[
+                State::open(&[Step::chars('a', 'z', 1)]),
+                State::ending(&[
+                    Step::chars('!', '!', 2),
+                    Step::chars('.', '.', 0),
+                    Step::chars('0', '9', 1),
+                    Step::chars('a', 'z', 1),
+                ]),
+                State::ending(&[]),
+            ])
+            .run(&[Step::chars('.', '.', 0)], 3);
         }
         let mut rules = Rules::new();
+        assert_eq!(<Verbatim>::cddl(&mut rules), r#"bstr .abnf "*%x0-10FFFF""#);
         assert_eq!(
-            crate::RuledText::<Identifier>::cddl(&mut rules),
-            r#"(tstr .size (1..63)) .and (tstr .regexp "[\\-0-9a-z]*")"#
+            RuledText::<Identifier>::cddl(&mut rules),
+            r#"(tstr .size (1..63)) .and (tstr .abnf "*(%xA / %x22 / %x61-7A)")"#
         );
+        let labels = format!(
+            r#"((bstr .size (1..{})) .and (bstr .abnf "s0\ns0 = %x61-7A s1\ns1 = [%x2E s0 / (%x30-39 / %x61-7A) s1 / %x21]")) .and (bstr .abnf "*3(%x0-2D / %x2F-10FFFF) *(%x2E *3(%x0-2D / %x2F-10FFFF))")"#,
+            usize::MAX
+        );
+        assert_eq!(Verbatim::<String, Labels>::cddl(&mut rules), labels);
         assert_eq!(
-            crate::RuledText::<Escaped>::cddl(&mut rules),
-            "tstr .regexp \"[\\u0000-\\u001F\\u0022\\\\[-\\\\^\u{E9}]*\""
+            RuledText::<Labels>::cddl(&mut rules),
+            labels.replace("bstr", "tstr")
         );
         assert!(rules.rules.is_empty(), "a ruled text defined a rule");
-    }
-
-    /// A verbatim text's expression: any UTF-8 by default; under a rule, its
-    /// ranges as one ABNF element, an initial code point of its own before
-    /// them, its bounds and its excluded texts intersected with it. A ruled
-    /// text's excluded texts are text literals, escaped.
-    #[test]
-    fn a_verbatim_text_names_its_rule_in_abnf() {
-        use crate::{RuledText, TextRule, VerbatimText};
-        struct Segment;
-        impl TextRule for Segment {
-            const PERMITTED: &'static [(char, char)] = &[(' ', '.'), ('0', '\u{10FFFF}')];
-            const MIN_BYTES: usize = 1;
-            const MAX_BYTES: usize = 255;
-            const EXCLUDED: &'static [&'static str] = &[".", ".."];
-        }
-        struct Code;
-        impl TextRule for Code {
-            const FIRST: &'static [(char, char)] = &[('A', 'Z')];
-            const PERMITTED: &'static [(char, char)] = &[('0', '0'), ('5', '9')];
-        }
-        struct Named;
-        impl TextRule for Named {
-            const FIRST: &'static [(char, char)] = Code::FIRST;
-            const PERMITTED: &'static [(char, char)] = Code::PERMITTED;
-            const MIN_BYTES: usize = 1;
-        }
-        struct Quoted;
-        impl TextRule for Quoted {
-            const PERMITTED: &'static [(char, char)] = &[('\n', '\n'), ('"', '\\')];
-            const EXCLUDED: &'static [&'static str] = &["\n\"\\"];
-        }
-        let mut rules = Rules::new();
-        assert_eq!(
-            <VerbatimText>::cddl(&mut rules),
-            r#"bstr .abnf "*%x0-10FFFF""#
-        );
-        assert_eq!(
-            VerbatimText::<String, Segment>::cddl(&mut rules),
-            r#"(((bstr .size (1..255)) .and (bstr .abnf "*(%x20-2E / %x30-10FFFF)")) .and (bstr .ne h'2e')) .and (bstr .ne h'2e2e')"#
-        );
-        assert_eq!(
-            VerbatimText::<String, Code>::cddl(&mut rules),
-            r#"bstr .abnf "[%x41-5A *(%x30 / %x35-39)]""#
-        );
-        assert!(
-            VerbatimText::<String, Named>::cddl(&mut rules)
-                .ends_with(r#".and (bstr .abnf "%x41-5A *(%x30 / %x35-39)")"#)
-        );
-        assert_eq!(
-            RuledText::<Quoted>::cddl(&mut rules),
-            r#"(tstr .regexp "[\u000A\u0022-\\\\]*") .and (tstr .ne "\u000A\u0022\\")"#
-        );
-        assert!(rules.rules.is_empty(), "a verbatim text defined a rule");
     }
 
     /// A minimal big integer's one rule, named wherever it is used.

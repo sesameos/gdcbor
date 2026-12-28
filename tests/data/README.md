@@ -1546,8 +1546,8 @@ input enters. A change in either direction fails:
 The CDDL controls plant defects of the CDDL the derives emit, each detected by
 `tests/cddl/tests/correspondence.rs` `every_fixtures_cddl_admits_exactly_what_its_decoders_accept`,
 which runs every fixture's generated domain through the symbolic decoder, the bounded decoder where
-the type has one, and the independent validator (`cddl`, pinned `=0.10.7`), and names each
-disagreement by its kind and item:
+the type has one, and the independent validator (`cddl`, at the revision `tests/cddl/Cargo.toml`
+pins), and names each disagreement by its kind and item:
 
 - `cddl-optional-rendered-required.patch` renders every derived map member required
   (`dcbor-derive/src/cddl.rs`, `member`). A record whose optional field is absent is accepted by
@@ -1571,13 +1571,18 @@ disagreement by its kind and item:
   `the_domain_holds_every_kind_of_mutation_a_control_targets`, must fail naming the missing
   `replaced by tag 2 around a byte string` item, so a control's item cannot silently leave the
   domain.
-- `cddl-size-dropped.patch` renders a fixed-length byte string (`FixedBytes`, `src/fixed_bytes.rs`)
-  as any byte string, without `.size N`. `Digest`'s item with a field one byte longer is refused by
-  both decoders and admitted by its CDDL: a domain divergence on `key 0 > a byte longer`.
-- `cddl-excluded-text-dropped.patch` renders a rule's excluded texts as length bounds every text
-  already meets, without `.ne` (`src/cddl.rs`, `constrained`). `Path`'s item with a segment of `.`
-  is refused by both decoders and admitted by its CDDL: a domain divergence on
-  ``key 1 > replaced by the bytes of `.` ``.
+- `cddl-size-dropped.patch` renders a fixed-length byte string (`FixedBytes`, `src/cddl.rs`) without
+  `.size N`. `Digest`'s item with a field one byte longer is refused by both decoders and admitted by
+  its CDDL: a domain divergence on `key 0 > a byte longer`.
+- `cddl-ending-dropped.patch` lets a value end in every state of a rule's grammar (`src/cddl.rs`,
+  `grammar`). `Path`'s item with a segment of `.` is refused by both decoders and admitted by its
+  CDDL: a domain divergence on ``key 1 > replaced by the bytes of `.` ``.
+- `cddl-run-dropped.patch` leaves a rule's longest run out of its CDDL (`src/cddl.rs`, `ruled`).
+  `Path`'s item with a label of four letters is refused by both decoders and admitted by its CDDL: a
+  domain divergence on `key 4 > replaced by a label past its longest`.
+- `cddl-declared-range-dropped.patch` renders an integer of a declared range as its primitive's
+  (`src/cddl.rs`, `ranged!`). `Mount`'s item with a mode one past its greatest is refused by both
+  decoders and admitted by its CDDL: a domain divergence on `key 1 > replaced by 0o7777 + 1`.
 - `cddl-domain-length-kind-dropped.patch` removes the longer byte string from the mutation domain
   (`tests/cddl/src/lib.rs`, `mutate`); `the_domain_holds_every_kind_of_mutation_a_control_targets`
   must fail naming the missing `key 0 > a byte longer` item.
@@ -1597,14 +1602,18 @@ The schema controls plant defects of what a type declares of the wire it accepts
   `a_closed_record_refuses_every_key_no_field_names` (`tests/derive.rs`) must fail with "between the
   fields: the bounded decoder".
 - `fixed-copy-unadmitted.patch` makes a fixed-length byte string's bounded binding write each copy
-  without admitting it (`in_place/fixed_bytes.rs`, `build_step`).
+  without admitting it (`in_place/text.rs`, `copy_inline`).
   `a_fixed_byte_string_copies_and_wipes_every_byte_once_without_allocation`
   (`tests/reclamation_owner.rs`), whose units are derived by hand from the rule, must fail at its
   first length with "FixedBytes<0>: bind, 1 copies, begin cleanup and 1 wipes".
 - `fixed-length-unchecked.patch` makes the same binding accept a byte string longer than its type's,
   copying the first `N` bytes. The symbolic decoder still refuses it:
   `a_fixed_byte_string_is_certified_its_transitions_legal_and_within_its_cost` must fail at the
-  empty type with "FixedBytes<0> was built from".
+  empty type with "FixedBytes<0, dcbor::ruled_text::AnyBytes> was built from".
+- `fixed-rule-unchecked.patch` copies each window of a fixed-length byte string without its rule
+  (`in_place/fixed_bytes.rs`, `build_step`), so bytes the rule refuses are built:
+  `a_fixed_byte_strings_rule_is_checked_in_the_units_that_copy_it` must fail with "Nonzero> was
+  built from".
 
 The accounting controls plant defects of the accounting core's axioms (`src/bounded/policy.rs`,
 `Authority`), of its cleanup admission seam, and of the shared governance built on it
@@ -1680,14 +1689,18 @@ registry names each exact instantiated test:
 - `governor-allocation-standing-unchecked.patch` admits a request whatever the operation's standing
   (`OperationBudget::allocate`): `a_monotonic_deadline_refuses_foreground_and_spares_cleanup` must
   fail when a request past the deadline is granted, "unwrap_err()`on an`Ok` value".
-- `ascii-rule-widened.patch` admits U+0080 as ASCII (`ascii_text.rs`, `first_non_ascii`):
-  `the_ascii_range_is_exactly_below_u_0080` must fail with "U+0080 was accepted as ASCII".
-- `ascii-wire-normalizing.patch` declares an ASCII text's wire profile strict
-  (`in_place/checked.rs`, `InPlace::WIRE`), so a text the quick check cannot prove is normalized and
-  reaches the binding: `an_ascii_text_decodes_quick_only` must fail with "an unproven text reached
-  an ASCII text's binding". Under its own control, `ascii-wire-normalizing-parse`, the same diff is
-  observed at the parse: `an_ascii_text_is_decoded_under_quick_checks_alone` must fail with "an
-  ASCII text's parse normalized an unproven text".
+- `ascii-rule-widened.patch` admits U+0080 as ASCII (`ascii_text.rs`, `Ascii`). The rule is then no
+  ASCII rule, which `the_ascii_range_is_exactly_below_u_0080` asserts in a constant: the test must
+  fail to compile with "assertion failed: AsciiText::ASCII".
+- `ruled-wire-normalizing.patch` declares an ASCII rule's wire profile strict (`in_place/checked.rs`,
+  `InPlace::WIRE`), so a text the quick check cannot prove is normalized and reaches the binding,
+  which refuses it by its code point instead. Three controls apply it. Of a ruled text,
+  `a_ruled_text_refuses_its_rules_lengths_and_code_points` must fail with "an unproven text reached
+  an ASCII rule's binding". Of an ASCII text, `ascii-wire-normalizing` at the binding,
+  `an_ascii_text_decodes_quick_only`, must fail with "an unproven text reached an ASCII text's
+  binding", and `ascii-wire-normalizing-parse` at the parse,
+  `an_ascii_text_is_decoded_under_quick_checks_alone`, with "an ASCII text's parse normalized an
+  unproven text".
 - `utf8-place-window-relative.patch` and `utf8-window-splits-scalar.patch` plant defects of the one
   windowed UTF-8 validator (`decode/utf8.rs`), which the parse and a verbatim text's construction
   share: a refusal naming its place within its window instead of the whole payload, and a window
@@ -1698,18 +1711,13 @@ registry names each exact instantiated test:
   `a_ruled_text_refuses_its_rules_lengths_and_code_points` must fail with
   `"" was not refused by its length`.
 - `ruled-rule-unchecked.patch` refuses no code point in a ruled text's bounded check
-  (`in_place/checked.rs`, `CheckedText::refused`): the same test must fail with "a code point
+  (`in_place/checked.rs`, `CheckedBuffer::check`): the same test must fail with "a code point
   outside the rule was not refused by it".
-- `ruled-excluded-admitted.patch` refuses no excluded text (`ruled_text.rs`, `refused`), so a ruled
-  text decodes as one its rule excludes: `an_excluded_text_is_refused_by_its_one_window` must fail
-  at `aux`.
-- `ruled-excluded-any-window.patch` compares every window with the excluded texts, not the whole text
-  alone (`ruled_text.rs`, `refused`), so a text of two windows is refused for its last: the same test
-  must fail at its text of 64 `y`s and `aux`.
-- `ruled-wire-normalizing.patch` declares an ASCII rule's wire profile strict
-  (`in_place/checked.rs`, `InPlace::WIRE`), so a text the quick check cannot prove is normalized and
-  reaches the binding, which refuses it by its code point instead: the same test must fail with "an
-  unproven text reached an ASCII rule's binding".
+- `rule-end-undecided.patch` lets a value end in any state of its rule (`rule.rs`, `Rule::window`):
+  `a_rules_state_and_run_continue_across_windows` must fail where it expects `Unfinished`.
+- `rule-walk-restarted.patch` begins the rule again at each window (`in_place/checked.rs`,
+  `build_checked`), so a run is never counted past the window it began in: the same test must fail
+  where it expects `RunTooLong { max: 70 }`.
 - `authority-share-unclamped.patch` leaves a share's live ceiling above its family's:
   `no_ceiling_is_raised_by_a_builder_or_a_share` must fail when a request beyond the family's whole
   ceiling is granted, "unwrap_err()`on an`Ok` value".

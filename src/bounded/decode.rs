@@ -911,6 +911,11 @@ mod construction_tests {
         assert_eq!(wire::<f64>(), Options::quick_only(0));
         assert_eq!(wire::<ByteString>(), Options::quick_only(0));
         assert_eq!(wire::<crate::FixedBytes<32>>(), Options::quick_only(0));
+        assert_eq!(wire::<crate::Verbatim>(), Options::quick_only(0));
+        assert_eq!(
+            wire::<deranged::RangedU32<0, 0o7777>>(),
+            Options::quick_only(0)
+        );
         assert_eq!(wire::<String>(), Options::normalizing(0));
         assert_eq!(wire::<crate::StabilizedText>(), Options::normalizing(0));
         assert_eq!(wire::<crate::AsciiText>(), Options::quick_only(0));
@@ -1006,10 +1011,7 @@ mod construction_tests {
         let proven = CBOR::from("caf\u{e9}").to_cbor_data();
         let refused = decode_typed::<crate::AsciiText, _>(&proven, &mut limits);
         assert!(
-            matches!(
-                refused,
-                Err(DecodeError::Invalid(Error::NonAsciiText(0xE9)))
-            ),
+            matches!(refused, Err(DecodeError::Invalid(Error::OutsideRule(0xE9)))),
             "a non-ASCII text was not refused by the rule: {:?}",
             refused.map(|value| value.value().clone())
         );

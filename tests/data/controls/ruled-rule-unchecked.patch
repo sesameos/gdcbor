@@ -1,12 +1,12 @@
 --- src/bounded/decode/construction/in_place/checked.rs
 +++ src/bounded/decode/construction/in_place/checked.rs
-@@ -155,7 +155,8 @@
-     type Buffer = String;
+@@ -245,7 +245,8 @@
+     }
 
-     fn refused(window: &str, start: usize, length: usize) -> Option<crate::Error> {
--        crate::ruled_text::refused::<R>(window, start, length)
+     fn check(walk: Walk, window: &str, last: bool) -> Result<Walk, crate::Error> {
+-        under::<R, str>(walk, window, last)
 +        // Planted: no code point refused.
-+        crate::ruled_text::refused::<R>(window, start, length).filter(|refusal| !matches!(refusal, crate::Error::TextOutsideRule(_)))
++        under::<R, str>(walk, window, last).or(Ok(walk))
      }
 
      fn length_refused(length: usize) -> Option<crate::Error> {

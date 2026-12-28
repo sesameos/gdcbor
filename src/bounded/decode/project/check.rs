@@ -24,6 +24,7 @@ use crate::bounded::{
     Allocator, BoundedError, BoundedResult, Caller, Origin, ResourceBound, Unit, WriteWork, add,
     mul, storage_growth, widen,
 };
+use crate::rule::Walk;
 use core::mem::size_of;
 
 /// Reading one node and the constant part of its rule: one value.
@@ -162,13 +163,15 @@ impl Variant {
 }
 
 /// The node to check next, under its rule, `boxes` governed boxes above it,
-/// the first `checked` bytes of its text checked.
+/// the first `checked` bytes of its text checked, leaving that rule at
+/// `walk`.
 #[derive(Clone, Copy)]
 struct Pending {
     node: usize,
     rule: Rule,
     boxes: usize,
     checked: usize,
+    walk: Walk,
 }
 
 /// One open container: its next child and its end, by node index, the
@@ -261,6 +264,7 @@ impl<P, O: Origin> Check<P, O> {
                 rule,
                 boxes: 0,
                 checked: 0,
+                walk: Walk::START,
             }),
             frames: Storage::new(),
             stage: Stage::Check,
@@ -329,9 +333,12 @@ impl<P, O: Origin> Check<P, O> {
         if let Some(Rule::Text(windows)) = rule
             && let Some(source) = windows.source(node.kind())
         {
-            let checked = windows.check(source, pending.checked, a)?;
-            self.pending =
-                (checked != source.bytes().len()).then_some(Pending { checked, ..pending });
+            let (checked, walk) = windows.check(source, pending.checked, pending.walk, a)?;
+            self.pending = (checked != source.bytes().len()).then_some(Pending {
+                checked,
+                walk,
+                ..pending
+            });
             return Ok(());
         }
         let read = match rule {
@@ -433,6 +440,7 @@ impl<P, O: Origin> Check<P, O> {
             rule: rule(),
             boxes: frame.boxes,
             checked: 0,
+            walk: Walk::START,
         });
         Ok(())
     }
@@ -487,6 +495,7 @@ fn read<R>(node: Node<'_, '_>, rule: Rule, boxes: usize) -> Result<Read, DecodeE
             rule,
             boxes,
             checked: 0,
+            walk: Walk::START,
         }))
     };
     match (rule, kind) {

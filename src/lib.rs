@@ -155,6 +155,12 @@ mod decode;
 
 mod int;
 
+mod ranged;
+/// The integers of a declared range this crate binds (`RangedU32<MIN, MAX>`
+/// and its siblings). Use this re-export to preserve their identity across
+/// consumers.
+pub use deranged;
+
 mod map;
 pub use map::{Map, MapIter};
 
@@ -169,14 +175,17 @@ pub use checked_text::{InlineText, TextCapacityError};
 mod stabilized_text;
 pub use stabilized_text::{StabilizedText, UNICODE_VERSION, is_assigned};
 
+mod rule;
+pub use rule::{Rule, State, Step};
+
 mod ascii_text;
-pub use ascii_text::AsciiText;
+pub use ascii_text::{Ascii, AsciiText};
 
 mod ruled_text;
-pub use ruled_text::{AnyText, RuledText, TextRule};
+pub use ruled_text::{AnyBytes, AnyText, RuledText, ValueRule};
 
 mod verbatim_text;
-pub use verbatim_text::VerbatimText;
+pub use verbatim_text::Verbatim;
 
 mod string_util;
 

@@ -1,12 +1,12 @@
 --- src/bounded/decode/construction/in_place/scalars.rs
 +++ src/bounded/decode/construction/in_place/scalars.rs
-@@ -16,7 +16,8 @@
+@@ -29,7 +29,8 @@
          // never unwinding. done: nothing initialized owns anything, so
          // releasing the record without `Drop` is sound. order: one unit from
          // either state, `Done` each time; an empty one's writes nothing.
 -        // depth: a leaf. count: one call.
 +        // Planted: the remaining count's obligation goes unjustified.
 +        // depth: a leaf.
-         unsafe impl<A: Allocator> Reclaim<A> for $ty {
+         unsafe impl<A: Allocator, $($(const $name: $bound,)*)?> Reclaim<A> for $ty {
              const DISPATCH_DEPTH: usize = 1;
              type State = Written;

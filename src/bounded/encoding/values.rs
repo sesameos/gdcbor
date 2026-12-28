@@ -297,6 +297,26 @@ numbers!(
     f32 => |v| convert_f32(v).prepared(),
     f64 => |v| convert_f64(v).prepared(),
 );
+
+/// An integer of a declared range (`ranged.rs`): its value as the plain
+/// integer is written.
+macro_rules! ranged {
+    ($($ranged:ident => $integer:ty),* $(,)?) => {$(
+        impl<const MIN: $integer, const MAX: $integer> Schema for deranged::$ranged<MIN, MAX> {
+            fn instruction(&self, index: usize) -> Instruction<'_> {
+                numeric(integer(self.get() as i128), index)
+            }
+        }
+        // SAFETY: references: none, its one instruction is a head. cursors:
+        // none. recursion: none, no instruction is a child.
+        unsafe impl<const MIN: $integer, const MAX: $integer> TransferableSchema
+            for deranged::$ranged<MIN, MAX>
+        {
+        }
+    )*};
+}
+crate::ranged::ranged_integers!(ranged);
+
 impl Schema for bool {
     fn instruction(&self, index: usize) -> Instruction<'_> {
         simple(if *self { 21 } else { 20 }, index)

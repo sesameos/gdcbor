@@ -404,10 +404,12 @@ fn an_ascii_text_survives_every_boundary_and_refuses_what_is_not_ascii() {
 /// Lowercase letters and hyphens, one to eight bytes: an ASCII rule
 /// declared outside the crate.
 struct Slug;
-impl dcbor::TextRule for Slug {
-    const PERMITTED: &'static [(char, char)] = &[('-', '-'), ('a', 'z')];
-    const MIN_BYTES: usize = 1;
-    const MAX_BYTES: usize = 8;
+impl dcbor::ValueRule for Slug {
+    const RULE: dcbor::Rule = dcbor::Rule::new(&[dcbor::State::ending(&[
+        dcbor::Step::chars('-', '-', 0),
+        dcbor::Step::chars('a', 'z', 0),
+    ])])
+    .length(1, 8);
 }
 
 /// A ruled text through the whole pipeline, its stops classed by its

@@ -32,7 +32,7 @@ pub use check::{Check, Field, Fields, Payload, Rule, RuleOf, Variant, check_boun
 
 use core::marker::PhantomData;
 
-use super::construction::in_place::checked::Windows;
+use super::construction::in_place::checked::{Checkable, Windows};
 use super::construction::in_place::fixed_bytes::exact;
 use super::construction::in_place::scalars::Scalar;
 use super::construction::in_place::text::{Buffer, Content, inline};
@@ -151,6 +151,22 @@ scalars!(
     f64,
 );
 
+/// An integer of a declared range (`ranged.rs`), as [`scalars`]'.
+macro_rules! ranged {
+    ($($ranged:ident => $integer:ty),* $(,)?) => {$(
+        impl<const MIN: $integer, const MAX: $integer> Project for deranged::$ranged<MIN, MAX> {
+            type View<'d, 'a> = Self;
+            fn rule() -> Rule {
+                Rule::Leaf(|kind| <Self as Scalar>::read(kind).map(|_| ()))
+            }
+            fn view<'d, 'a>(checked: Checked<'d, 'a, Self>) -> Self {
+                <Self as Scalar>::read(checked.node.kind()).unwrap_or_else(|_| unchecked())
+            }
+        }
+    )*};
+}
+crate::ranged::ranged_integers!(ranged);
+
 /// The rule of content alone: any node holding a `T` ([`Content::read`]).
 fn content<T: Content + ?Sized>() -> Rule {
     Rule::Leaf(|kind| T::read(kind).map(|_| ()).ok_or(Error::WrongType))
@@ -172,23 +188,7 @@ impl Project for alloc::string::String {
     }
 }
 
-macro_rules! checked_texts {
-    ($($ty:ty),* $(,)?) => {$(
-        impl Project for $ty {
-            type View<'d, 'a> = &'a str;
-            fn rule() -> Rule {
-                Rule::Text(Windows::of::<$ty>())
-            }
-            fn view<'d, 'a>(checked: Checked<'d, 'a, Self>) -> &'a str {
-                held(checked.node)
-            }
-        }
-    )*};
-}
-
-checked_texts!(crate::StabilizedText, crate::AsciiText);
-
-impl<R: crate::TextRule> Project for crate::RuledText<R> {
+impl Project for crate::StabilizedText {
     type View<'d, 'a> = &'a str;
     fn rule() -> Rule {
         Rule::Text(Windows::of::<Self>())
@@ -198,17 +198,27 @@ impl<R: crate::TextRule> Project for crate::RuledText<R> {
     }
 }
 
-/// The text where its byte string lies in the input, whatever buffer its
-/// construction would fill: inspection copies nothing. Viewing it validates
-/// the bytes again, a scan of the text, since a node can be presented as
-/// checked that was not ([`Checked::__part`]).
-impl<B: Buffer<Source = str>, R: crate::TextRule> Project for crate::VerbatimText<B, R> {
+impl<R: crate::ValueRule> Project for crate::RuledText<R> {
     type View<'d, 'a> = &'a str;
     fn rule() -> Rule {
         Rule::Text(Windows::of::<Self>())
     }
     fn view<'d, 'a>(checked: Checked<'d, 'a, Self>) -> &'a str {
-        core::str::from_utf8(held::<[u8]>(checked.node)).unwrap_or_else(|_| unchecked())
+        held(checked.node)
+    }
+}
+
+/// The value where its byte string lies in the input, whatever buffer its
+/// construction would fill: inspection copies nothing. Viewing a text
+/// validates its bytes again, a scan of it, since a node can be presented as
+/// checked that was not ([`Checked::__part`]).
+impl<B: Buffer<Source: Checkable>, R: crate::ValueRule> Project for crate::Verbatim<B, R> {
+    type View<'d, 'a> = &'a B::Source;
+    fn rule() -> Rule {
+        Rule::Text(Windows::of::<Self>())
+    }
+    fn view<'d, 'a>(checked: Checked<'d, 'a, Self>) -> &'a B::Source {
+        <B::Source as Content>::held(held::<[u8]>(checked.node)).unwrap_or_else(|| unchecked())
     }
 }
 
@@ -249,11 +259,17 @@ where
     }
 }
 
-/// Exactly `N` bytes, as `FixedBytes`' construction reads them.
-impl<const N: usize> Project for crate::FixedBytes<N> {
+/// Exactly `N` bytes under their rule, as `FixedBytes`' construction reads
+/// them. A rule that takes any bytes leaves only the length to check, by the
+/// node's kind alone.
+impl<const N: usize, R: crate::ValueRule> Project for crate::FixedBytes<N, R> {
     type View<'d, 'a> = &'a [u8; N];
     fn rule() -> Rule {
-        Rule::Leaf(|kind| exact::<N>(kind).map(|_| ()))
+        if const { Self::RULE.any(<[u8] as Content>::GREATEST) } {
+            Rule::Leaf(|kind| exact::<N>(kind).map(|_| ()))
+        } else {
+            Rule::Text(Windows::fixed::<N, R>())
+        }
     }
     fn view<'d, 'a>(checked: Checked<'d, 'a, Self>) -> &'a [u8; N] {
         exact(checked.node.kind()).unwrap_or_else(|_| unchecked())

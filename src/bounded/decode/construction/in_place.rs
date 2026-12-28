@@ -1108,15 +1108,27 @@ pub(crate) const fn scalar_cost<T>() -> Option<ConstructionCost> {
 #[cfg(test)]
 #[cfg(feature = "std")]
 mod fixtures {
+    use crate::{Rule, State, Step};
+
     /// A profile name: an ASCII alphanumeric first, then alphanumerics,
     /// hyphens and underscores, one to 64 bytes.
     pub(super) struct Profile;
-    impl crate::TextRule for Profile {
-        const FIRST: &'static [(char, char)] = &[('0', '9'), ('A', 'Z'), ('a', 'z')];
-        const PERMITTED: &'static [(char, char)] =
-            &[('-', '-'), ('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')];
-        const MIN_BYTES: usize = 1;
-        const MAX_BYTES: usize = 64;
+    impl crate::ValueRule for Profile {
+        const RULE: Rule = Rule::new(&[
+            State::open(&[
+                Step::chars('0', '9', 1),
+                Step::chars('A', 'Z', 1),
+                Step::chars('a', 'z', 1),
+            ]),
+            State::ending(&[
+                Step::chars('-', '-', 1),
+                Step::chars('0', '9', 1),
+                Step::chars('A', 'Z', 1),
+                Step::chars('_', '_', 1),
+                Step::chars('a', 'z', 1),
+            ]),
+        ])
+        .length(1, 64);
     }
 }
 

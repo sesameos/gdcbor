@@ -1,0 +1,12 @@
+--- src/cddl.rs
++++ src/cddl.rs
+@@ -274,7 +274,8 @@
+             for deranged::$ranged<MIN, MAX>
+         {
+             fn cddl(_: &mut Rules) -> String {
+-                format!("{MIN}..{MAX}")
++                // Planted: a declared range rendered as its primitive's.
++                format!("{}..{}", <$integer>::MIN, <$integer>::MAX)
+             }
+         }
+     )*};

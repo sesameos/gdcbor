@@ -84,6 +84,9 @@ categories = [
 
 [dependencies]
 chrono = { version = "^0.4.28", default-features = true }
+# The integers of a declared range (src/ranged.rs); its unchecked constructor
+# is never called.
+deranged = { version = "^0.5.9", default-features = false }
 half = { version = "^2.4.1", default-features = false }
 # usrbinkat/hashbrown branch feat/map-bucket-index: adds HashMap::num_buckets,
 # HashMap::get_bucket, the group-scanned HashMap::next_full_bucket and

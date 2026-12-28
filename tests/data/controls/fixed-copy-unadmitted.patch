@@ -1,12 +1,12 @@
 --- src/bounded/decode/construction/in_place/text.rs
 +++ src/bounded/decode/construction/in_place/text.rs
-@@ -272,7 +272,8 @@
-     let copied_end = Bound::new(Predicate::Payload, end).clamp(a, source.len());
-     let copying = boundary!(a, Predicate::Payload, copied_end, start).is_gt();
-     let padding = if copying { copied_end } else { start };
+@@ -422,7 +422,8 @@
+     } else {
+         (&source[..0], start)
+     };
 -    COPY.admit(a, (end - start) as u64)?;
 +    // Planted: the shared inline copy executes without admission.
 +    let _ = COPY;
+     check(window, copied_end == source.len()).map_err(DecodeError::Invalid)?;
      // SAFETY: the checked window lies within the destination. The source copy
      // ends at its length, and padding covers the rest of this window only.
-     unsafe {

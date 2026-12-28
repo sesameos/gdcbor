@@ -2222,7 +2222,7 @@ const UNSAFE_TRAITS: &[(&str, &[&str])] = &[
         &["keys", "count", "layout", "start", "delegation", "order"],
     ),
     // `src/bounded/decode/construction/in_place/checked.rs`.
-    ("CheckedText", &["layout", "checks"]),
+    ("CheckedBuffer", &["layout", "checks"]),
     // `src/bounded/decode/construction/in_place/text.rs`.
     ("Buffer", &["empty", "storage", "drop", "length"]),
     // `src/bounded/decode/construction/in_place/vector.rs`.
@@ -2326,15 +2326,11 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
     (VALUES, "TransferableSchema", "num_bigint :: BigUint"),
     (VALUES, "TransferableSchema", "num_bigint :: BigInt"),
     (VALUES, "TransferableSchema", "crate :: MinimalBigInt"),
+    (VALUES, "TransferableSchema", "macro_rules! ranged"),
     (
         "crate::bounded::decode::construction::in_place::checked",
         "TransferableSchema",
         "StabilizedText",
-    ),
-    (
-        "crate::bounded::decode::construction::in_place::checked",
-        "TransferableSchema",
-        "AsciiText",
     ),
     (
         "crate::bounded::decode::construction::in_place::checked",
@@ -2344,7 +2340,7 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
     (
         "crate::fixed_bytes",
         "TransferableSchema",
-        "FixedBytes < N >",
+        "FixedBytes < N , R >",
     ),
     (
         "crate::checked_text",
@@ -2441,16 +2437,6 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
     (
         "crate::bounded::decode::construction::in_place::checked",
         "Reclaim",
-        "AsciiText",
-    ),
-    (
-        "crate::bounded::decode::construction::in_place::checked",
-        "InPlace",
-        "AsciiText",
-    ),
-    (
-        "crate::bounded::decode::construction::in_place::checked",
-        "Reclaim",
         "RuledText < R >",
     ),
     (
@@ -2458,8 +2444,8 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
         "InPlace",
         "RuledText < R >",
     ),
-    (FIXED, "Reclaim", "FixedBytes < N >"),
-    (FIXED, "InPlace", "FixedBytes < N >"),
+    (FIXED, "Reclaim", "FixedBytes < N , R >"),
+    (FIXED, "InPlace", "FixedBytes < N , R >"),
     (BTREE, "InPlace", "BTreeMap < K , V >"),
     (BTREE, "Reclaim", "BTreeMap < K , V >"),
     (BTREE, "TreeKey", "String"),
@@ -2492,13 +2478,12 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
     (VARIANTS, "Variants", "expand"),
     (VARIANTS, "InPlace", "expand"),
     (VARIANTS, "Reclaim", "expand"),
-    (CHECKED, "CheckedText", "StabilizedText"),
-    (CHECKED, "CheckedText", "AsciiText"),
-    (CHECKED, "CheckedText", "RuledText < R >"),
-    (CHECKED, "CheckedText", "VerbatimText < B , R >"),
-    (CHECKED, "Reclaim", "VerbatimText < B , R >"),
-    (CHECKED, "InPlace", "VerbatimText < B , R >"),
-    (CHECKED, "TransferableSchema", "VerbatimText < B , R >"),
+    (CHECKED, "CheckedBuffer", "StabilizedText"),
+    (CHECKED, "CheckedBuffer", "RuledText < R >"),
+    (CHECKED, "CheckedBuffer", "Verbatim < B , R >"),
+    (CHECKED, "Reclaim", "Verbatim < B , R >"),
+    (CHECKED, "InPlace", "Verbatim < B , R >"),
+    (CHECKED, "TransferableSchema", "Verbatim < B , R >"),
     (TEXT, "Buffer", "String"),
     (BYTES, "Buffer", "ByteString"),
     (PROTECTED, "Buffer", "Protected < S , T >"),
@@ -3500,7 +3485,7 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     (
         TEXT,
         "copy_inline",
-        "a window's ends: its start and its source refused past the capacity through the seam before the start is subtracted, its end clamped through it to what remains, and the copied part's length taken only where the seam finds its end past the start",
+        "a window's ends: its start and its source refused past the capacity through the seam before the start is subtracted, its end clamped through it to what remains, and the copied part's length taken only where the seam finds its end past the start; whether that part ends the source is told to the value's rule alone",
     ),
     (
         TEXT,
@@ -4002,6 +3987,16 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "MapKey::cmp",
         "two keys' canonical order, no pointer",
     ),
+    (
+        "crate::fixed_bytes",
+        "FixedBytes::partial_cmp",
+        "two values' order, that of their bytes, no pointer",
+    ),
+    (
+        "crate::fixed_bytes",
+        "FixedBytes::cmp",
+        "two values' order, that of their bytes, no pointer",
+    ),
     (SHAPE, "levels", "bound arithmetic: merge levels of a count"),
     (
         VALUES,
@@ -4100,8 +4095,13 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "crate::bounded::decode::utf8",
+        "quantum_end",
+        "a window's end: a start past the payload refused as PlanMismatch, the width clamped through the seam to what remains, so the end lies within the payload",
+    ),
+    (
+        "crate::bounded::decode::utf8",
         "window_end",
-        "a validation window's end: a start past the payload refused as PlanMismatch, the width clamped through the seam to what remains, so the end lies within the payload, and backed off at most three bytes from a whole quantum; the byte there is read through a bounds-checked get",
+        "a text window's end, backed off at most three bytes from a quantum's; the byte there is read through a bounds-checked get",
     ),
     (
         "crate::bounded::decode::utf8",

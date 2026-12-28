@@ -401,6 +401,7 @@ dependencies = [
  "dcbor-record",
  "dcbor-refinement",
  "dcbor-test-support",
+ "deranged",
  "half",
  "hashbrown 0.17.1",
  "hex",

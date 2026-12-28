@@ -1,0 +1,12 @@
+--- src/cddl.rs
++++ src/cddl.rs
+@@ -387,7 +387,8 @@
+             });
+         }
+         let alternatives = alternatives.join(" / ");
+-        let (open, close) = if state.ends() { ("[", "]") } else { ("", "") };
++        // Planted: a value may end in every state.
++        let (open, close) = ("[", "]");
+         lines.push_str(&format!("\\ns{at} = {open}{alternatives}{close}"));
+     }
+     lines

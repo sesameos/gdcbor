@@ -7,6 +7,7 @@ use super::fixed_bytes::inline_passes;
 use super::*;
 use crate::bounded::Capped;
 use crate::bounded::boundary::{Bound, Predicate, boundary};
+use crate::bounded::decode::DecodeError;
 use crate::bounded::decode::construction::reclamation::{Custody, Reduction};
 use crate::bounded::decode::construction::stable::{self, Installed, Pending, Ticket};
 use crate::sync::{Atomics, Representation};
@@ -237,6 +238,17 @@ pub trait Content: 'static {
     /// `bytes` as content, none when they are not valid content.
     fn held(bytes: &[u8]) -> Option<&Self>;
 
+    /// The greatest symbol content can hold.
+    const GREATEST: u32;
+
+    /// The CDDL control that reads content held in a byte string as its
+    /// symbols (RFC 9165, section 3).
+    const GRAMMAR: &'static str;
+
+    /// Its symbols, those a rule is over ([`crate::Rule`]): a text's code
+    /// points, a byte string's bytes.
+    fn symbols(&self) -> impl Iterator<Item = u32>;
+
     /// Its encoding ([`crate::bounded::encoding::Schema::instruction`]).
     fn emit(&self, index: usize) -> crate::bounded::encoding::Instruction<'_>;
 }
@@ -262,6 +274,13 @@ impl Content for [u8] {
 
     fn held(bytes: &[u8]) -> Option<&Self> {
         Some(bytes)
+    }
+
+    const GREATEST: u32 = u8::MAX as u32;
+    const GRAMMAR: &'static str = ".abnfb";
+
+    fn symbols(&self) -> impl Iterator<Item = u32> {
+        self.iter().map(|byte| u32::from(*byte))
     }
 
     fn emit(&self, index: usize) -> crate::bounded::encoding::Instruction<'_> {
@@ -290,6 +309,13 @@ impl Content for str {
 
     fn held(bytes: &[u8]) -> Option<&Self> {
         core::str::from_utf8(bytes).ok()
+    }
+
+    const GREATEST: u32 = char::MAX as u32;
+    const GRAMMAR: &'static str = ".abnf";
+
+    fn symbols(&self) -> impl Iterator<Item = u32> {
+        self.chars().map(u32::from)
     }
 
     fn emit(&self, index: usize) -> crate::bounded::encoding::Instruction<'_> {
@@ -368,6 +394,9 @@ pub(super) const COPY: Capped<Caller> = Capped::new(Caller, 1, stable::QUANTUM a
 
 /// Initialize one window of inline byte storage, padding unused capacity with
 /// zeroes. Partial text is never exposed, so windows may split UTF-8 scalars.
+/// `check` is given the window's source bytes, and whether they are the last,
+/// once the window is admitted and before any of it is written: a window it
+/// refuses writes nothing.
 ///
 /// # Safety
 /// `destination` denotes `capacity` exclusive writable bytes disjoint from
@@ -378,17 +407,23 @@ pub(super) unsafe fn copy_inline<A: Allocator>(
     destination: *mut u8,
     capacity: usize,
     start: usize,
+    check: impl FnOnce(&[u8], bool) -> Result<(), crate::Error>,
     a: &mut A,
-) -> BoundedResult<usize, A> {
+) -> ConstructResult<usize, A> {
     let capacity_bound = Bound::new(Predicate::Payload, capacity);
     if capacity_bound.exceeded(a, source.len()) || capacity_bound.exceeded(a, start) {
-        return Err(BoundedError::PlanMismatch);
+        return Err(BoundedError::PlanMismatch.into());
     }
     let end = start + Bound::new(Predicate::Quantum, stable::QUANTUM).clamp(a, capacity - start);
     let copied_end = Bound::new(Predicate::Payload, end).clamp(a, source.len());
     let copying = boundary!(a, Predicate::Payload, copied_end, start).is_gt();
-    let padding = if copying { copied_end } else { start };
+    let (window, padding) = if copying {
+        (&source[start..copied_end], copied_end)
+    } else {
+        (&source[..0], start)
+    };
     COPY.admit(a, (end - start) as u64)?;
+    check(window, copied_end == source.len()).map_err(DecodeError::Invalid)?;
     // SAFETY: the checked window lies within the destination. The source copy
     // ends at its length, and padding covers the rest of this window only.
     unsafe {
@@ -532,8 +567,9 @@ unsafe impl<A: Allocator, const N: usize> InPlace<A> for crate::InlineText<N> {
         if state.copied() != N {
             // SAFETY: the carrier owns N inline bytes disjoint from the parsed
             // source; only publication exposes them as a value. The engine
-            // refuses a published or released state.
-            unsafe { state.copy_step(text.as_bytes(), bytes, a)? };
+            // refuses a published or released state. A node's text is NFC
+            // text, which is all this carrier's rule but its capacity.
+            unsafe { state.copy_step(text.as_bytes(), bytes, |walk, _, _| Ok(walk), a)? };
             return Ok(Building::Progress);
         }
         let length = text.len();

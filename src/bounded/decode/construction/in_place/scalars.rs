@@ -12,13 +12,13 @@ pub(crate) trait Scalar: Sized {
     fn read(kind: Kind<'_>) -> Result<Self, crate::Error>;
 }
 
+/// The binding of the type whose [`Scalar`] implementation it is given, under
+/// that implementation's own constant parameters.
 macro_rules! scalar {
-    ($ty:ty, $node:ident, $value:expr) => {
-        impl Scalar for $ty {
-            fn read($node: Kind<'_>) -> Result<Self, crate::Error> {
-                $value
-            }
-        }
+    (
+        impl $(<$(const $name:ident: $bound:ty),*>)? Scalar for $ty:ty { $read:item }
+    ) => {
+        impl $(<$(const $name: $bound),*>)? Scalar for $ty { $read }
 
         // SAFETY: initial: `Written::Empty`, nothing written. state: `Written`
         // records whether the scalar is written; it acquires nothing.
@@ -30,7 +30,7 @@ macro_rules! scalar {
         // releasing the record without `Drop` is sound. order: one unit from
         // either state, `Done` each time; an empty one's writes nothing.
         // depth: a leaf. count: one call.
-        unsafe impl<A: Allocator> Reclaim<A> for $ty {
+        unsafe impl<A: Allocator, $($(const $name: $bound,)*)?> Reclaim<A> for $ty {
             const DISPATCH_DEPTH: usize = 1;
             type State = Written;
             const INITIAL: Written = Written::Empty;
@@ -76,7 +76,7 @@ macro_rules! scalar {
         // from any state but `Empty` is refused `PlanMismatch`, nothing
         // changed. cost: `scalar_cost::<$ty>()` is the one admitted write and
         // the one erasure.
-        unsafe impl<A: Allocator> InPlace<A> for $ty {
+        unsafe impl<A: Allocator, $($(const $name: $bound,)*)?> InPlace<A> for $ty {
             const COST: ConstructionCost = crate::const_cost!(scalar_cost::<$ty>());
             const WIRE: crate::bounded::decode::Options = crate::bounded::decode::Options::SCALAR;
 
@@ -106,43 +106,78 @@ macro_rules! scalar {
     };
 }
 
-scalar!(
-    (),
-    node,
-    match node {
-        Kind::Null => Ok(()),
-        _ => Err(crate::Error::WrongType),
+scalar! {
+    impl Scalar for () {
+        fn read(kind: Kind<'_>) -> Result<Self, crate::Error> {
+            match kind {
+                Kind::Null => Ok(()),
+                _ => Err(crate::Error::WrongType),
+            }
+        }
     }
-);
+}
 
-scalar!(
-    bool,
-    node,
-    match node {
-        Kind::Bool(value) => Ok(value),
-        _ => Err(crate::Error::WrongType),
+scalar! {
+    impl Scalar for bool {
+        fn read(kind: Kind<'_>) -> Result<Self, crate::Error> {
+            match kind {
+                Kind::Bool(value) => Ok(value),
+                _ => Err(crate::Error::WrongType),
+            }
+        }
     }
-);
+}
 
 macro_rules! integers {
     ($($ty:ty),* $(,)?) => {$(
-        scalar!($ty, node, Self::try_from(match node {
-            Kind::Unsigned(n) => i128::from(n),
-            Kind::Negative(n) => i128::from(n),
-            _ => return Err(crate::Error::WrongType),
-        }).map_err(|_| crate::Error::OutOfRange));
+        scalar! {
+            impl Scalar for $ty {
+                fn read(kind: Kind<'_>) -> Result<Self, crate::Error> {
+                    let value = match kind {
+                        Kind::Unsigned(n) => i128::from(n),
+                        Kind::Negative(n) => i128::from(n),
+                        _ => return Err(crate::Error::WrongType),
+                    };
+                    Self::try_from(value).map_err(|_| crate::Error::OutOfRange)
+                }
+            }
+        }
     )*};
 }
 integers!(u8, u16, u32, u64, usize, i8, i16, i32, i64);
 
+/// An integer of a declared range (`ranged.rs`): its primitive's reading, then
+/// its one checked constructor.
+macro_rules! ranged {
+    ($($ranged:ident => $integer:ty),* $(,)?) => {$(
+        scalar! {
+            impl<const MIN: $integer, const MAX: $integer> Scalar
+                for deranged::$ranged<MIN, MAX>
+            {
+                fn read(kind: Kind<'_>) -> Result<Self, crate::Error> {
+                    Self::new(<$integer as Scalar>::read(kind)?).ok_or(crate::Error::OutOfRange)
+                }
+            }
+        }
+    )*};
+}
+crate::ranged::ranged_integers!(ranged);
+
 macro_rules! floats {
     ($($ty:ty),*) => {$(
-        scalar!($ty, node, match node {
-            Kind::Float(n) => Self::exact_from_f64(n),
-            Kind::Unsigned(n) => Self::exact_from_u64(n),
-            Kind::Negative(n) => Self::exact_from_i128(i128::from(n)),
-            _ => return Err(crate::Error::WrongType),
-        }.ok_or(crate::Error::OutOfRange));
+        scalar! {
+            impl Scalar for $ty {
+                fn read(kind: Kind<'_>) -> Result<Self, crate::Error> {
+                    match kind {
+                        Kind::Float(n) => Self::exact_from_f64(n),
+                        Kind::Unsigned(n) => Self::exact_from_u64(n),
+                        Kind::Negative(n) => Self::exact_from_i128(i128::from(n)),
+                        _ => return Err(crate::Error::WrongType),
+                    }
+                    .ok_or(crate::Error::OutOfRange)
+                }
+            }
+        }
     )*};
 }
 floats!(f16, f32, f64);
@@ -219,6 +254,8 @@ mod tests {
         erased::<i32>(&[0x20]);
         erased::<u64>(&[0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
         erased::<i64>(&[0x20]);
+        // Zero lies outside this range: erasure writes bytes, not a value.
+        erased::<deranged::RangedU16<256, { u16::MAX }>>(&[0x19, 0xff, 0xff]);
         // 1.1 in each width: no byte of any is zero.
         erased::<f16>(&[0xf9, 0x3c, 0x66]);
         erased::<f32>(&[0xfa, 0x3f, 0x8c, 0xcc, 0xcd]);
