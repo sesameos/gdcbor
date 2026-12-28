@@ -419,11 +419,20 @@ normalize application text. Encoding delegates to the existing text normalizatio
 decoding validates canonical wire text, copies and pads storage in admitted windows, and publishes
 its length only after initialization completes. No partial text is exposed.
 
-Derived schemas can use it directly, including optional fields. Native `Option<T>` constructs its
-child in governed scratch and admits the complete `Some(child)` publication before moving it. The
-complete native option must fit one publication quantum (64 bytes); a boxed payload, below, always
-does. A refused publication retains completed child custody for retry or cleanup. Its CDDL is
-`tstr .size (0..N)`.
+Derived schemas can use it directly, including optional fields. Its CDDL is `tstr .size (0..N)`.
+
+### Optional values
+
+A native `Option<T>` holds a `T` of any size, with no allocation of its own in the value.
+
+- Its payload is built in governed scratch storage and moved into `Some` once complete, since Rust
+  fixes no place for the payload of an option that is not yet `Some`.
+- That move, and the write of `None`, are paid for before they run: in units of at most a quantum
+  (64 bytes) of the option's size, one per step. The move runs whole in the step that admits the
+  last. A refused unit changes nothing and keeps the completed payload for a retry or for cleanup.
+  Units admitted for a construction that is then cancelled are spent.
+- The scratch is erased in as many units before it is freed.
+- An option of at most 64 bytes costs one unit for its write and one for the erasure.
 
 ### Boxed values
 
@@ -433,7 +442,7 @@ is encoded as the `T` alone.
 - A type reaches itself through one, its field marked `#[cbor(omit_bounds)]`. `LEVELS` is the most
   boxes one inside another that a decoder accepts; a document nested deeper is refused
   `DecodeError::DepthLimit`.
-- An optional field of a large record is `Option<StableBox<T, 1>>`, which is a pointer wide.
+- An optional record needs no box: `Option<T>` holds a `T` of any size (Optional values, above).
 - `StableBox::try_new(value)` builds one to encode, and returns the value if the allocation is
   refused. That box owns its payload and drops it. A decoded box belongs to its decoded owner and is
   only lent.

@@ -299,6 +299,85 @@ pub(crate) const fn sized<T>() -> Unit<Caller> {
     const { Unit::written::<T>(Caller) }
 }
 
+/// What is still owed for one indivisible write of a whole `T`: its bytes not
+/// yet admitted. A write wider than a quantum is paid for in windows of at
+/// most a quantum, one per step ([`Self::pay`]), and runs whole in the step
+/// that admits the last: never split, and paid for before it runs. Windows
+/// admitted for a write that is then abandoned are spent, never refunded.
+/// A `T` of at most a quantum is paid for in one window, of its own bytes.
+///
+/// Its field is private and it is made only whole ([`Self::WHOLE`]), so a
+/// [`Paid`] exists only once every byte of a `T` has been admitted.
+pub(crate) struct Owed<T> {
+    left: u32,
+    marker: core::marker::PhantomData<fn() -> T>,
+}
+
+/// Proof that every byte of a whole `T`'s write was admitted: made only by
+/// [`Owed::pay`], in the step that admits the last window, and consumed by
+/// the write it pays for ([`Completed::transfer`]).
+pub(crate) struct Paid<T>(core::marker::PhantomData<fn() -> T>);
+
+impl<T> Owed<T> {
+    /// All of a `T`'s bytes owed.
+    pub(crate) const WHOLE: Self = Self {
+        left: const {
+            assert!(core::mem::size_of::<T>() <= u32::MAX as usize);
+            core::mem::size_of::<T>() as u32
+        },
+        marker: core::marker::PhantomData,
+    };
+
+    /// What paying for a whole `T` admits at most: one value per window
+    /// ([`windows`]) and every byte once.
+    pub(crate) const fn bound() -> ResourceBound {
+        let whole = Self::WHOLE.left;
+        Unit::new(Caller, windows(whole), whole as u64).bound()
+    }
+
+    /// Owe the whole again: for another pass over as many bytes.
+    pub(crate) fn rearm(&mut self) {
+        *self = Self::WHOLE;
+    }
+
+    /// The bytes still owed.
+    pub(crate) fn left(&self) -> u32 {
+        self.left
+    }
+
+    /// The windows still to admit: one per quantum of the bytes owed, and
+    /// one when none are, the unit that performs the write.
+    pub(crate) fn windows(&self) -> u64 {
+        windows(self.left)
+    }
+
+    /// Admit the newest window of what is owed ([`text::admit_window`]):
+    /// the window's bytes within the `T`, and the proof of payment when it
+    /// was the last. A refusal changes nothing.
+    pub(crate) fn pay<B: Budget>(
+        &mut self,
+        budget: &mut B,
+    ) -> BoundedResult<(core::ops::Range<usize>, Option<Paid<T>>), B> {
+        let end = self.left as usize;
+        let (start, _) = text::admit_window(end, budget)?;
+        self.left = u32::try_from(start).map_err(|_| BoundedError::PlanMismatch)?;
+        let paid = core::num::NonZeroU32::new(self.left)
+            .is_none()
+            .then_some(Paid(core::marker::PhantomData));
+        Ok((start..end, paid))
+    }
+}
+
+/// The windows `bytes` bytes are admitted in: one per quantum, and one for
+/// none. The one count every windowed payment's cost and cleanup count read.
+pub(crate) const fn windows(bytes: u32) -> u64 {
+    if bytes == 0 {
+        1
+    } else {
+        (bytes as u64).div_ceil(text::COPY.cap())
+    }
+}
+
 /// One unit of each quantity: the rounding of a child's per-byte part, paid
 /// from the bytes it encodes ([`ConstructionCost::checked_children`]).
 pub(crate) const ROUNDING: ResourceBound = ResourceBound {
@@ -657,7 +736,8 @@ impl<'c, T, S> Slot<'c, T, Session<S>> {
 /// The closed set of forms a completed value is published in, each a typed
 /// move the engine itself performs: crate-private, so no caller supplies
 /// code that runs between a transfer's read and its write. A form fixes the
-/// destination's type, and with it the one admitted write ([`sized`]).
+/// destination's type, and with it the bytes its write is paid for
+/// ([`Owed`]).
 pub(crate) trait Publication<T>: publication::Sealed {
     /// The destination's whole value, holding the published `T`.
     type Published;
@@ -702,26 +782,25 @@ impl<T> Publication<T> for Present {
 
 impl<'c, T: InPlace<A>, A: Allocator> Completed<'c, T, A> {
     /// The one ownership transfer of a completed value, in form `F`
-    /// (native presence, or identity relocation in qualification): admit the typed write of the
-    /// destination's whole value (`sized`, so a destination wider than one
-    /// quantum fails to compile), then move the value into it and record
-    /// the session `Published`. The session is returned: it is now the
-    /// custody of the value inside the destination. A refused admission
-    /// changes nothing, so the completion stays with its owner for a retry
-    /// or for cleanup.
+    /// (native presence, or identity relocation in qualification): the typed
+    /// write of the destination's whole value, whose every byte `paid`
+    /// proves admitted ([`Owed::pay`]), moves the value into it and records
+    /// the session `Published`. It admits nothing itself and cannot fail: a
+    /// destination of any width is paid for in windows before this runs, and
+    /// a refused window leaves the completion with its owner for a retry or
+    /// for cleanup. The session is returned: it is now the custody of the
+    /// value inside the destination.
     ///
     /// # Safety
     /// `destination` is exclusive, uninitialized storage disjoint from the
     /// source, valid for as long as the returned session is used with it.
-    /// On success no slot of the source is used again: its storage is
-    /// vacant, and only places projected from `destination` pair with the
-    /// returned session.
+    /// No slot of the source is used again: its storage is vacant, and only
+    /// places projected from `destination` pair with the returned session.
     pub(crate) unsafe fn transfer<F: Publication<T>>(
         self,
         destination: super::reclamation::Place<F::Published>,
-        a: &mut A,
-    ) -> BoundedResult<&'c mut Session<T::State>, A> {
-        sized::<F::Published>().admit(a)?;
+        _paid: Paid<F::Published>,
+    ) -> &'c mut Session<T::State> {
         let (source, session) = self.slot.into_parts();
         let source = source.as_ptr(session);
         // SAFETY: the engine verified completion before minting this
@@ -732,7 +811,7 @@ impl<'c, T: InPlace<A>, A: Allocator> Completed<'c, T, A> {
         // fallible operation.
         unsafe { destination.write(session, F::publish(source.read())) };
         session.stage = Stage::Published;
-        Ok(session)
+        session
     }
 }
 
@@ -1458,32 +1537,28 @@ mod tests {
             // and remains stable through publication and inspection.
             let place = unsafe { Place::root(NonNull::from(&mut destination)) };
             let before = root.session.observe();
+            let mut owed = Owed::<Option<u64>>::WHOLE;
+            let whole = owed.left();
             a.refuse_next();
-            // SAFETY: the destination is uninitialized; refusal must preserve
-            // the source and its session so publication can be retried.
-            assert!(
-                unsafe {
-                    root.slot()
-                        .completed::<Limits>()
-                        .unwrap()
-                        .transfer::<Present>(place, &mut a)
-                }
-                .is_err()
-            );
+            // A refused payment leaves what is owed, the source and its
+            // session as they were, so publication can be retried.
+            assert!(owed.pay(&mut a).is_err());
+            assert_eq!(owed.left(), whole);
             assert_eq!(root.session.observe(), before);
             let (source, session) = root.slot().into_parts();
             // SAFETY: refused publication leaves the verified value initialized.
             assert_eq!(unsafe { *source.get(session) }, 7);
             a.clear_refusal();
-            // SAFETY: the same destination is still uninitialized. Its scalar
-            // child has no owned resources; the test retains its session.
+            let (window, paid) = owed.pay(&mut a).unwrap();
+            assert_eq!(window, 0..whole as usize, "one window pays a small option");
+            // SAFETY: the destination is uninitialized. Its scalar child has
+            // no owned resources; the test retains its session.
             unsafe {
                 root.slot()
                     .completed::<Limits>()
                     .unwrap()
-                    .transfer::<Present>(place, &mut a)
-            }
-            .unwrap();
+                    .transfer::<Present>(place, paid.expect("the last window pays the write"))
+            };
             assert_eq!(root.session.stage(), Stage::Published);
             // SAFETY: successful publication initialized the native option.
             assert_eq!(unsafe { destination.assume_init_ref() }, &Some(7));

@@ -452,8 +452,14 @@ pub fn written() -> Legality<Written> {
 
 /// A native option retains a child session in separately acquired scratch.
 /// Verified completion precedes publication; publication preserves child
-/// resources, and the next unit releases scratch. Cleanup follows the child
+/// resources, and the next units release scratch. Cleanup follows the child
 /// session before releasing scratch and metadata, in that order.
+///
+/// The option's one write (`None`, or the move into `Some`) is paid for in
+/// windows of at most a quantum, one per unit, and happens with the last;
+/// the vacated scratch is erased in as many, the last freeing it. `owed` is
+/// the bytes the pass under way still owes; `scratch` the units the
+/// scratch's release still takes, none without one.
 pub fn optional<S: Copy + PartialEq + 'static>(
     child: Legality<S>,
 ) -> Legality<OptionalObservation<S>> {
@@ -480,44 +486,82 @@ pub fn optional<S: Copy + PartialEq + 'static>(
                 Held {
                     present: marked,
                     phase: Initializing,
-                    scratch: false,
+                    scratch: 0,
                     child,
+                    ..
                 },
             ) => marked == present && initial(&first, &child),
             (
                 Held {
                     present,
                     phase,
+                    owed,
                     scratch,
                     child,
                 },
                 Held {
                     present: marked,
                     phase: next,
+                    owed: left,
                     scratch: kept,
                     child: grown,
                 },
             ) => {
                 marked == present
                     && match (phase, next) {
-                        (Initializing, Empty) | (Empty, Absent) => {
-                            !scratch && !kept && grown == child
+                        (Initializing, Empty) => {
+                            scratch == 0 && kept == 0 && left == owed && grown == child
                         }
-                        (Empty, Child) => !scratch && kept && grown == child,
+                        // A window of `None`'s write paid for, not the last.
+                        (Empty, Empty) => {
+                            scratch == 0 && kept == 0 && paid(owed, left, false) && grown == child
+                        }
+                        // The last, which writes it.
+                        (Empty, Absent) => {
+                            scratch == 0 && kept == 0 && paid(owed, left, true) && grown == child
+                        }
+                        // The scratch acquired: its release will take a whole
+                        // pass over the option's bytes, none of them paid.
+                        (Empty, Child) => {
+                            scratch == 0 && kept == windows(owed) && left == owed && grown == child
+                        }
                         (Child, Child | Ready) => {
-                            scratch
-                                && kept
+                            scratch != 0
+                                && kept == scratch
+                                && left == owed
                                 && grow(&child, &grown)
                                 && matches!(grown.stage, Stage::Built { .. }) == (next == Ready)
                         }
+                        // A window of the move into `Some` paid for, not the
+                        // last: the payload stays in the scratch.
+                        (Ready, Ready) => {
+                            scratch != 0
+                                && kept == scratch
+                                && paid(owed, left, false)
+                                && grown == child
+                        }
+                        // The last, which moves it: the scratch is vacated
+                        // and its erasure owes a whole pass.
                         (Ready, Published) => {
-                            scratch
-                                && kept
+                            scratch != 0
+                                && kept == scratch
+                                && owed <= QUANTUM as u32
+                                && windows(left) == kept
                                 && matches!(child.stage, Stage::Built { .. })
                                 && grown.stage == Stage::Published
                                 && grown.inner == child.inner
                         }
-                        (Published, Complete) => scratch && !kept && grown == child,
+                        // An erasure window of the scratch, not the last.
+                        (Published, Published) => {
+                            kept != 0
+                                && scratch == kept + 1
+                                && paid(owed, left, false)
+                                && grown == child
+                        }
+                        // The last, which frees it.
+                        (Published, Complete) => {
+                            scratch == 1 && kept == 0 && paid(owed, left, true) && grown == child
+                        }
                         _ => false,
                     }
             }
@@ -529,40 +573,59 @@ pub fn optional<S: Copy + PartialEq + 'static>(
                 Held {
                     present,
                     phase,
+                    owed,
                     scratch,
                     child,
                 },
                 Held {
                     present: marked,
                     phase: next,
+                    owed: left,
                     scratch: kept,
                     child: reclaimed,
                 },
             ) => {
+                // A payload reclaimed while still in the scratch abandons
+                // the option's write: from there the scratch's erasure owes
+                // a whole pass. Otherwise what is owed is untouched.
+                let abandoned = match phase {
+                    Child | Ready => windows(left) == kept,
+                    _ => left == owed,
+                };
                 marked == present
                     && match (phase, next) {
-                        (Empty | Absent, Release) => reclaimed == child && scratch == kept,
+                        (Empty | Absent, Release) => {
+                            reclaimed == child && scratch == kept && left == owed
+                        }
                         // The payload's unit that is not its last moves the
                         // option to, or keeps it in, `Reclaim`; its last
                         // moves the option to `Release`.
                         (Child | Ready | Published | Complete | Reclaim, Reclaim) => {
                             scratch == kept
+                                && abandoned
                                 && not_last(&units, &child, true)
                                 && shrink(&child, &reclaimed)
                         }
                         (Child | Ready | Published | Complete | Reclaim, Release) => {
                             scratch == kept
+                                && abandoned
                                 && not_last(&units, &child, false)
                                 && shrink(&child, &reclaimed)
                         }
-                        (Release, Release) => scratch && !kept && reclaimed == child,
+                        // An erasure window of the scratch: the last frees it.
+                        (Release, Release) => {
+                            scratch != 0
+                                && scratch == kept + 1
+                                && paid(owed, left, kept == 0)
+                                && reclaimed == child
+                        }
                         _ => false,
                     }
             }
             (
                 Held {
                     phase: Initializing | Release,
-                    scratch: false,
+                    scratch: 0,
                     ..
                 },
                 after,
@@ -576,14 +639,17 @@ pub fn optional<S: Copy + PartialEq + 'static>(
                 scratch,
                 child,
                 ..
-            } => match phase {
-                Initializing => Some(1),
-                Empty | Absent => Some(2 + usize::from(*scratch)),
-                Child | Ready | Published | Complete | Reclaim => {
-                    rest(child)?.checked_add(1 + usize::from(*scratch))
+            } => {
+                let erasures = usize::try_from(*scratch).ok()?;
+                match phase {
+                    Initializing => Some(1),
+                    Empty | Absent => Some(2 + erasures),
+                    Child | Ready | Published | Complete | Reclaim => {
+                        rest(child)?.checked_add(1 + erasures)
+                    }
+                    Release => Some(1 + erasures),
                 }
-                Release => Some(1 + usize::from(*scratch)),
-            },
+            }
         }),
         // Metadata is acquisition 0, scratch is 1. Child acquisitions keep
         // their original indices even after scratch is released.
@@ -591,7 +657,7 @@ pub fn optional<S: Copy + PartialEq + 'static>(
             Unallocated { .. } => Some(Vec::new()),
             Held { scratch, child, .. } => Some(
                 core::iter::once(0)
-                    .chain(scratch.then_some(1))
+                    .chain((*scratch != 0).then_some(1))
                     .chain(claims(child)?.into_iter().map(|claim| claim + 2))
                     .collect(),
             ),
@@ -600,12 +666,26 @@ pub fn optional<S: Copy + PartialEq + 'static>(
             Unallocated { .. } => Some(Vec::new()),
             Held { scratch, child, .. } => Some(
                 core::iter::once(0)
-                    .chain(scratch.then_some(1))
+                    .chain((*scratch != 0).then_some(1))
                     .chain(allocations(child)?.into_iter().map(|claim| claim + 2))
                     .collect(),
             ),
         }),
     }
+}
+
+/// The units a pass over `owed` bytes still takes, one per quantum, and one
+/// when none are owed (`in_place::windows`, stated again here: the relation
+/// is the engine's independent oracle).
+fn windows(owed: u32) -> u64 {
+    u64::from(owed).div_ceil(QUANTUM as u64).max(1)
+}
+
+/// Whether one window of a pass was admitted, from `owed` bytes to `left`:
+/// the newest quantum of them, or all when no more are owed, which is the
+/// `last` window exactly when nothing is left.
+fn paid(owed: u32, left: u32, last: bool) -> bool {
+    left == owed.saturating_sub(QUANTUM as u32) && (left == 0) == last
 }
 
 /// A `StableOption` over `child`. Built: the null decision taken, or

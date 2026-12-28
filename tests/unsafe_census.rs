@@ -3495,8 +3495,13 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     ),
     (
         TEXT,
-        "wipe_window",
-        "an erasure window's start, its end less a width clamped to that end through the seam, never below zero",
+        "admit_window",
+        "a window's start, its end less a width clamped to that end through the seam, never below zero",
+    ),
+    (
+        OPTIONAL,
+        "OptionalState::release_scratch",
+        "an erasure window's width within the scratch, its end less its start, both clamped to the scratch's size through the seam and the end never below the start",
     ),
     (
         TEXT,

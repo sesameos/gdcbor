@@ -444,11 +444,12 @@ pub(super) unsafe fn copy_inline<A: Allocator>(
 /// anything is touched, then `destination` is obtained and the window's
 /// bytes are overwritten with zeroes by volatile writes that read nothing.
 /// Returns the bytes still to erase, the window's start. A refused window
-/// changes nothing: `destination` is not called. The one erasure of every
-/// engine that holds bytes (inline bytes, [`FixedState`]; byte buffers,
-/// [`reclaim_buffer`]; a native option's vacated scratch, `optional`). It
-/// runs under whichever budget performs it: cleanup's capability, or the
-/// foreground policy where construction itself vacates storage.
+/// changes nothing: `destination` is not called. The erasure of every engine
+/// that holds a run of bytes (inline bytes, [`FixedState`]; byte buffers,
+/// [`reclaim_buffer`]); a native option's vacated scratch is erased by the
+/// same windows ([`admit_window`]) under its own count. It runs under
+/// whichever budget performs it: cleanup's capability, or the foreground
+/// policy where construction itself vacates storage.
 ///
 /// # Safety
 /// The pointer `destination` returns denotes at least `end` writable bytes
@@ -458,13 +459,26 @@ pub(super) unsafe fn wipe_window<B: crate::bounded::Budget>(
     destination: impl FnOnce() -> *mut u8,
     budget: &mut B,
 ) -> BoundedResult<usize, B> {
-    let width = Bound::new(Predicate::Quantum, stable::QUANTUM).clamp(budget, end);
-    let start = end - width;
-    COPY.admit(budget, width as u64)?;
+    let (start, width) = admit_window(end, budget)?;
     let destination = destination();
     // SAFETY: forwarded from the caller; the window ends at `end`.
     unsafe { crate::bounded::decode::storage::overwrite(destination.add(start), width) };
     Ok(start)
+}
+
+/// Admit the newest window of the `end` bytes still owed: at most a quantum
+/// ([`COPY`]), its start and its width. The one window arithmetic of every
+/// act paid for in windows: an erasure ([`wipe_window`]) and a whole value's
+/// write wider than a quantum ([`super::Owed::pay`]). Touches nothing: a
+/// refusal admits nothing and changes nothing.
+pub(super) fn admit_window<B: crate::bounded::Budget>(
+    end: usize,
+    budget: &mut B,
+) -> BoundedResult<(usize, usize), B> {
+    let width = Bound::new(Predicate::Quantum, stable::QUANTUM).clamp(budget, end);
+    let start = end - width;
+    COPY.admit(budget, width as u64)?;
+    Ok((start, width))
 }
 
 /// The text of at most `N` bytes a node holds, or how an
