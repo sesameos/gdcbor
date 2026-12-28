@@ -421,9 +421,38 @@ its length only after initialization completes. No partial text is exposed.
 
 Derived schemas can use it directly, including optional fields. Native `Option<T>` constructs its
 child in governed scratch and admits the complete `Some(child)` publication before moving it. The
-complete native option must fit one publication quantum; `StableOption` supports larger payloads
-without moving them. A refused publication retains completed child custody for retry or cleanup. Its
-CDDL is `tstr .size (0..N)`.
+complete native option must fit one publication quantum (64 bytes); a boxed payload, below, always
+does. A refused publication retains completed child custody for retry or cleanup. Its CDDL is
+`tstr .size (0..N)`.
+
+### Boxed values
+
+`StableBox<T, LEVELS>` (`bounded::decode::construction::in_place`) holds a `T` behind a pointer. It
+is encoded as the `T` alone.
+
+- A type reaches itself through one, its field marked `#[cbor(omit_bounds)]`. `LEVELS` is the most
+  boxes one inside another that a decoder accepts; a document nested deeper is refused
+  `DecodeError::DepthLimit`.
+- An optional field of a large record is `Option<StableBox<T, 1>>`, which is a pointer wide.
+- `StableBox::try_new(value)` builds one to encode, and returns the value if the allocation is
+  refused. That box owns its payload and drops it. A decoded box belongs to its decoded owner and is
+  only lent.
+
+### Canonical maps
+
+`CanonicalMap<K, V>` (`bounded::decode::construction::in_place`) holds its entries in one buffer, in
+the order dCBOR writes them: by encoded key, so a shorter text comes before a longer one. It is not
+`K`'s `Ord`.
+
+- It decodes and encodes under the standard library as released. Two equal keys are refused.
+- `from_unordered` and `from_entries` build one, both returning the entries if two keys are equal.
+- `insert`, `get_mut`, `iter_mut`, `remove` and `retain` change one and keep its order; a held key
+  cannot be changed. `insert` returns an error if its storage is refused, leaving the map as it was,
+  and cannot be refused for an entry `try_reserve` made room for.
+- `get`, `get_mut` and `remove` take any borrowed form of the key: a map of `RuledText` keys is
+  searched by a `str`.
+- A key is any type that implements `CanonicalKey`. A newtype over a key implements it by comparing
+  what it wraps.
 
 ### Fixed-length byte string
 

@@ -1,10 +1,14 @@
 //! An optional payload whose native representation never contains T inline.
+extern crate alloc;
+
 use super::*;
 use crate::bounded::boundary::{Bound, Predicate};
 use crate::bounded::decode::construction::reclamation::{Custody, Place, Reduction};
 use crate::bounded::decode::construction::stable::{self, Installed, Ticket};
 use crate::sync::{Atomics, Representation};
+use alloc::boxed::Box;
 use core::{
+    alloc::Layout,
     marker::PhantomData,
     mem::MaybeUninit,
     ptr::{self, NonNull},
@@ -562,10 +566,41 @@ unsafe impl<T: InPlace<A>, A: Allocator> Reclaim<A> for StableOption<T, A> {
 /// `max_depth` counts wire levels, of which a payload may take several, so it
 /// need not refuse such a document first.
 ///
-/// Access is borrowed, as the option's: no by-value extraction and no
-/// synchronous Drop path. Built under any allocator, as a derived type is
-/// generic over it: transparent over its payload's view, the layout the
-/// option of every allocator shares.
+/// Decoded under any allocator, as a derived type is generic over it:
+/// transparent over its payload's view, the layout the option of every
+/// allocator shares. Access is borrowed, as the option's.
+///
+/// An application builds one to encode ([`Self::try_new`]). That box owns its
+/// payload, in an allocation of its own that no policy admits, and releases
+/// it when dropped. A decoded box is a view into a block its decode record
+/// owns: it is only ever lent, and its record reclaims it without running a
+/// destructor.
+///
+/// An optional field whose `Option` would exceed one publication write holds
+/// one: `Option<StableBox<T, 1>>` is a pointer wide, whatever `T` is.
+///
+/// ```
+/// use dcbor::bounded::decode::construction::in_place::StableBox;
+/// use dcbor::bounded::{Ceilings, governance::Governor};
+/// let governor = Governor::new(Ceilings::UNLIMITED);
+/// let mut scope = governor.serialization(Ceilings::UNLIMITED);
+/// let built = StableBox::<Vec<u64>, 1>::try_new(vec![1, 2]).unwrap();
+/// let encoded = scope.encode(&built).unwrap();
+/// assert_eq!(encoded.as_ref(), [0x82, 1, 2]);
+/// let decoded = scope.decode::<StableBox<Vec<u64>, 1>>(encoded.as_ref()).unwrap();
+/// assert_eq!(decoded.value(), &built);
+/// ```
+///
+/// A decoded box cannot be taken from its owner, whose record its payload
+/// lies in:
+///
+/// ```compile_fail,E0507
+/// use dcbor::bounded::decode::construction::in_place::StableBox;
+/// use dcbor::bounded::governance::Decoded;
+/// fn take(decoded: &Decoded<StableBox<u64, 1>>) -> StableBox<u64, 1> {
+///     *decoded.value()
+/// }
+/// ```
 #[repr(transparent)]
 pub struct StableBox<T, const LEVELS: usize> {
     payload: Option<NonNull<T>>,
@@ -578,16 +613,77 @@ unsafe impl<T: Send, const LEVELS: usize> Send for StableBox<T, LEVELS> {}
 unsafe impl<T: Sync, const LEVELS: usize> Sync for StableBox<T, LEVELS> {}
 
 impl<T, const LEVELS: usize> StableBox<T, LEVELS> {
+    /// A box owning `value`, in one allocation the application makes: its
+    /// storage is no policy's, as any value an application encodes.
+    ///
+    /// # Errors
+    /// `value`, when the allocation is refused.
+    pub fn try_new(value: T) -> Result<Self, T> {
+        let layout = Layout::new::<T>();
+        let block = if layout.size() == 0 {
+            NonNull::dangling()
+        } else {
+            // SAFETY: the layout is not zero-sized.
+            let block = unsafe { alloc::alloc::alloc(layout) };
+            let Some(block) = NonNull::new(block.cast::<T>()) else {
+                return Err(value);
+            };
+            block
+        };
+        // SAFETY: the block is this function's alone, aligned for a `T` and
+        // large enough for one, which no bytes are for a zero-sized `T`.
+        unsafe { block.as_ptr().write(value) };
+        Ok(Self {
+            payload: Some(block),
+        })
+    }
+
     /// The payload.
     pub fn get(&self) -> &T {
-        // SAFETY: a box is reachable only as a value its construction
-        // reported `Done`, which its option reports only once it published
-        // its payload's view: the box refuses `null` before any decision
+        // SAFETY: a box an application holds is one `try_new` wrote whole. A
+        // decoded one is reachable only as a value its construction reported
+        // `Done`, which its option reports only once it published its
+        // payload's view: the box refuses `null` before any decision
         // (`build_step`), so its view is never written empty, and the value
         // borrow excludes its reclamation.
         unsafe { self.payload.unwrap_unchecked().as_ref() }
     }
 }
+
+/// Releases an application's box, its payload dropped. A decoded box never
+/// comes here: see below.
+impl<T, const LEVELS: usize> Drop for StableBox<T, LEVELS> {
+    fn drop(&mut self) {
+        let Some(payload) = self.payload.take() else {
+            return;
+        };
+        // SAFETY: only a box owned by value is dropped, and safe code owns
+        // only one `try_new` made. A decoded value stays in its decode
+        // record: `Decoded` and `Standalone` lend it by reference alone, and
+        // the engine never drops one. It writes a box into vacant storage,
+        // moves it out of storage it then treats as vacant, and frees a
+        // container's buffer without dropping its elements, reclaiming the
+        // payload through the option's state. So the payload is the global
+        // allocator's block of `T`'s layout, or dangling for a zero-sized
+        // `T`, written whole by `try_new`: what a `Box<T>` is made of.
+        drop(unsafe { Box::from_raw(payload.as_ptr()) });
+    }
+}
+
+impl<T: core::fmt::Debug, const LEVELS: usize> core::fmt::Debug for StableBox<T, LEVELS> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+/// Equal when the payloads are, whichever way each box was made.
+impl<T: PartialEq, const LEVELS: usize> PartialEq for StableBox<T, LEVELS> {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl<T: Eq, const LEVELS: usize> Eq for StableBox<T, LEVELS> {}
 
 /// The dispatch levels one box adds over its payload's: its own, and its
 /// option's ([`StableOption`]).
@@ -798,6 +894,64 @@ mod tests {
             Err(DecodeError::DepthLimit { limit: 0 })
         ));
         assert_eq!(group.live_bytes(), 0);
+    }
+
+    /// An application's box owns its payload: it is dropped with the box,
+    /// once, a zero-sized one included, and not when the box is only read.
+    #[test]
+    fn an_applications_box_drops_its_payload_once() {
+        use core::cell::Cell;
+
+        struct Counted<'a>(&'a Cell<usize>, [u64; 16]);
+        impl Drop for Counted<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let drops = Cell::new(0);
+        let Ok(built) = StableBox::<_, 1>::try_new(Counted(&drops, [7; 16])) else {
+            panic!("the allocation is refused");
+        };
+        assert_eq!(built.get().1, [7; 16]);
+        assert_eq!(drops.get(), 0);
+        // Moving the box leaves its payload where it is.
+        let place = ptr::from_ref(built.get());
+        let moved = Some(built);
+        assert_eq!(
+            moved.as_ref().map(|held| ptr::from_ref(held.get())),
+            Some(place)
+        );
+        drop(moved);
+        assert_eq!(drops.get(), 1);
+
+        let unit = StableBox::<(), 1>::try_new(()).unwrap();
+        assert_eq!(unit.get(), &());
+    }
+
+    /// An optional payload wider than one publication write is held in a
+    /// box: built by an application, encoded as the payload alone, and
+    /// decoded equal to it, the decoded one released with its owner and the
+    /// application's untouched by it.
+    #[test]
+    #[cfg(feature = "std")]
+    fn an_optional_field_of_any_width_is_built_encoded_and_decoded() {
+        use crate::bounded::{Ceilings, governance::Governor};
+
+        type Wide = Option<StableBox<[u64; 16], 1>>;
+        const { assert!(size_of::<Option<[u64; 16]>>() > 64) };
+        let group = Governor::new(Ceilings::UNLIMITED);
+        let mut codec = group.serialization(Ceilings::UNLIMITED);
+        let built: Wide = Some(StableBox::try_new([3; 16]).unwrap());
+        let encoded = codec.encode(&built).unwrap();
+        let mut wire = [3u8; 17];
+        wire[0] = 0x90;
+        assert_eq!(encoded.as_ref(), wire);
+        let decoded = codec.decode::<Wide>(&wire).unwrap();
+        assert_eq!(decoded.value(), &built);
+        assert_eq!(codec.decode::<Wide>(&[0xf6]).unwrap().value(), &None);
+        drop((decoded, encoded));
+        assert_eq!(group.live_bytes(), 0);
+        assert_eq!(built.as_ref().map(StableBox::get), Some(&[3; 16]));
     }
 
     /// Cleanup of `slot` to `Done` within its declared count.

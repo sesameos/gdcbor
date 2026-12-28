@@ -258,6 +258,14 @@ impl<B: AsRef<str>, R: ValueRule> AsRef<str> for Verbatim<B, R> {
     }
 }
 
+/// Its equality, order and hash are its text's, so a collection finds it by a
+/// `str`.
+impl<R: ValueRule> core::borrow::Borrow<str> for Verbatim<String, R> {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 /// `text`, moved and never copied.
 impl From<String> for Verbatim {
     fn from(text: String) -> Self {

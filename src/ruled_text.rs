@@ -295,6 +295,14 @@ impl<R: ValueRule> AsRef<str> for RuledText<R> {
     }
 }
 
+/// Its equality, order and hash are its text's, so a collection finds it by a
+/// `str`.
+impl<R: ValueRule> core::borrow::Borrow<str> for RuledText<R> {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 impl<R: ValueRule> PartialEq for RuledText<R> {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0

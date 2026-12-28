@@ -24,7 +24,9 @@ use super::vector::{
 use super::*;
 use crate::bounded::decode::construction::reclamation::{Custody, Mode, Peek, Place};
 use crate::bounded::encoding::{Instruction, Schema, TransferableSchema};
+use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
+use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::ptr::addr_of_mut;
 
@@ -78,6 +80,19 @@ impl<B: Buffer + AsRef<B::Source>, R: crate::ValueRule> CanonicalKey for crate::
 impl CanonicalKey for crate::ByteString {
     fn canonical_cmp(&self, other: &Self) -> Ordering {
         self.data().canonical_cmp(other.data())
+    }
+}
+
+impl<const N: usize, R: crate::ValueRule> CanonicalKey for crate::FixedBytes<N, R> {
+    fn canonical_cmp(&self, other: &Self) -> Ordering {
+        self.as_bytes().canonical_cmp(other.as_bytes())
+    }
+}
+
+/// A reference is encoded as what it refers to.
+impl<T: CanonicalKey + ?Sized> CanonicalKey for &T {
+    fn canonical_cmp(&self, other: &Self) -> Ordering {
+        T::canonical_cmp(self, other)
     }
 }
 
@@ -136,12 +151,79 @@ impl<K: CanonicalKey, V> CanonicalMap<K, V> {
         }
     }
 
-    /// The value of `key`, by binary search.
-    pub fn get(&self, key: &K) -> Option<&V> {
+    /// `entries` in any order as a map, sorted where they lie; refused, they
+    /// are returned whole, sorted, when two keys are equal.
+    pub fn from_unordered(mut entries: Vec<MapEntry<K, V>>) -> Result<Self, Vec<MapEntry<K, V>>> {
+        entries.sort_unstable_by(|left, right| left.key.canonical_cmp(&right.key));
+        Self::from_entries(entries)
+    }
+
+    /// Where `key` is, or where it would be inserted.
+    fn index<Q>(&self, key: &Q) -> Result<usize, usize>
+    where
+        K: Borrow<Q>,
+        Q: CanonicalKey + ?Sized,
+    {
         self.0
-            .binary_search_by(|entry| entry.key.canonical_cmp(key))
-            .ok()
-            .map(|index| &self.0[index].value)
+            .binary_search_by(|entry| Borrow::<Q>::borrow(&entry.key).canonical_cmp(key))
+    }
+
+    /// The value of `key`, by binary search. A key is sought by any borrowed
+    /// form whose canonical order is its own, a text's by its `str`.
+    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: CanonicalKey + ?Sized,
+    {
+        let index = self.index(key).ok()?;
+        self.0.get(index).map(|entry| &entry.value)
+    }
+
+    /// The value of `key`, to change in place.
+    pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: CanonicalKey + ?Sized,
+    {
+        let index = self.index(key).ok()?;
+        self.0.get_mut(index).map(|entry| &mut entry.value)
+    }
+
+    /// Set `key`'s value, returning the one it replaces, whose key is kept.
+    /// A key not yet held takes one entry's storage, which
+    /// [`Self::try_reserve`] can acquire beforehand.
+    ///
+    /// # Errors
+    /// The storage could not be reserved; the map is unchanged.
+    pub fn insert(&mut self, key: K, value: V) -> Result<Option<V>, TryReserveError> {
+        match self.index(&key) {
+            Ok(index) => Ok(self
+                .0
+                .get_mut(index)
+                .map(|entry| core::mem::replace(&mut entry.value, value))),
+            Err(index) => {
+                self.0.try_reserve(1)?;
+                self.0.insert(index, MapEntry { key, value });
+                Ok(None)
+            }
+        }
+    }
+
+    /// Remove `key`'s entry, returning its value.
+    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: CanonicalKey + ?Sized,
+    {
+        let index = self.index(key).ok()?;
+        Some(self.0.remove(index).value)
+    }
+}
+
+/// The empty map.
+impl<K, V> Default for CanonicalMap<K, V> {
+    fn default() -> Self {
+        Self(Vec::new())
     }
 }
 
@@ -149,6 +231,39 @@ impl<K, V> CanonicalMap<K, V> {
     /// The entries, in the map's order.
     pub fn entries(&self) -> &[MapEntry<K, V>] {
         &self.0
+    }
+
+    /// Each key and its value, in the map's order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&K, &V)> {
+        self.0.iter().map(|entry| (&entry.key, &entry.value))
+    }
+
+    /// Each key and its value, to change in place. A key cannot be changed,
+    /// so the order holds.
+    pub fn iter_mut(&mut self) -> impl ExactSizeIterator<Item = (&K, &mut V)> {
+        self.0
+            .iter_mut()
+            .map(|entry| (&entry.key, &mut entry.value))
+    }
+
+    /// Keep the entries `keep` returns true for, in order.
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
+        self.0
+            .retain_mut(|entry| keep(&entry.key, &mut entry.value));
+    }
+
+    /// Reserve storage for `additional` more entries, so that inserting them
+    /// cannot fail.
+    ///
+    /// # Errors
+    /// The storage could not be reserved; the map is unchanged.
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.0.try_reserve(additional)
+    }
+
+    /// The entries the map holds without reserving more storage.
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
     }
 
     /// The number of entries.
@@ -604,6 +719,7 @@ mod tests {
         check(&["", "b", "\u{e9}", "e\u{301}", "aaa", "\u{10ffff}"].map(<crate::Verbatim>::from));
         let bytes = [&[][..], &[0], &[255], &[0, 0], &[0, 255]];
         check(&bytes.map(crate::ByteString::from));
+        check(&[[0u8, 1], [0, 0], [255, 0], [1, 255]].map(crate::FixedBytes::<2>::new));
         /// Any bytes.
         struct Octets;
         impl ValueRule for Octets {
@@ -652,7 +768,68 @@ mod tests {
         assert_eq!(sought("aa"), Some(2));
         assert_eq!(sought("abc"), Some(3));
         assert_eq!(sought("c"), None);
+        // By the text itself, which need not keep the rule.
+        assert_eq!(map.get("aa"), Some(&2));
+        assert_eq!(map.get("A"), None);
         assert_eq!(map.len(), 3);
         assert!(!map.is_empty());
+    }
+
+    /// A map changed entry by entry is the map built of the entries it ends
+    /// with: always in canonical order, a key held once.
+    #[test]
+    fn edits_keep_the_canonical_order() {
+        let word = |text: &str| RuledText::<Word>::new(text).expect("a word");
+        let mut map = CanonicalMap::default();
+        for (key, value) in [("abc", 3u64), ("aa", 2), ("c", 9), ("b", 1)] {
+            assert_eq!(map.insert(word(key), value), Ok(None));
+        }
+        assert_eq!(map.insert(word("c"), 4), Ok(Some(9)));
+        *map.get_mut("b").expect("held") += 10;
+        assert_eq!(map.get_mut("zz"), None);
+        for (key, value) in map.iter_mut() {
+            if key.as_str() == "aa" {
+                *value += 20;
+            }
+        }
+        let held = |map: &CanonicalMap<RuledText<Word>, u64>| -> Vec<(alloc::string::String, u64)> {
+            map.iter()
+                .map(|(key, value)| (key.to_string(), *value))
+                .collect()
+        };
+        assert_eq!(
+            held(&map),
+            [("b", 11), ("c", 4), ("aa", 22), ("abc", 3)]
+                .map(|(key, value)| (key.to_string(), value))
+        );
+        assert_eq!(map.remove("c"), Some(4));
+        assert_eq!(map.remove("c"), None);
+        map.retain(|key, value| {
+            *value += 1;
+            key.as_str() != "abc"
+        });
+        let built = CanonicalMap::from_unordered(Vec::from([entry("aa", 23), entry("b", 12)]))
+            .expect("distinct keys");
+        assert_eq!(map, built);
+        assert!(CanonicalMap::from_entries(map.into_entries()).is_ok());
+
+        let repeated = Vec::from([entry("b", 1), entry("aa", 2), entry("b", 3)]);
+        assert!(CanonicalMap::from_unordered(repeated).is_err());
+    }
+
+    /// Reserved room is used by the entries inserted into it, and a refused
+    /// reservation changes nothing.
+    #[test]
+    fn a_reserved_entry_needs_no_further_storage() {
+        let mut map = CanonicalMap::from_entries(Vec::from([entry("b", 1)])).expect("ordered");
+        map.try_reserve(2).expect("two entries");
+        let room = map.capacity();
+        for key in ["aa", "a"] {
+            let key = RuledText::new(key).expect("a word");
+            assert_eq!(map.insert(key, 0), Ok(None));
+        }
+        assert_eq!(map.capacity(), room);
+        assert!(map.try_reserve(usize::MAX).is_err());
+        assert_eq!(map.len(), 3);
     }
 }
