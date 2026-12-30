@@ -119,6 +119,30 @@
 //! assert_eq!(decoded.0, "hello");
 //! ```
 //!
+//! The bounded decoding of a newtype is built in its field's own state, which
+//! its public associated types name. So the field's type, and every type
+//! named in it, is as public as the newtype. A type no caller should name is
+//! declared `pub` in a private module:
+//!
+//! ```
+//! # #[cfg(feature = "std")] {
+//! mod storage {
+//!     #[derive(dcbor_derive::CBORBoundedDecodable)]
+//!     pub struct Unnamed(u64);
+//! }
+//! #[derive(dcbor_derive::CBORBoundedDecodable)]
+//! pub struct Named(storage::Unnamed);
+//! # }
+//! ```
+//!
+//! ```compile_fail,E0446
+//! #[derive(dcbor_derive::CBORBoundedDecodable)]
+//! struct Private(u64);
+//! #[derive(dcbor_derive::CBORBoundedDecodable)]
+//! pub struct Named(Private);
+//! # fn main() {}
+//! ```
+//!
 //! # Enums
 //!
 //! Enums encode as CBOR arrays `[variant_index, ...fields]`.
