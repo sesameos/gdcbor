@@ -83,6 +83,13 @@ impl CanonicalKey for crate::ByteString {
     }
 }
 
+/// Borrowed bytes, so a map is built and encoded over what its caller holds.
+impl CanonicalKey for crate::bounded::encoding::ByteSlice<'_> {
+    fn canonical_cmp(&self, other: &Self) -> Ordering {
+        self.0.canonical_cmp(other.0)
+    }
+}
+
 impl<const N: usize, R: crate::ValueRule> CanonicalKey for crate::FixedBytes<N, R> {
     fn canonical_cmp(&self, other: &Self) -> Ordering {
         self.as_bytes().canonical_cmp(other.as_bytes())
@@ -913,6 +920,39 @@ mod tests {
         );
         *copy.get_mut("aa").expect("held") = 9;
         assert_eq!((map.get("aa"), copy.get("aa")), (Some(&2), Some(&9)));
+    }
+
+    /// A map over borrowed bytes is encoded as the map of its owned form is,
+    /// whatever order its entries came in.
+    #[test]
+    fn a_map_of_borrowed_bytes_encodes_as_its_owned_form() {
+        use crate::ByteString;
+        use crate::bounded::encoding::ByteSlice;
+        let mut borrowed = CanonicalMap::default();
+        let mut owned = CanonicalMap::default();
+        for (key, value) in [(&b"aa"[..], &b"1"[..]), (b"b", b"")] {
+            assert!(matches!(
+                borrowed.insert(ByteSlice(key), ByteSlice(value)),
+                Ok(None)
+            ));
+            assert_eq!(
+                owned.insert(ByteString::from(key), ByteString::from(value)),
+                Ok(None)
+            );
+        }
+        // {h'62': h'', h'6161': h'31'}
+        let wire = [0xa2, 0x41, b'b', 0x40, 0x42, b'a', b'a', 0x41, b'1'];
+        let mut limits = Limits::unlimited();
+        let encoded = crate::bounded::encode(&borrowed, &mut limits).expect("encodes");
+        assert_eq!(encoded.as_ref(), wire);
+        let encoded = crate::bounded::encode(&owned, &mut limits).expect("encodes");
+        assert_eq!(encoded.as_ref(), wire);
+        // A key given again replaces its value; it is not held twice.
+        assert!(matches!(
+            borrowed.insert(ByteSlice(b"aa"), ByteSlice(b"2")),
+            Ok(Some(ByteSlice(b"1")))
+        ));
+        assert_eq!(borrowed.len(), 2);
     }
 
     /// Reserved room is used by the entries inserted into it, and a refused
