@@ -155,6 +155,13 @@ impl<const N: usize, R: ValueRule> Clone for FixedBytes<N, R> {
 
 impl<const N: usize, R: ValueRule> Copy for FixedBytes<N, R> {}
 
+/// The value: its bytes are inline.
+impl<const N: usize, R: ValueRule> crate::TryClone for FixedBytes<N, R> {
+    fn try_clone(&self) -> core::result::Result<Self, crate::TryReserveError> {
+        Ok(*self)
+    }
+}
+
 impl<const N: usize, R: ValueRule> fmt::Debug for FixedBytes<N, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("FixedBytes").field(&self.0).finish()

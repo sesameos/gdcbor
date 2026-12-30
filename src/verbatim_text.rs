@@ -213,6 +213,13 @@ impl<B: Clone, R: ValueRule> Clone for Verbatim<B, R> {
 
 impl<B: Copy, R: ValueRule> Copy for Verbatim<B, R> {}
 
+/// The buffer's copy, which holds the bytes the rule already admitted.
+impl<B: crate::TryClone, R: ValueRule> crate::TryClone for Verbatim<B, R> {
+    fn try_clone(&self) -> core::result::Result<Self, crate::TryReserveError> {
+        Ok(Self(self.0.try_clone()?, PhantomData))
+    }
+}
+
 impl<B: fmt::Debug, R: ValueRule> fmt::Debug for Verbatim<B, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Verbatim").field(&self.0).finish()

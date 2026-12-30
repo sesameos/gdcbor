@@ -1,4 +1,4 @@
-use crate::{CBORBoundedDecodable, CBORBoundedEncodable, CBORCddl, FixedBytes};
+use crate::{CBORBoundedDecodable, CBORBoundedEncodable, CBORCddl, CBORTryClone, FixedBytes};
 
 /// A UUID in network byte order, carried by one untagged 16-byte string.
 /// The enclosing schema decides whether nil and particular versions are legal.
@@ -15,6 +15,7 @@ use crate::{CBORBoundedDecodable, CBORBoundedEncodable, CBORCddl, FixedBytes};
     CBORBoundedEncodable,
     CBORBoundedDecodable,
     CBORCddl,
+    CBORTryClone,
 )]
 pub struct UuidBytes(FixedBytes<16>);
 

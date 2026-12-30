@@ -172,6 +172,16 @@ impl MinimalBigInt {
     }
 }
 
+/// The integer's copy, its argument's bytes already minimal.
+impl crate::TryClone for MinimalBigInt {
+    fn try_clone(&self) -> core::result::Result<Self, crate::TryReserveError> {
+        Ok(Self {
+            negative: self.negative,
+            magnitude: self.magnitude.try_clone()?,
+        })
+    }
+}
+
 impl From<u64> for MinimalBigInt {
     fn from(value: u64) -> Self {
         let (bytes, start) = argument_bytes(value);

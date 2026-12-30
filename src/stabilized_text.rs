@@ -127,6 +127,13 @@ impl StabilizedText {
     }
 }
 
+/// The text's copy, already stabilized.
+impl crate::TryClone for StabilizedText {
+    fn try_clone(&self) -> core::result::Result<Self, crate::TryReserveError> {
+        Ok(Self(self.0.try_clone()?))
+    }
+}
+
 crate::checked_text::checked_text!([] StabilizedText);
 
 #[cfg(test)]

@@ -227,6 +227,7 @@ mod canonical;
 mod cddl;
 mod construction;
 mod encoding;
+mod try_clone;
 
 /// Derive `dcbor::CBOREncodable`: the fallible symbolic encoding, every field
 /// encoded through its own `CBOREncodable` by reference, a field's failure
@@ -335,6 +336,46 @@ pub fn derive_cbor_bounded_decodable(input: TokenStream) -> TokenStream {
 pub fn derive_cbor_canonical_key(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match Schema::parse(&input).map(|schema| canonical::expand(&schema)) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// Derive `dcbor::TryClone`: a copy of the value in storage of its own, each
+/// field copied through its own `TryClone`, or the refusal of that storage.
+/// What makes a lent value one that outlives its owner or can be changed.
+///
+/// ```
+/// use dcbor::TryClone;
+/// use dcbor_derive::CBORTryClone;
+///
+/// #[derive(Debug, PartialEq, CBORTryClone)]
+/// struct Entry {
+///     #[cbor(n = 0)]
+///     name: String,
+///     #[cbor(n = 1)]
+///     note: Option<String>,
+/// }
+/// # fn main() -> Result<(), dcbor::TryReserveError> {
+/// let entry = Entry { name: "a".into(), note: None };
+/// let mut copy = entry.try_clone()?;
+/// copy.name.push('b');
+/// assert_eq!((entry.name.as_str(), copy.name.as_str()), ("a", "ab"));
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A field with no copy refuses the derive:
+///
+/// ```compile_fail,E0277
+/// struct Single;
+/// #[derive(dcbor_derive::CBORTryClone)]
+/// struct Holder(Single);
+/// ```
+#[proc_macro_derive(CBORTryClone, attributes(cbor))]
+pub fn derive_cbor_try_clone(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match Schema::parse(&input).map(|schema| try_clone::expand(&schema)) {
         Ok(tokens) => tokens.into(),
         Err(e) => e.to_compile_error().into(),
     }

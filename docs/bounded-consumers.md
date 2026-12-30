@@ -81,6 +81,12 @@ such as the fields of the one variant a task handles, and the part carries the w
 `Decoded<Message, Part>` can be queued or moved to another thread, and dropping it releases the
 entire value. When `choose` returns `None`, the owner comes back unchanged.
 
+A value that must outlive its owner, or be changed, is copied: `TryClone::try_clone` returns a copy in
+storage of its own, or the refusal of that storage as `TryReserveError`, where `Clone` would abort the
+process. Every carrier implements it but `Protected`, whose secret has one holder, and
+`#[derive(CBORTryClone)]` generates a type's from its fields, so a type holding a secret cannot derive
+it. The copy belongs to the application and is outside codec accounting.
+
 ## Advanced codec integration
 
 `examples/bounded_record.rs` contains runnable before/after publication adapters.

@@ -203,6 +203,13 @@ impl ByteString {
     }
 }
 
+/// The bytes' copy, or the refusal of its storage.
+impl crate::TryClone for ByteString {
+    fn try_clone(&self) -> Result<Self, crate::TryReserveError> {
+        Ok(Self(self.0.try_clone()?))
+    }
+}
+
 /// Converts a `ByteString` into a `Vec<u8>`.
 ///
 /// This allows consuming a byte string and getting ownership of the underlying

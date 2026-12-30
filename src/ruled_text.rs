@@ -267,6 +267,13 @@ impl<R: ValueRule> Clone for RuledText<R> {
     }
 }
 
+/// The text's copy, which the rule already admitted.
+impl<R: ValueRule> crate::TryClone for RuledText<R> {
+    fn try_clone(&self) -> core::result::Result<Self, crate::TryReserveError> {
+        Ok(Self(self.0.try_clone()?, PhantomData))
+    }
+}
+
 impl<R: ValueRule> fmt::Debug for RuledText<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("RuledText").field(&self.0).finish()

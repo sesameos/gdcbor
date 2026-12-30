@@ -285,6 +285,22 @@ impl<K: CanonicalKey, V> CanonicalMap<K, V> {
     }
 }
 
+impl<K: crate::TryClone, V: crate::TryClone> crate::TryClone for MapEntry<K, V> {
+    fn try_clone(&self) -> Result<Self, TryReserveError> {
+        Ok(Self {
+            key: self.key.try_clone()?,
+            value: self.value.try_clone()?,
+        })
+    }
+}
+
+/// The entries' copy, whose keys keep their order. A set's is its members'.
+impl<K: crate::TryClone, V: crate::TryClone> crate::TryClone for CanonicalMap<K, V> {
+    fn try_clone(&self) -> Result<Self, TryReserveError> {
+        Ok(Self(self.0.try_clone()?))
+    }
+}
+
 /// The empty map.
 impl<K, V> Default for CanonicalMap<K, V> {
     fn default() -> Self {
@@ -880,6 +896,23 @@ mod tests {
 
         let repeated = Vec::from([entry("b", 1), entry("aa", 2), entry("b", 3)]);
         assert!(CanonicalMap::from_unordered(repeated).is_err());
+    }
+
+    /// A map's copy is the same map in storage of its own: changing one
+    /// leaves the other.
+    #[test]
+    fn a_copy_is_the_same_map_in_its_own_storage() {
+        use crate::TryClone;
+        let map = CanonicalMap::from_entries(Vec::from([entry("b", 1), entry("aa", 2)]))
+            .expect("ordered by encoding");
+        let mut copy = map.try_clone().expect("storage");
+        assert_eq!(copy, map);
+        assert_ne!(
+            copy.entries()[0].key.as_str().as_ptr(),
+            map.entries()[0].key.as_str().as_ptr()
+        );
+        *copy.get_mut("aa").expect("held") = 9;
+        assert_eq!((map.get("aa"), copy.get("aa")), (Some(&2), Some(&9)));
     }
 
     /// Reserved room is used by the entries inserted into it, and a refused

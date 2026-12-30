@@ -189,6 +189,9 @@ pub use verbatim_text::Verbatim;
 
 mod string_util;
 
+mod try_clone;
+pub use try_clone::{TryClone, TryReserveError};
+
 mod simple;
 pub use simple::Simple;
 
@@ -225,7 +228,7 @@ mod conveniences;
 #[cfg(feature = "derive")]
 pub use dcbor_derive::{
     CBORBoundedDecodable, CBORBoundedEncodable, CBORCanonicalKey, CBORCddl, CBORCodable,
-    CBORDecodable, CBOREncodable,
+    CBORDecodable, CBOREncodable, CBORTryClone,
 };
 
 /// The same derive expansions serve the library's carriers and consumers.

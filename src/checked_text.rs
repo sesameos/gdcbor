@@ -149,6 +149,13 @@ impl<const N: usize> InlineText<N> {
     }
 }
 
+/// The value: its text is inline.
+impl<const N: usize> crate::TryClone for InlineText<N> {
+    fn try_clone(&self) -> core::result::Result<Self, crate::TryReserveError> {
+        Ok(self.clone())
+    }
+}
+
 impl<const N: usize> core::fmt::Debug for InlineText<N> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         core::fmt::Debug::fmt(self.as_str(), f)
