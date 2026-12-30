@@ -925,6 +925,49 @@ mod tests {
         ));
     }
 
+    /// An enum whose variants all hold nothing is viewed as itself, under its
+    /// construction's own refusals: a number no variant has, a payload where
+    /// none is declared, and another kind.
+    #[cfg(feature = "derive")]
+    #[test]
+    fn an_enum_without_payloads_is_viewed_by_value() {
+        #[derive(Debug, PartialEq, crate::CBORBoundedDecodable)]
+        #[repr(u8)]
+        enum Level {
+            #[cbor(n = 0)]
+            Low,
+            #[cbor(n = 7)]
+            High,
+        }
+        #[derive(crate::CBORBoundedDecodable)]
+        struct Reading {
+            #[cbor(n = 0)]
+            level: Level,
+        }
+        let mut parser = Limits::unlimited();
+        let mut a = Limits::unlimited();
+        for (wire, level) in [([0x00], Level::Low), ([0x07], Level::High)] {
+            let document = decode(&wire, 1, &mut parser).unwrap();
+            let viewed: Level = project::<Level, _>(document.root(), &mut a).unwrap();
+            assert_eq!(viewed, level);
+        }
+        let record = decode(&[0xa1, 0x00, 0x07], 2, &mut parser).unwrap();
+        let view = project::<Reading, _>(record.root(), &mut a).unwrap();
+        assert_eq!(view.level, Level::High);
+        for wire in [
+            &[0x01][..],
+            &[0x82, 0x00, 0x00],
+            &[0x81, 0x00],
+            &[0x61, b'a'],
+        ] {
+            let document = decode(wire, 2, &mut parser).unwrap();
+            assert!(
+                project::<Level, _>(document.root(), &mut a).is_err(),
+                "{wire:02x?}"
+            );
+        }
+    }
+
     /// A field is found among unknown keys on both sides of it, and one whose
     /// place in the canonical order holds another key, or that follows every
     /// unsigned key, is absent.

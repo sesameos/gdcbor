@@ -63,6 +63,10 @@ waiting caller holds itself.
 from. A router puts it in the field of its own envelope type and neither constructs nor encodes the
 message again.
 
+`Inspected::view` lends the message's fields, texts and byte strings pointing into the input. For a
+derived type `Name` it is the generated `NameView`; an enum whose variants all hold nothing is its
+own view, lent by value, and has none generated.
+
 `encoding::ByteSlice(&bytes)` encodes borrowed bytes as a CBOR byte string, for a transcript that is
 hashed or signed over stored bytes. A plain `&[u8]` is a sequence and encodes as an array.
 

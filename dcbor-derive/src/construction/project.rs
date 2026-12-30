@@ -3,7 +3,8 @@
 //! optional-field omission, closedness, discriminants and tag. A record or an
 //! enum gets a view type, `{Name}View`, beside it (rkyv's `Archived{Name}`,
 //! `rkyv_derive/src/archive/struct.rs:150–199`), each field its type's view;
-//! a newtype's view is its field's and a unit struct's is `()`.
+//! a newtype's view is its field's, a unit struct's is `()`, and an enum's
+//! whose variants all hold nothing is the enum itself.
 use super::super::*;
 
 /// The projection module's path in generated code.
@@ -201,6 +202,32 @@ pub(super) fn expand(schema: &Schema<'_>) -> TokenStream2 {
             quote!(<() as #p::Project>::rule()),
             quote!(<() as #p::Project>::view(#p::Checked::__part(__dcbor_node))),
         ),
+        // An enum without payloads is read by value, as a scalar is: a second
+        // type of the same variants would hold nothing more.
+        (Shape::Enum(variants), Data::Enum(_))
+            if variants
+                .iter()
+                .all(|variant| matches!(variant.kind, VariantKind::Unit)) =>
+        {
+            let discriminants: Vec<_> = variants.iter().map(|v| v.discriminant).collect();
+            let idents = variants.iter().map(|variant| &variant.ident);
+            let rules = static_array(
+                discriminants
+                    .iter()
+                    .map(|n| quote!(#p::Variant::new(#n, #p::Payload::Unit))),
+            );
+            (
+                quote!(),
+                quote!(#name #tg),
+                quote!(#p::Rule::Variants(#rules)),
+                quote! {
+                    match #p::__variant_of(__dcbor_node).0 {
+                        #(#discriminants => #name::#idents,)*
+                        _ => #p::__unchecked(),
+                    }
+                },
+            )
+        }
         (Shape::Enum(variants), Data::Enum(data)) => {
             let mut declarations = Vec::new();
             let mut rules = Vec::new();
