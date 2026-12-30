@@ -127,6 +127,10 @@ derive-depth-understated	tests/data/controls/derive-depth-understated.patch	nati
 # type's (construct.rs, TypedDecoder::new): a type that accepts no text
 # reaches construction with unproven text.
 typed-decode-profile-ignored	tests/data/controls/typed-decode-profile-ignored.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction_tests::the_typed_decode_runs_under_its_types_wire_profile	-	failed	the parse of a type without text admitted unproven text
+# An input its value does not keep left in the value's record at detachment
+# (construct.rs, `ConstructPhase::Detach`): a value decoded from a lent frame
+# would hold the frame's record past publication.
+lent-input-kept	tests/data/controls/lent-input-kept.patch	native	nightly	dcbor	all	fast	lib	bounded::decode::construction::construct::released::detaching_retires_an_input_the_value_does_not_keep	-	failed	the value's record alone
 # The accounting core's axioms (policy.rs, `Authority`), one plant each: a
 # running turn admitting past the lifetime allowance; the lifetime total
 # committed before the plan's checks, so a refused unit commits; the turn's

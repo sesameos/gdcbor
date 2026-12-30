@@ -4,7 +4,8 @@
 //! The constructed value is built in its final stable record. After it is
 //! complete the document's input handle moves into the record without copying
 //! (identity and signature checks keep the original bytes), and the document's
-//! record, holding only its arena, is retired to the scope queue.
+//! record, holding only its arena, is retired to the scope queue. An input the
+//! value does not keep ([`DecodeInput::KEPT`]) is retired there too.
 use core::mem::MaybeUninit;
 use core::ptr::addr_of_mut;
 
@@ -604,8 +605,10 @@ where
                 DETACH.admit(a)?;
                 let document = document.take().ok_or(BoundedError::PlanMismatch)?;
                 // The input moves without copying; the document's arena and
-                // parser record is retired to the scope queue.
-                *input = Some(document.into_input());
+                // parser record is retired to the scope queue. An input the
+                // value does not keep is retired there with it, unread from
+                // here on.
+                *input = I::KEPT.then_some(document.into_input());
                 *phase = ConstructPhase::Publish;
             }
             ConstructPhase::Publish => {
@@ -676,8 +679,9 @@ where
     }
 }
 
-/// A published typed value with its original input. Moving the handle never
-/// moves the value; dropping it queues the record for scope cleanup.
+/// A published typed value, with its original input where it keeps one
+/// ([`DecodeInput::KEPT`]). Moving the handle never moves the value; dropping
+/// it queues the record for scope cleanup.
 pub struct TypedValue<'s, I: DecodeInput<A>, T: InPlace<A>, A: Allocator> {
     record: OwnedInitialized<'s, Constructed<'s, I, T, A>, A>,
 }
@@ -697,12 +701,25 @@ impl<'s, I: DecodeInput<A>, T: InPlace<A>, A: Allocator> TypedValue<'s, I, T, A>
         unsafe { self.record.value().value.assume_init_ref() }
     }
 
-    /// The original input the value was decoded from.
+    /// The original input the value was decoded from. An input the value does
+    /// not keep ([`DecodeInput::KEPT`]) has none to lend: asking for it does
+    /// not compile.
     pub fn input(&self) -> &I {
-        match self.record.value().custody.input.as_ref() {
-            Some(input) => input.value(),
+        const { assert!(I::KEPT, "this value does not keep its input") };
+        match self.kept_input() {
+            Some(input) => input,
             None => unreachable!("a published value retains its input"),
         }
+    }
+
+    /// The input, where the value keeps it.
+    pub(crate) fn kept_input(&self) -> Option<&I> {
+        self.record
+            .value()
+            .custody
+            .input
+            .as_ref()
+            .map(OwnedInitialized::value)
     }
 
     /// The original input bytes the value was decoded from. Identity and
@@ -1282,25 +1299,107 @@ where
 /// input observed.
 #[cfg(all(test, feature = "std"))]
 mod released {
-    use super::super::cuts::{completed, every_cut, scope};
+    use super::super::cuts::{completed, every_cut, scope, shut_down, until_done};
+    use super::super::input::Borrowed;
+    use super::super::reclamation::DecodeOwner;
     use super::*;
     use crate::ByteString;
     use crate::bounded::Limits;
     use crate::bounded::decode::Options;
 
+    /// The text "first", canonical, outliving every scope that reads it.
+    static TEXT: [u8; 6] = [0x65, b'f', b'i', b'r', b's', b't'];
+
+    type Lent = Borrowed<'static, false>;
+
+    fn copied(
+        owner: &DecodeOwner<'static, Limits>,
+        a: &mut Limits,
+    ) -> OwnedInitialized<'static, ByteString, Limits> {
+        completed(owner.copy_input(&TEXT), a)
+    }
+
+    fn lent(
+        owner: &DecodeOwner<'static, Limits>,
+        a: &mut Limits,
+    ) -> OwnedInitialized<'static, Lent, Limits> {
+        // SAFETY: a static is borrowed for good.
+        completed(unsafe { owner.lend_input(&TEXT) }, a)
+    }
+
     #[test]
     fn a_construction_records_cleanup_releases_every_capability_and_admits_nothing_after_done() {
-        // The text "first", canonical.
-        const TEXT: [u8; 6] = [0x65, b'f', b'i', b'r', b's', b't'];
+        every_input("a construction record", copied);
+        every_input("a construction record over a lent input", lent);
+    }
+
+    /// Once its value is built a construction holds the input the value
+    /// keeps, and none of one it does not: that one's record is in the
+    /// scope's queue, released before the value is published.
+    #[test]
+    fn detaching_retires_an_input_the_value_does_not_keep() {
+        assert_eq!(
+            detached(copied),
+            (true, 2),
+            "the value's record, the input's"
+        );
+        assert_eq!(detached(lent), (false, 1), "the value's record alone");
+    }
+
+    /// Whether a construction just detached holds its input, and the records
+    /// outstanding once the scope's queue is drained.
+    fn detached<I: DecodeInput<Limits> + 'static>(
+        acquire: fn(
+            &DecodeOwner<'static, Limits>,
+            &mut Limits,
+        ) -> OwnedInitialized<'static, I, Limits>,
+    ) -> (bool, usize) {
+        let mut a = Limits::unlimited();
+        let owner = scope(&mut a);
+        let input = acquire(&owner, &mut a);
+        let document = completed(
+            DocumentDecoder::parse(input, Options::normalizing(8)),
+            &mut a,
+        );
+        let mut construction = Construction::<'static, I, String, Limits>::construct(document);
+        until_done("to its detachment", || {
+            if construction.position().detail.phase == Some(ConstructPhase::Publish) {
+                return Reclaimed::Done;
+            }
+            assert!(matches!(construction.step(&mut a).unwrap(), Step::Progress));
+            Reclaimed::Progress
+        });
+        let held = construction.position().detail.input.is_some();
+        until_done("the scope's queue", || match owner.step(&mut a).unwrap() {
+            Reclaimed::Progress => Reclaimed::Progress,
+            Reclaimed::Waiting | Reclaimed::Done => Reclaimed::Done,
+        });
+        let outstanding = owner.outstanding();
+        let value = completed(construction, &mut a);
+        assert_eq!(value.value(), "first");
+        assert_eq!(value.kept_input().is_some(), held);
+        drop(value);
+        shut_down(owner, &mut a, "a detached construction");
+        assert_eq!(a.live_bytes(), 0);
+        (held, outstanding)
+    }
+
+    fn every_input<I: DecodeInput<Limits> + 'static>(
+        what: &str,
+        acquire: fn(
+            &DecodeOwner<'static, Limits>,
+            &mut Limits,
+        ) -> OwnedInitialized<'static, I, Limits>,
+    ) {
         every_cut(
-            "a construction record",
+            what,
             |a| {
                 let owner = scope(a);
-                let input = completed(owner.copy_input(&TEXT), a);
+                let input = acquire(&owner, a);
                 let document = completed(DocumentDecoder::parse(input, Options::normalizing(8)), a);
                 (
                     owner,
-                    Construct::<'static, ByteString, String, Limits> {
+                    Construct::<'static, I, String, Limits> {
                         document: Some(document),
                         marker: core::marker::PhantomData,
                     },

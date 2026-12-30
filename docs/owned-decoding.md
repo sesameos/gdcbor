@@ -134,6 +134,11 @@ record, holding only its arena, is retired. `TypedValue::value` borrows the valu
 original input it was decoded from: identity and signature checks run over these, never over a
 re-encoding, which may differ when decoding skipped unknown fields.
 
+An input declares whether a value keeps it (`DecodeInput::KEPT`, true unless stated). One that is not
+kept is retired with the document's record as soon as the value is built, before it is published, and
+asking such a value for its input does not compile. `Serialization::decode_detached` lends the
+caller's frame this way: nothing is copied, and the value outlives the frame and holds none of it.
+
 An `OwnedPrepared` plan holds its source value until it is retired. `into_writer` emits the plan in
 chunks borrowed from it (`OwnedEmitStep`: `Progress`, `Chunk`, `Complete`, then `Finished`);
 emission allocates nothing.

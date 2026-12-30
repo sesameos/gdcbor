@@ -1,5 +1,6 @@
 //! Consumer serialization ownership over the existing codec and accounting core.
 
+use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
 use super::{Cancellation, Ceilings, GovernedPermit, LimitRefusal, OperationBudget};
@@ -90,8 +91,37 @@ pub type Decoded<T, P = T> = Retained<'static, ByteString, T, P>;
 /// ```
 pub type BorrowedDecoded<'input, T, P = T> = Retained<'input, Borrowed<'input>, T, P>;
 
-/// The input record and its constructed value share one cleanup owner, which
-/// lends `P`: the value, or the part of it chosen by [`Self::try_map`].
+/// A governed result holding its value alone: it was built from the caller's
+/// frame without copying it, and outlives the frame because it keeps none of
+/// it. A secret decoded this way is in its own storage and nowhere else the
+/// codec holds.
+///
+/// ```
+/// use dcbor::bounded::{Ceilings, governance::Governor};
+/// let mut scope = Governor::new(Ceilings::UNLIMITED).serialization(Ceilings::UNLIMITED);
+/// let value = {
+///     let frame = vec![0x82, 1, 2];
+///     scope.decode_detached::<Vec<u64>>(&frame).unwrap()
+/// };
+/// assert_eq!(value.value(), &[1, 2]);
+/// ```
+///
+/// So it has no input to lend:
+///
+/// ```compile_fail,E0080
+/// use dcbor::bounded::{Ceilings, governance::Governor};
+/// let mut scope = Governor::new(Ceilings::UNLIMITED).serialization(Ceilings::UNLIMITED);
+/// let value = scope.decode_detached::<u64>(&[0]).unwrap();
+/// assert_eq!(value.encoded(), [0]);
+/// ```
+pub type DetachedDecoded<T, P = T> = Retained<'static, Lent, T, P>;
+
+/// The caller's frame, lent to one decode.
+type Lent = Borrowed<'static, false>;
+
+/// The constructed value and the input record it keeps, where it keeps one,
+/// share one cleanup owner, which lends `P`: the value, or the part of it
+/// chosen by [`Self::try_map`].
 pub struct Retained<'s, I: DecodeInput<OperationBudget>, T: Decodable, P: ?Sized = T> {
     /// Into the value `inner` owns, or into static data.
     part: NonNull<P>,
@@ -188,7 +218,8 @@ impl<'s, I: DecodeInput<OperationBudget>, T: Decodable, P: ?Sized> Retained<'s, 
     }
 
     /// The exact validated input of the whole value, for forwarding or
-    /// commitment verification.
+    /// commitment verification. A detached value ([`DetachedDecoded`]) keeps
+    /// none, and asking it does not compile.
     pub fn encoded(&self) -> &[u8] {
         self.inner.bytes()
     }
@@ -198,9 +229,11 @@ impl<I: DecodeInput<OperationBudget>, T: Decodable, P: ?Sized> core::fmt::Debug
     for Retained<'_, I, T, P>
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Decoded")
-            .field("len", &self.encoded().len())
-            .finish_non_exhaustive()
+        let mut debug = f.debug_struct("Decoded");
+        if let Some(input) = self.inner.kept_input() {
+            debug.field("len", &input.bytes().len());
+        }
+        debug.finish_non_exhaustive()
     }
 }
 
@@ -297,16 +330,43 @@ pub struct Usage {
 /// scopes of its governor may run concurrently.
 pub struct Serialization {
     budget: OperationBudget,
+    /// The turns one `resume` of an operation of this scope takes at most.
+    slice: NonZeroU32,
 }
 
 impl Serialization {
     pub(super) fn new(mut budget: OperationBudget) -> Self {
         budget.unscheduled();
         budget.contention = super::Contention::Wait;
-        Self { budget }
+        Self {
+            budget,
+            slice: NonZeroU32::MIN,
+        }
     }
 
-    /// Begin one resumed step: a fresh scheduler quantum, contention
+    /// Set how many scheduler turns one `resume` of this scope's operations
+    /// takes at most before it returns [`Progress::Advanced`]; one until set.
+    /// Each turn is granted the fixed quantum (three values and 64 bytes)
+    /// afresh, so a slice of `turns` bounds the work between two yields of a
+    /// task at `turns` quanta: large enough to pay for the task's wakeup, small
+    /// enough to leave its worker to others. It grants no lifetime authority,
+    /// and does not apply to a call that is never resumed ([`Self::encode`],
+    /// [`Self::decode`]).
+    ///
+    /// ```
+    /// use core::num::NonZeroU32;
+    /// use dcbor::bounded::Ceilings;
+    /// use dcbor::bounded::governance::{Governor, Progress};
+    /// let mut scope = Governor::new(Ceilings::UNLIMITED).serialization(Ceilings::UNLIMITED);
+    /// scope.slice(NonZeroU32::new(1 << 10).unwrap());
+    /// let mut encoding = scope.start_encode(&7u64);
+    /// assert!(matches!(encoding.resume(), Ok(Progress::Complete(_))));
+    /// ```
+    pub fn slice(&mut self, turns: NonZeroU32) {
+        self.slice = turns;
+    }
+
+    /// Begin one turn of a resumed operation: a fresh quantum, contention
     /// returned to the caller rather than waited on.
     fn scheduled(&mut self) {
         self.budget.contention = super::Contention::Suspend;
@@ -413,6 +473,36 @@ impl Serialization {
         Decoder::new(self, input)
     }
 
+    /// Decode directly from a caller-held frame into a value that keeps none
+    /// of it: no input copy is made, and the borrow ends with this call.
+    ///
+    /// # Errors
+    /// Same refusal and cleanup contract as [`Self::decode`].
+    pub fn decode_detached<T: Decodable>(
+        &mut self,
+        input: &[u8],
+    ) -> Result<DetachedDecoded<T>, DecodeError<LimitRefusal>> {
+        self.start_decode_detached(input).finish()
+    }
+
+    /// Begin a resumable [`Self::decode_detached`]. The frame stays borrowed
+    /// by the handle, not by its result:
+    ///
+    /// ```compile_fail,E0502
+    /// use dcbor::bounded::{Ceilings, governance::Governor};
+    /// let mut scope = Governor::new(Ceilings::UNLIMITED).serialization(Ceilings::UNLIMITED);
+    /// let mut frame = vec![0];
+    /// let mut decoding = scope.start_decode_detached::<u64>(&frame);
+    /// frame.clear();
+    /// let _ = decoding.resume();
+    /// ```
+    pub fn start_decode_detached<'scope, 'input, T: Decodable>(
+        &'scope mut self,
+        input: &'input [u8],
+    ) -> DetachedDecoding<'scope, 'input, T> {
+        Decoder::new(self, input)
+    }
+
     /// Begin decoding without acquiring storage or inspecting the input.
     ///
     /// The continuation exclusively borrows this authority until it is dropped.
@@ -501,9 +591,13 @@ impl Serialization {
 #[derive(Debug)]
 #[must_use]
 pub enum Progress<T> {
-    /// A unit completed; call `resume` to advance the retained operation.
+    /// The scope's slice ([`Serialization::slice`]) is spent with the
+    /// operation still running; call `resume` to go on.
     Advanced,
-    /// Admission refused; the operation and its pending admission are retained.
+    /// Admission refused for a reason outside this operation: another holds
+    /// the group's admission, or its storage. The operation and its pending
+    /// admission are retained. A spent turn is not one: it is
+    /// [`Self::Advanced`].
     Suspended(LimitRefusal),
     /// The complete result, published exactly once.
     Complete(T),
@@ -515,6 +609,26 @@ pub enum Progress<T> {
     Finished,
 }
 
+/// Run one slice of a retained operation, `turn` taking each of its turns:
+/// the one loop of every handle's `resume`. An admission the turn's quantum
+/// no longer covers ends that turn alone, and the slice's next turn, or the
+/// next slice, admits it: a unit wider than a whole quantum is refused for
+/// good instead ([`LimitRefusal::QuantumTooSmall`]), so a fresh turn always
+/// advances. Every other refusal is the caller's at once, never tried again
+/// here.
+fn run_slice<T, E>(
+    slice: NonZeroU32,
+    mut turn: impl FnMut() -> Result<Progress<T>, E>,
+) -> Result<Progress<T>, E> {
+    for _ in 0..slice.get() {
+        match turn()? {
+            Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+            reached => return Ok(reached),
+        }
+    }
+    Ok(Progress::Advanced)
+}
+
 // Only the acquisition and its bound differ. Copied inputs have a static
 // record lifetime; borrowed records cannot outlive the source slice.
 pub trait Source<'input, 's>: DecodeInput<OperationBudget> + Sized + 's {
@@ -523,14 +637,20 @@ pub trait Source<'input, 's>: DecodeInput<OperationBudget> + Sized + 's {
             Output = OwnedInitialized<'s, Self, OperationBudget>,
             Error = BoundedError<LimitRefusal>,
         >;
-    fn acquire(owner: &DecodeOwner<'s, OperationBudget>, input: &'input [u8]) -> Self::Acquisition;
+    /// # Safety
+    /// `input` stays borrowed until the acquisition and everything decoded
+    /// from its output has published, been cleaned up or been forgotten.
+    unsafe fn acquire(
+        owner: &DecodeOwner<'s, OperationBudget>,
+        input: &'input [u8],
+    ) -> Self::Acquisition;
     fn bound<T: Decodable>(len: u64) -> Result<ResourceBound, BoundedError<LimitRefusal>>;
 }
 
 impl<'input> Source<'input, 'static> for ByteString {
     type Acquisition = InputAcquisition<'input, 'static, OperationBudget>;
 
-    fn acquire(
+    unsafe fn acquire(
         owner: &DecodeOwner<'static, OperationBudget>,
         input: &'input [u8],
     ) -> Self::Acquisition {
@@ -545,13 +665,31 @@ impl<'input> Source<'input, 'static> for ByteString {
 impl<'input> Source<'input, 'input> for Borrowed<'input> {
     type Acquisition = InputBorrow<'input, OperationBudget>;
 
-    fn acquire(
+    unsafe fn acquire(
         owner: &DecodeOwner<'input, OperationBudget>,
         input: &'input [u8],
     ) -> Self::Acquisition {
         owner.borrow_input(input)
     }
 
+    fn bound<T: Decodable>(len: u64) -> Result<ResourceBound, BoundedError<LimitRefusal>> {
+        decode::decode_borrowed_bound::<T, OperationBudget, _>(len)
+    }
+}
+
+impl<'input> Source<'input, 'static> for Lent {
+    type Acquisition = InputBorrow<'static, OperationBudget, false>;
+
+    unsafe fn acquire(
+        owner: &DecodeOwner<'static, OperationBudget>,
+        input: &'input [u8],
+    ) -> Self::Acquisition {
+        // SAFETY: the caller's obligation, passed on whole.
+        unsafe { owner.lend_input(input) }
+    }
+
+    /// A borrow's own records, one of them retired before publication
+    /// instead of with the value.
     fn bound<T: Decodable>(len: u64) -> Result<ResourceBound, BoundedError<LimitRefusal>> {
         decode::decode_borrowed_bound::<T, OperationBudget, _>(len)
     }
@@ -619,7 +757,11 @@ pub type Decoding<'scope, 'input, T> = Decoder<'scope, 'input, 'static, ByteStri
 /// A continuation that retains a borrow through construction and publication.
 pub type BorrowedDecoding<'scope, 'input, T> = Decoder<'scope, 'input, 'input, Borrowed<'input>, T>;
 
-/// The shared continuation for owned and borrowed acquisition.
+/// A continuation that borrows its frame through construction and publishes
+/// a value that keeps none of it.
+pub type DetachedDecoding<'scope, 'input, T> = Decoder<'scope, 'input, 'static, Lent, T>;
+
+/// The shared continuation for copied, borrowed and lent acquisition.
 #[must_use]
 pub struct Decoder<'scope, 'input, 's, I: Source<'input, 's>, T: Decodable> {
     // Records retire before the owner is released, including on unwinding.
@@ -668,9 +810,9 @@ impl<'scope, 'input, 's, I: Source<'input, 's>, T: Decodable> Decoder<'scope, 'i
         }
     }
 
-    /// Advance one engine step under a fresh, fixed scheduler quantum.
+    /// Advance by one slice of the scope ([`Serialization::slice`]).
     ///
-    /// A new quantum never changes lifetime authority. Admission contention
+    /// A slice never changes lifetime authority. Admission contention
     /// returns immediately with the same continuation retained.
     ///
     /// # Errors
@@ -678,6 +820,11 @@ impl<'scope, 'input, 's, I: Source<'input, 's>, T: Decodable> Decoder<'scope, 'i
     /// Invalid input or an engine failure irreversibly enters cleanup. Subsequent
     /// calls drain cleanup and cannot restart construction or publish a value.
     pub fn resume(&mut self) -> Result<Progress<Retained<'s, I, T>>, DecodeError<LimitRefusal>> {
+        run_slice(self.serialization.slice, || self.turn())
+    }
+
+    /// One engine step under a fresh quantum.
+    fn turn(&mut self) -> Result<Progress<Retained<'s, I, T>>, DecodeError<LimitRefusal>> {
         if matches!(self.stage, DecodeStage::Finished) {
             return Ok(Progress::Finished);
         }
@@ -722,7 +869,16 @@ impl<'scope, 'input, 's, I: Source<'input, 's>, T: Decodable> Decoder<'scope, 'i
         match &mut self.stage {
             DecodeStage::Initialize(input) => {
                 self.owner.initialize_step(budget)?;
-                self.stage = DecodeStage::Acquire(I::acquire(&self.owner, input));
+                // SAFETY: this decoder's type holds `'input`, and its `Drop`
+                // uses it, so the input stays borrowed until the decoder is
+                // dropped or forgotten. Everything read from the input is in
+                // its stage and its owner's records until then, but for the
+                // published value, which leaves once the owner's queue is
+                // drained (`DecodeStage::Publish`): a kept input is owned by
+                // it or borrowed for `'s`, and one that is not kept was
+                // retired in that queue.
+                let acquisition = unsafe { I::acquire(&self.owner, input) };
+                self.stage = DecodeStage::Acquire(acquisition);
             }
             DecodeStage::Acquire(acquisition) => match acquisition.step(budget)? {
                 Step::Progress => {}
@@ -822,7 +978,7 @@ impl<'input, T: Project + InPlace<OperationBudget>> Inspecting<'_, 'input, T> {
         }
     }
 
-    /// Advance one engine step under a fresh, fixed scheduler quantum.
+    /// Advance by one slice of the scope ([`Serialization::slice`]).
     ///
     /// # Errors
     ///
@@ -830,6 +986,11 @@ impl<'input, T: Project + InPlace<OperationBudget>> Inspecting<'_, 'input, T> {
     /// later calls drain. A retryable refusal suspends with everything
     /// admitted kept.
     pub fn resume(&mut self) -> Result<Progress<Inspected<'input, T>>, DecodeError<LimitRefusal>> {
+        run_slice(self.serialization.slice, || self.turn())
+    }
+
+    /// One engine step under a fresh quantum.
+    fn turn(&mut self) -> Result<Progress<Inspected<'input, T>>, DecodeError<LimitRefusal>> {
         if matches!(self.stage, InspectStage::Finished) {
             return Ok(Progress::Finished);
         }
@@ -1056,13 +1217,22 @@ impl<'scope> Preparing<'scope, '_> {
         }
     }
 
-    /// Advance one engine step under a fresh, fixed scheduler quantum.
+    /// Advance by one slice of the scope ([`Serialization::slice`]).
     ///
     /// # Errors
     ///
     /// An engine error or terminal policy refusal permanently enters cleanup.
     /// Retryable refusals suspend with everything admitted kept.
     pub fn resume(&mut self) -> Result<Progress<Plan<'scope>>, BoundedError<LimitRefusal>> {
+        // Its plan took the scope: nothing is left to run.
+        let Some(serialization) = &self.serialization else {
+            return Ok(Progress::Finished);
+        };
+        run_slice(serialization.slice, || self.turn())
+    }
+
+    /// One engine step under a fresh quantum.
+    fn turn(&mut self) -> Result<Progress<Plan<'scope>>, BoundedError<LimitRefusal>> {
         let Some(serialization) = &mut self.serialization else {
             return Ok(Progress::Finished);
         };
@@ -1161,7 +1331,7 @@ impl Writing<'_, '_> {
         }
     }
 
-    /// Advance one engine step under a fresh, fixed scheduler quantum.
+    /// Advance by one slice of the scope ([`Serialization::slice`]).
     ///
     /// # Errors
     ///
@@ -1169,6 +1339,11 @@ impl Writing<'_, '_> {
     /// refusal permanently enters cleanup. Retryable refusals suspend with
     /// the bytes written kept.
     pub fn resume(&mut self) -> Result<Progress<()>, BoundedError<LimitRefusal>> {
+        run_slice(self.serialization.slice, || self.turn())
+    }
+
+    /// One engine step under a fresh quantum.
+    fn turn(&mut self) -> Result<Progress<()>, BoundedError<LimitRefusal>> {
         if matches!(self.stage, WriteStage::Finished) {
             return Ok(Progress::Finished);
         }
@@ -1275,13 +1450,18 @@ impl Encoding<'_, '_> {
         }
     }
 
-    /// Advance one engine step under the fixed scheduler quantum.
+    /// Advance by one slice of the scope ([`Serialization::slice`]).
     ///
     /// # Errors
     ///
     /// An engine error or terminal policy refusal permanently enters cleanup.
     /// Retryable refusals retain the exact pending operation and its authority.
     pub fn resume(&mut self) -> Result<Progress<Encoded>, BoundedError<LimitRefusal>> {
+        run_slice(self.serialization.slice, || self.turn())
+    }
+
+    /// One engine step under a fresh quantum.
+    fn turn(&mut self) -> Result<Progress<Encoded>, BoundedError<LimitRefusal>> {
         if matches!(self.stage, EncodeStage::Finished) {
             return Ok(Progress::Finished);
         }
@@ -1337,5 +1517,221 @@ impl Encoding<'_, '_> {
 impl Drop for Encoding<'_, '_> {
     fn drop(&mut self) {
         self.serialization.unscheduled();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate alloc;
+    use super::*;
+    use crate::bounded::governance::Governor;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    const SEVEN: NonZeroU32 = NonZeroU32::new(7).unwrap();
+
+    /// The calls of `next` until its result.
+    fn finish<T, E: core::fmt::Debug>(
+        mut next: impl FnMut() -> Result<Progress<T>, E>,
+    ) -> (u32, T) {
+        let mut calls = 0;
+        loop {
+            calls += 1;
+            match next().unwrap() {
+                Progress::Advanced => {}
+                Progress::Complete(value) => return (calls, value),
+                _ => panic!("an unlimited operation stopped"),
+            }
+        }
+    }
+
+    /// What one scope resuming by `slice` did with `source`: the calls each
+    /// of its five operations took, its bytes, and the work of them all.
+    fn resumed(source: &Vec<u64>, slice: Option<NonZeroU32>) -> ([u32; 5], Vec<u8>, WriteWork) {
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        if let Some(slice) = slice {
+            scope.slice(slice);
+        }
+        let mut encoding = scope.start_encode(source);
+        let (encodes, encoded) = finish(|| encoding.resume());
+        drop(encoding);
+        let wire = encoded.as_ref().to_vec();
+
+        let mut decoding = scope.start_decode::<Vec<u64>>(&wire);
+        let (decodes, decoded) = finish(|| decoding.resume());
+        drop(decoding);
+        assert_eq!(decoded.value(), source);
+
+        let mut inspecting = scope.start_inspect::<Vec<u64>>(&wire);
+        let (inspects, inspected) = finish(|| inspecting.resume());
+        drop(inspecting);
+        assert_eq!(inspected.encoded(), wire);
+
+        let mut written = alloc::vec![0; wire.len()];
+        let mut preparing = scope.start_prepare(source);
+        let (prepares, plan) = finish(|| preparing.resume());
+        assert!(matches!(preparing.resume(), Ok(Progress::Finished)));
+        drop(preparing);
+        let mut writing = plan.start_write(&mut written);
+        let (writes, ()) = finish(|| writing.resume());
+        drop(writing);
+        assert_eq!(written, wire);
+
+        drop((encoded, decoded, inspected));
+        let calls = [encodes, decodes, inspects, prepares, writes];
+        (calls, wire, scope.usage().work)
+    }
+
+    /// A scope resuming by a slice of seven turns returns to its caller a
+    /// seventh as often, rounded up, in every operation it has, with the
+    /// results and the admitted work of a scope resuming a turn at a time,
+    /// which is what a scope does until it is told otherwise.
+    #[test]
+    fn a_slice_changes_how_often_an_operation_yields_and_nothing_else() {
+        let source: Vec<u64> = (0..200).collect();
+        let (turns, wire, work) = resumed(&source, None);
+        assert_eq!(
+            resumed(&source, Some(NonZeroU32::MIN)),
+            (turns, wire.clone(), work)
+        );
+        assert!(turns.iter().any(|turns| *turns > SEVEN.get()));
+        assert_eq!(
+            resumed(&source, Some(SEVEN)),
+            (turns.map(|turns| turns.div_ceil(SEVEN.get())), wire, work)
+        );
+    }
+
+    /// `["a" of 4000 bytes, "b"]`: a frame far longer than any record.
+    fn long_frame() -> Vec<u8> {
+        let mut frame = Vec::from([0x82, 0x79, 0x0F, 0xA0]);
+        frame.resize(4 + 4000, b'a');
+        frame.extend([0x61, b'b']);
+        frame
+    }
+
+    /// A detached value reads whole after its frame is gone, lends a part as
+    /// any other, and holds less than a value that keeps a copy of the frame
+    /// by at least that copy. Its release returns every byte.
+    #[test]
+    fn a_detached_value_outlives_its_frame_and_holds_none_of_it() {
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        let frame = long_frame();
+        let kept = scope.decode::<Vec<String>>(&frame).unwrap();
+        let keeping = governor.live_bytes();
+        drop(kept);
+        assert_eq!(governor.live_bytes(), 0);
+
+        let detached = scope.decode_detached::<Vec<String>>(&frame).unwrap();
+        let length = u64::try_from(frame.len()).unwrap();
+        drop(frame);
+        assert!(governor.live_bytes() + length <= keeping);
+        assert_eq!(detached.value()[0], "a".repeat(4000));
+        assert_eq!(alloc::format!("{detached:?}"), "Decoded { .. }");
+        let last = detached.try_map(|texts| texts.last()).unwrap();
+        assert_eq!(last.value(), "b");
+        drop(last);
+        assert_eq!(governor.live_bytes(), 0);
+    }
+
+    /// Stopped after any number of steps, by a drop or by a cancellation
+    /// drained to its end, a detached decode leaves nothing held, and the
+    /// frame is the caller's again at once.
+    #[test]
+    fn a_detached_decode_stopped_at_any_step_releases_its_frame() {
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        for cancelled in [false, true] {
+            for steps in 0.. {
+                let mut frame = Vec::from([0x82, 0x62, b'a', b'b', 0x61, b'c']);
+                let mut scope = governor.serialization(Ceilings::UNLIMITED);
+                let mut decoding = scope.start_decode_detached::<Vec<String>>(&frame);
+                let mut published = None;
+                for _ in 0..steps {
+                    match decoding.resume().unwrap() {
+                        Progress::Advanced => {}
+                        Progress::Complete(value) => {
+                            published = Some(value);
+                            break;
+                        }
+                        _ => panic!("an unlimited operation stopped"),
+                    }
+                }
+                if cancelled && published.is_none() {
+                    decoding.cancel();
+                    while !matches!(decoding.resume().unwrap(), Progress::Cancelled) {}
+                }
+                drop(decoding);
+                frame.fill(0);
+                if let Some(value) = published {
+                    assert_eq!(value.value(), &["ab", "c"]);
+                    drop(value);
+                    assert_eq!(governor.live_bytes(), 0);
+                    break;
+                }
+                assert_eq!(governor.live_bytes(), 0, "stopped after {steps} steps");
+            }
+        }
+    }
+
+    /// Input it refuses is refused as every other decode refuses it, with
+    /// nothing held.
+    #[test]
+    fn a_detached_decode_refuses_what_a_copying_one_does() {
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        for invalid in [
+            &[][..],
+            &[0x82, 0x61, b'a'],
+            &[0x81, 0x61, b'a', 0],
+            &[0x82, 0x61, b'a', 0x07],
+        ] {
+            let copying = scope.decode::<Vec<String>>(invalid).unwrap_err();
+            let detached = scope.decode_detached::<Vec<String>>(invalid).unwrap_err();
+            assert_eq!(
+                alloc::format!("{detached:?}"),
+                alloc::format!("{copying:?}")
+            );
+            assert_eq!(governor.live_bytes(), 0);
+        }
+    }
+
+    /// A refusal ends the call it is met in, however many turns are left,
+    /// and the operation goes on from it. A spent turn is no such refusal:
+    /// the slice goes on to its next turn, and ends as any slice does when
+    /// it has none.
+    #[test]
+    fn a_slice_ends_at_a_refusal_and_not_at_a_spent_turn() {
+        let two = NonZeroU32::new(2).unwrap();
+        let mut script = [
+            (SEVEN, Ok(Progress::Advanced)),
+            (SEVEN, Ok(Progress::Suspended(LimitRefusal::Turn))),
+            (SEVEN, Ok(Progress::Suspended(LimitRefusal::Contended))),
+            (SEVEN, Ok(Progress::Suspended(LimitRefusal::Storage))),
+            (SEVEN, Ok(Progress::Advanced)),
+            (SEVEN, Err("terminal")),
+            (two, Ok(Progress::Advanced)),
+            (two, Ok(Progress::Suspended(LimitRefusal::Turn))),
+            (NonZeroU32::MIN, Ok(Progress::Suspended(LimitRefusal::Turn))),
+            (NonZeroU32::MIN, Ok(Progress::Complete(9))),
+        ]
+        .into_iter()
+        .peekable();
+        let mut next = || {
+            let slice = script.peek().unwrap().0;
+            run_slice(slice, || script.next().unwrap().1)
+        };
+        assert!(matches!(
+            next(),
+            Ok(Progress::Suspended(LimitRefusal::Contended))
+        ));
+        assert!(matches!(
+            next(),
+            Ok(Progress::Suspended(LimitRefusal::Storage))
+        ));
+        assert_eq!(next().unwrap_err(), "terminal");
+        assert!(matches!(next(), Ok(Progress::Advanced)));
+        assert!(matches!(next(), Ok(Progress::Advanced)));
+        assert!(matches!(next(), Ok(Progress::Complete(9))));
     }
 }

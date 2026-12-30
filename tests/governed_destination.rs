@@ -2,7 +2,7 @@
 
 use dcbor::ByteString;
 use dcbor::bounded::governance::{Governor, Progress};
-use dcbor::bounded::{BoundedError, Ceilings, LimitRefusal};
+use dcbor::bounded::{BoundedError, Ceilings};
 
 #[test]
 fn exact_destination_consumes_one_plan_under_the_original_scope() {
@@ -66,7 +66,7 @@ fn a_resumed_preparation_and_write_match_the_one_call_form() {
         threads.spawn(move || {
             let plan = loop {
                 match preparing.resume().unwrap() {
-                    Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                    Progress::Advanced => {}
                     Progress::Complete(plan) => break plan,
                     outcome => panic!("unexpected preparation outcome: {outcome:?}"),
                 }
@@ -76,7 +76,7 @@ fn a_resumed_preparation_and_write_match_the_one_call_form() {
             let mut writing = plan.start_write(output);
             loop {
                 match writing.resume().unwrap() {
-                    Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                    Progress::Advanced => {}
                     Progress::Complete(()) => break,
                     outcome => panic!("unexpected write outcome: {outcome:?}"),
                 }
@@ -142,7 +142,8 @@ fn a_preparation_or_write_stopped_at_any_step_releases_the_plan() {
 #[test]
 fn a_consumer_can_hold_every_resumable_operation() {
     use dcbor::bounded::governance::{
-        BorrowedDecoding, Decoding, Encoding, Inspecting, Plan, Preparing, Writing,
+        BorrowedDecoding, Decoding, DetachedDecoding, Encoding, Inspecting, Plan, Preparing,
+        Writing,
     };
     let group = Governor::new(Ceilings::UNLIMITED);
     let mut scope = group.serialization(Ceilings::UNLIMITED);
@@ -150,6 +151,9 @@ fn a_consumer_can_hold_every_resumable_operation() {
     assert!(decoding.resume().is_ok());
     drop(decoding);
     let mut decoding: BorrowedDecoding<'_, '_, u64> = scope.start_decode_borrowed(&[7]);
+    assert!(decoding.resume().is_ok());
+    drop(decoding);
+    let mut decoding: DetachedDecoding<'_, '_, u64> = scope.start_decode_detached(&[7]);
     assert!(decoding.resume().is_ok());
     drop(decoding);
     let mut inspecting: Inspecting<'_, '_, u64> = scope.start_inspect(&[7]);

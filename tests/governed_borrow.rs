@@ -132,7 +132,7 @@ fn a_borrowed_operation_suspended_for_group_capacity_resumes_the_same_admission(
     let mut operation = scope.start_decode_borrowed::<FixedBytes<130>>(&input);
     for _ in steps(&input) {
         match operation.resume().unwrap() {
-            Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+            Progress::Advanced => {}
             Progress::Suspended(LimitRefusal::Storage) => {
                 let waiting = operation.usage();
                 assert!(matches!(
@@ -143,7 +143,7 @@ fn a_borrowed_operation_suspended_for_group_capacity_resumes_the_same_admission(
                 drop(held);
                 for _ in steps(&input) {
                     match operation.resume().unwrap() {
-                        Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                        Progress::Advanced => {}
                         Progress::Complete(value) => {
                             assert!(std::ptr::eq(value.encoded(), input.as_slice()));
                             assert_eq!(operation.usage(), single);
@@ -171,7 +171,7 @@ fn failed_borrowed_construction_can_only_reclaim_even_after_cancellation() {
         let mut scope = governor.serialization(Ceilings::UNLIMITED);
         let mut operation = scope.start_decode_borrowed::<FixedBytes<130>>(&input);
         assert!(steps(&input).any(|_| match operation.resume() {
-            Ok(Progress::Advanced | Progress::Suspended(LimitRefusal::Turn)) => false,
+            Ok(Progress::Advanced) => false,
             Err(DecodeError::Invalid(_)) => true,
             other => panic!("trailing data escaped exact admission: {other:?}"),
         }));
@@ -181,7 +181,7 @@ fn failed_borrowed_construction_can_only_reclaim_even_after_cancellation() {
         if drain {
             for _ in steps(&input) {
                 match operation.resume().unwrap() {
-                    Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                    Progress::Advanced => {}
                     Progress::Failed => break,
                     other => panic!("terminal error changed during retirement: {other:?}"),
                 }
@@ -204,7 +204,7 @@ fn cancellation_after_the_last_construction_step_prevents_publication() {
     let mut baseline = scope.start_decode_borrowed::<FixedBytes<130>>(&input);
     let cut = steps(&input)
         .find(|_| match baseline.resume().unwrap() {
-            Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => false,
+            Progress::Advanced => false,
             Progress::Complete(_) => true,
             other => panic!("unexpected baseline result: {other:?}"),
         })
@@ -221,10 +221,7 @@ fn cancellation_after_the_last_construction_step_prevents_publication() {
         };
         let mut operation = scope.start_decode_borrowed::<FixedBytes<130>>(&input);
         for _ in 0..cut {
-            assert!(matches!(
-                operation.resume().unwrap(),
-                Progress::Advanced | Progress::Suspended(LimitRefusal::Turn)
-            ));
+            assert!(matches!(operation.resume().unwrap(), Progress::Advanced));
         }
         assert!(operation.usage().live > 0);
         cancellation.cancel();
@@ -249,7 +246,7 @@ fn every_borrowed_suspension_retires_without_publication_on_cancel_or_drop() {
             let mut operation = scope.start_decode_borrowed::<FixedBytes<130>>(&input);
             for _ in 0..cut {
                 match operation.resume().unwrap() {
-                    Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                    Progress::Advanced => {}
                     Progress::Complete(result) => {
                         assert!(std::ptr::eq(result.encoded(), input.as_slice()));
                         assert!(matches!(operation.resume().unwrap(), Progress::Finished));
@@ -264,7 +261,7 @@ fn every_borrowed_suspension_retires_without_publication_on_cancel_or_drop() {
                 operation.cancel();
                 for _ in steps(&input) {
                     match operation.resume().unwrap() {
-                        Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                        Progress::Advanced => {}
                         Progress::Cancelled => break,
                         outcome => panic!("unexpected retirement outcome: {outcome:?}"),
                     }

@@ -14,6 +14,8 @@ use crate::bounded::{
     Allocator, BoundedError, BoundedResult, CustodySink, Performer, PermitsObserved, Places,
     ResourceBound, Unit, WriteWork,
 };
+use core::marker::PhantomData;
+use core::ptr::NonNull;
 
 places! {
     /// The places an input task charges of its own ([`InputBorrow`],
@@ -59,6 +61,11 @@ const RETIRE: Unit<InputPlace> = Unit::new(InputPlace::Borrow, 1, 0);
 pub unsafe trait DecodeInput<A: Allocator>:
     Reclaim<A, State: Send + super::Reduction> + Send
 {
+    /// Whether a value constructed from this input keeps it. A construction
+    /// retires an input that is not kept once the value is built, before the
+    /// value is published, and the value lends no input.
+    const KEPT: bool = true;
+
     fn bytes(&self) -> &[u8];
 }
 
@@ -75,9 +82,42 @@ where
     }
 }
 
-/// A borrowed input: the scope's lifetime is bound to the borrow, so the
-/// bytes outlive every record and the owner of the scope.
-pub struct Borrowed<'s>(&'s [u8]);
+/// A borrowed input. Kept, the scope's lifetime is bound to the borrow, so
+/// the bytes outlive every record and the owner of the scope. Not kept
+/// (`KEPT` false, [`DecodeOwner::lend_input`]), the bytes outlive only the
+/// decode that reads them: its record is retired before the value is
+/// published, and the value lives without them.
+pub struct Borrowed<'s, const KEPT: bool = true> {
+    /// A pointer, not a reference: a lent input's record can lie retired in
+    /// the scope's queue when its caller's borrow ends, unread.
+    bytes: NonNull<[u8]>,
+    source: PhantomData<&'s [u8]>,
+}
+
+// SAFETY: it is a shared slice of bytes, which `u8: Sync` lets every thread
+// read; the pointer is never written through.
+unsafe impl<const KEPT: bool> Send for Borrowed<'_, KEPT> {}
+// SAFETY: as for `Send`: sharing it shares a shared slice.
+unsafe impl<const KEPT: bool> Sync for Borrowed<'_, KEPT> {}
+
+impl<const KEPT: bool> Borrowed<'_, KEPT> {
+    /// The same borrow, for the record to hold beside its task.
+    const fn again(&self) -> Self {
+        Self {
+            bytes: self.bytes,
+            source: PhantomData,
+        }
+    }
+}
+
+impl<'s> Borrowed<'s> {
+    fn of(source: &'s [u8]) -> Self {
+        Self {
+            bytes: NonNull::from(source),
+            source: PhantomData,
+        }
+    }
+}
 
 // SAFETY: initial: `Prefix::EMPTY`, nothing written. state: the prefix
 // records the one unit that writes the borrow, or its release; a borrowed
@@ -88,7 +128,7 @@ pub struct Borrowed<'s>(&'s [u8]);
 // prefix then released. order: a step after `Done` finds the prefix
 // released and reports `Done`, admitting nothing. depth: a leaf. count: one
 // call, the retiring one or, once released, the one reporting `Done`.
-unsafe impl<A: Allocator> Reclaim<A> for Borrowed<'_> {
+unsafe impl<A: Allocator, const KEPT: bool> Reclaim<A> for Borrowed<'_, KEPT> {
     const DISPATCH_DEPTH: usize = 1;
     type State = Prefix;
     const INITIAL: Prefix = Prefix::EMPTY;
@@ -120,11 +160,17 @@ unsafe impl<A: Allocator> Reclaim<A> for Borrowed<'_> {
     }
 }
 
-// SAFETY: bytes: a shared slice is immutable for its whole lifetime, which
-// the scope's borrow outlives.
-unsafe impl<A: Allocator> DecodeInput<A> for Borrowed<'_> {
+// SAFETY: bytes: a shared slice is immutable for its whole lifetime. Kept,
+// the scope's borrow outlives it; not kept, whoever lent it keeps it borrowed
+// until its record is retired (`DecodeOwner::lend_input`), and a retired
+// record is never read.
+unsafe impl<A: Allocator, const KEPT: bool> DecodeInput<A> for Borrowed<'_, KEPT> {
+    const KEPT: bool = KEPT;
+
     fn bytes(&self) -> &[u8] {
-        self.0
+        // SAFETY: made from a shared slice (`Borrowed::of`, `lend_input`)
+        // that is still borrowed while this input is live, as stated above.
+        unsafe { self.bytes.as_ref() }
     }
 }
 
@@ -303,8 +349,8 @@ where
 }
 
 /// Records a borrowed slice as an input handle, without copying.
-pub struct BorrowInput<'s, A: Allocator> {
-    source: &'s [u8],
+pub struct BorrowInput<'s, A: Allocator, const KEPT: bool = true> {
+    source: Borrowed<'s, KEPT>,
     scope: Option<ScopeRef<'s, A>>,
 }
 
@@ -317,9 +363,9 @@ pub struct BorrowInput<'s, A: Allocator> {
 // `detail` reads only the prefix and `observe_custody` nothing; neither
 // changes, admits or allocates. provenance: the write goes through the
 // slot's place (`field`).
-unsafe impl<'s, A: Allocator> Task<'s, A> for BorrowInput<'s, A> {
-    type State = Borrowed<'s>;
-    type Output = OwnedInitialized<'s, Borrowed<'s>, A>;
+unsafe impl<'s, A: Allocator, const KEPT: bool> Task<'s, A> for BorrowInput<'s, A, KEPT> {
+    type State = Borrowed<'s, KEPT>;
+    type Output = OwnedInitialized<'s, Borrowed<'s, KEPT>, A>;
     type Error = BoundedError<A::Refusal>;
     type Detail = InputDetail<Prefix>;
     const INIT_STEPS: usize = 1;
@@ -334,7 +380,7 @@ unsafe impl<'s, A: Allocator> Task<'s, A> for BorrowInput<'s, A> {
 
     fn initialize(
         &mut self,
-        mut slot: Slot<'_, Borrowed<'s>, Prefix>,
+        mut slot: Slot<'_, Borrowed<'s, KEPT>, Prefix>,
         a: &mut A,
     ) -> Result<(), Self::Error> {
         let (place, prefix) = slot.parts();
@@ -344,10 +390,9 @@ unsafe impl<'s, A: Allocator> Task<'s, A> for BorrowInput<'s, A> {
         {
             return Err(BoundedError::PlanMismatch);
         }
-        let source = self.source;
         // SAFETY: the slot pairs the record's place with its progress, which
         // records nothing written: the destination is uninitialized.
-        unsafe { field(place.as_ptr(prefix), || Borrowed(source), a)? };
+        unsafe { field(place.as_ptr(prefix), || self.source.again(), a)? };
         prefix.advance();
         Ok(())
     }
@@ -356,7 +401,7 @@ unsafe impl<'s, A: Allocator> Task<'s, A> for BorrowInput<'s, A> {
     /// borrow on it, so it is refused before.
     fn advance(
         &mut self,
-        mut slot: Slot<'_, Borrowed<'s>, Prefix>,
+        mut slot: Slot<'_, Borrowed<'s, KEPT>, Prefix>,
         _: &mut Pending<A::Origin>,
         a: &mut A,
     ) -> Result<bool, Self::Error> {
@@ -368,7 +413,7 @@ unsafe impl<'s, A: Allocator> Task<'s, A> for BorrowInput<'s, A> {
         Ok(true)
     }
 
-    fn publish(&mut self, record: OwnedInitialized<'s, Borrowed<'s>, A>) -> Self::Output {
+    fn publish(&mut self, record: OwnedInitialized<'s, Borrowed<'s, KEPT>, A>) -> Self::Output {
         self.scope = None;
         record
     }
@@ -383,7 +428,7 @@ unsafe impl<'s, A: Allocator> Task<'s, A> for BorrowInput<'s, A> {
     /// The task holds nothing outside its record but its scope reference.
     fn observe_custody(
         &mut self,
-        _: Option<PeekSlot<'_, Borrowed<'s>, Prefix>>,
+        _: Option<PeekSlot<'_, Borrowed<'s, KEPT>, Prefix>>,
         _: &mut dyn CustodySink<A::Permit>,
     ) -> PermitsObserved {
         PermitsObserved::Complete
@@ -391,14 +436,15 @@ unsafe impl<'s, A: Allocator> Task<'s, A> for BorrowInput<'s, A> {
 
     fn detail(
         &mut self,
-        record: Option<PeekSlot<'_, Borrowed<'s>, Prefix>>,
+        record: Option<PeekSlot<'_, Borrowed<'s, KEPT>, Prefix>>,
     ) -> InputDetail<Prefix> {
         let record = record.map(|mut slot| slot.custody().observe());
+        let length = self.source.bytes.len();
         InputDetail {
-            length: self.source.len(),
+            length,
             held: record.map_or(0, |prefix| {
                 if prefix.initialized() == Self::INIT_STEPS {
-                    self.source.len()
+                    length
                 } else {
                     0
                 }
@@ -498,7 +544,7 @@ impl Places for InputTerms {
 }
 
 pub type InputAcquisition<'src, 's, A> = Operation<'s, CopyInput<'src, 's, A>, A>;
-pub type InputBorrow<'s, A> = Operation<'s, BorrowInput<'s, A>, A>;
+pub type InputBorrow<'s, A, const KEPT: bool = true> = Operation<'s, BorrowInput<'s, A, KEPT>, A>;
 
 impl<'s, A: crate::bounded::TerminalAllocator> DecodeOwner<'s, A> {
     /// Copy immutable bytes incrementally into scope custody. Construction
@@ -516,7 +562,25 @@ impl<'s, A: crate::bounded::TerminalAllocator> DecodeOwner<'s, A> {
     /// Record borrowed bytes as an input handle, without copying them.
     pub fn borrow_input(&self, source: &'s [u8]) -> InputBorrow<'s, A> {
         Operation::new(BorrowInput {
-            source,
+            source: Borrowed::of(source),
+            scope: self.reference(),
+        })
+    }
+
+    /// Record bytes as an input handle for one decode, without copying them
+    /// and without binding the scope to their borrow: the value constructed
+    /// from it does not keep it ([`DecodeInput::KEPT`]).
+    ///
+    /// # Safety
+    /// `source` stays borrowed until the operation, and every document and
+    /// construction holding its output, has published, been cleaned up or
+    /// been forgotten.
+    pub(crate) unsafe fn lend_input(&self, source: &[u8]) -> InputBorrow<'s, A, false> {
+        Operation::new(BorrowInput {
+            source: Borrowed {
+                bytes: NonNull::from(source),
+                source: PhantomData,
+            },
             scope: self.reference(),
         })
     }
@@ -527,7 +591,7 @@ mod tests {
     use super::super::reclamation::{Build, Place};
     use super::*;
     use crate::bounded::{Limits, Step};
-    use core::{mem::MaybeUninit, ptr::NonNull};
+    use core::mem::MaybeUninit;
 
     /// A copy has no prefix of its own: its record is its byte string,
     /// built by `advance`, so an initialization unit is refused and changes
@@ -664,8 +728,8 @@ mod released {
             "a borrowed input record",
             |a| {
                 let owner = scope(a);
-                let task = BorrowInput::<'static, Limits> {
-                    source: &BORROWED,
+                let task = BorrowInput::<'static, Limits, true> {
+                    source: Borrowed::of(&BORROWED),
                     scope: owner.reference(),
                 };
                 (owner, task)

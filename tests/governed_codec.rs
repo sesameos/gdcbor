@@ -11,16 +11,13 @@ fn retained_codec_transfers_between_workers_and_publishes_once() {
     let expected = governor.encode(&source, Ceilings::UNLIMITED).unwrap();
     let mut serialization = governor.serialization(Ceilings::UNLIMITED);
     let mut encoding = serialization.start_encode(&source);
-    assert!(matches!(
-        encoding.resume().unwrap(),
-        Progress::Advanced | Progress::Suspended(LimitRefusal::Turn)
-    ));
+    assert!(matches!(encoding.resume().unwrap(), Progress::Advanced));
     let encoded = std::thread::scope(|threads| {
         threads
             .spawn(move || {
                 for _ in 0..100_000 {
                     match encoding.resume().unwrap() {
-                        Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                        Progress::Advanced => {}
                         Progress::Complete(value) => {
                             assert!(matches!(encoding.resume().unwrap(), Progress::Finished));
                             return value;
@@ -42,14 +39,11 @@ fn retained_codec_transfers_between_workers_and_publishes_once() {
     let before = serialization.usage().work;
     let mut decoding = serialization.start_decode::<Vec<String>>(encoded.as_ref());
     // A scope's initialization admits several units, more than one turn's
-    // quantum: the first step may suspend for its turn, its admissions
-    // retained.
+    // quantum: the first call may spend its turn within a step, its
+    // admissions retained.
     let first = decoding.resume();
     assert!(
-        matches!(
-            first,
-            Ok(Progress::Advanced | Progress::Suspended(LimitRefusal::Turn))
-        ),
+        matches!(first, Ok(Progress::Advanced)),
         "the first decoding step: {first:?}"
     );
     let decoded = std::thread::scope(|threads| {
@@ -57,7 +51,7 @@ fn retained_codec_transfers_between_workers_and_publishes_once() {
             .spawn(move || {
                 for _ in 0..100_000 {
                     match decoding.resume().unwrap() {
-                        Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                        Progress::Advanced => {}
                         Progress::Complete(value) => {
                             assert!(matches!(decoding.resume().unwrap(), Progress::Finished));
                             return value;
@@ -91,7 +85,7 @@ fn retained_decode_drop_at_every_cut_releases_on_another_worker() {
         let mut complete = false;
         for _ in 0..cut {
             match decoding.resume().unwrap() {
-                Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                Progress::Advanced => {}
                 Progress::Complete(value) => {
                     assert_eq!(value.value(), &["hello", "world"]);
                     drop(value);
@@ -126,7 +120,7 @@ fn retained_decode_terminal_refusal_never_remints_authority() {
     ));
     for _ in 0..1000 {
         match decoding.resume().unwrap() {
-            Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+            Progress::Advanced => {}
             Progress::Failed => {
                 assert!(matches!(decoding.resume().unwrap(), Progress::Finished));
                 assert_eq!(decoding.usage().live, 0);
@@ -154,7 +148,7 @@ fn cancelling_after_terminal_failure_cannot_reclassify_it() {
     encoding.cancel();
     for _ in 0..1000 {
         match encoding.resume().unwrap() {
-            Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+            Progress::Advanced => {}
             Progress::Failed => {
                 assert_eq!(encoding.usage().live, 0);
                 assert!(matches!(encoding.resume().unwrap(), Progress::Finished));
@@ -174,7 +168,7 @@ fn explicit_cancellation_completes_without_becoming_failure() {
     decoding.cancel();
     for _ in 0..1000 {
         match decoding.resume().unwrap() {
-            Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+            Progress::Advanced => {}
             Progress::Cancelled => {
                 assert_eq!(decoding.usage().live, 0);
                 assert!(matches!(decoding.resume().unwrap(), Progress::Finished));
@@ -344,7 +338,7 @@ fn a_release_wakes_an_encoding_asleep_for_storage() {
             let encoded = loop {
                 let registered = *signal.0.lock().unwrap();
                 match encoding.resume().unwrap() {
-                    Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                    Progress::Advanced => {}
                     Progress::Suspended(LimitRefusal::Storage) => {
                         refused.send(()).unwrap();
                         let (changes, wait) = signal

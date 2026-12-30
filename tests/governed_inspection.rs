@@ -2,10 +2,10 @@
 #![cfg(all(feature = "std", feature = "derive"))]
 #![allow(dead_code, reason = "the schemas are read through their derived views")]
 
+use dcbor::bounded::Ceilings;
 use dcbor::bounded::decode::construction::in_place::StableBox;
 use dcbor::bounded::encoding::{ByteSlice, Instruction, Schema};
 use dcbor::bounded::governance::{Governor, Inspected, Progress};
-use dcbor::bounded::{Ceilings, LimitRefusal};
 use dcbor::{AsciiText, CBORBoundedDecodable, CBORBoundedEncodable, FixedBytes};
 
 #[derive(CBORBoundedDecodable)]
@@ -150,7 +150,7 @@ fn a_resumed_inspection_admits_the_one_call_forms_work() {
             .spawn(move || {
                 for _ in 0..100_000 {
                     match inspecting.resume().unwrap() {
-                        Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                        Progress::Advanced => {}
                         Progress::Complete(inspected) => {
                             assert!(matches!(inspecting.resume().unwrap(), Progress::Finished));
                             return inspected;
@@ -216,7 +216,7 @@ fn an_inspected_message_is_forwarded_as_its_own_bytes() {
         threads.spawn(move || {
             let plan = loop {
                 match preparing.resume().unwrap() {
-                    Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => {}
+                    Progress::Advanced => {}
                     Progress::Complete(plan) => break plan,
                     outcome => panic!("unexpected preparation outcome: {outcome:?}"),
                 }

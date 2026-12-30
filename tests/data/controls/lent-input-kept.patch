@@ -1,0 +1,11 @@
+--- src/bounded/decode/construction/construct.rs
++++ src/bounded/decode/construction/construct.rs
+@@ -608,7 +608,7 @@
+                 // parser record is retired to the scope queue. An input the
+                 // value does not keep is retired there with it, unread from
+                 // here on.
+-                *input = I::KEPT.then_some(document.into_input());
++                *input = Some(document.into_input());
+                 *phase = ConstructPhase::Publish;
+             }
+             ConstructPhase::Publish => {

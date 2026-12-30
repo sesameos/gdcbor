@@ -44,6 +44,19 @@ does not wait for an application to drop retained results.
 authorized after either stop. `Serialization::usage()` observes work, cleanup, cumulative requested
 bytes, live storage and peak storage; its fields are independently sampled.
 
+### Resuming in slices
+
+`start_encode`, `start_prepare`, `start_decode`, `start_decode_borrowed`, `start_decode_detached`,
+`start_inspect` and a plan's `start_write` return an operation a task drives with `resume`, yielding
+between calls.
+`Serialization::slice(turns)` sets how much each call does before it returns `Progress::Advanced`:
+at most that many scheduler turns, each of one quantum (three values and 64 bytes). It is one turn
+until set. A larger slice yields less often and changes nothing else: the same work is admitted and
+the result is the same. A turn that runs out in the middle of a step is not reported: the next turn
+goes on from there. `Progress::Suspended` therefore always names a reason outside the operation,
+another operation admitting at that instant or storage held elsewhere, and is returned from the turn
+it is met in.
+
 ### Waiting for storage
 
 A resumed operation refused `LimitRefusal::Storage` keeps its progress and can continue once other
@@ -75,6 +88,18 @@ hashed or signed over stored bytes. A plain `&[u8]` is a sequence and encodes as
 `governance::Encoded` and `governance::Decoded<T>` name the owned results without requiring
 consumers to select permit or allocator types. Existing input allocations and application work
 performed on returned values remain outside codec accounting.
+
+Three calls decode the same messages and differ in what the result keeps of its input:
+
+- `decode` copies the input first. The value outlives the caller's frame and lends that copy
+  (`encoded()`), for a signature or a digest over the bytes that were read.
+- `decode_borrowed` copies nothing. The value borrows the frame for as long as it lives, and lends
+  it.
+- `decode_detached` copies nothing and keeps nothing. The value outlives the frame, and a secret in
+  it is in the storage its field declares and nowhere else the codec holds. It has no input to lend,
+  so calling `encoded()` on it does not compile.
+
+Each has a resumable form: `start_decode`, `start_decode_borrowed`, `start_decode_detached`.
 
 A decoded value is lent, never extracted. `Decoded::try_map(choose)` lends one part of it instead,
 such as the fields of the one variant a task handles, and the part carries the whole owner:

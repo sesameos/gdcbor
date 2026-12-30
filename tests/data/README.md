@@ -1597,6 +1597,10 @@ The schema controls plant defects of what a type declares of the wire it accepts
   `Vec<u64>` holding an unproven text then reaches construction, refused there as the wrong type:
   `the_typed_decode_runs_under_its_types_wire_profile` must fail with "the parse of a type without
   text admitted unproven text".
+- `lent-input-kept.patch` leaves an input its value does not keep in the value's record when the
+  document is detached (`construct.rs`, `ConstructPhase::Detach`), so a value decoded from a lent
+  frame is published holding the frame's record.
+  `detaching_retires_an_input_the_value_does_not_keep` must fail with "the value's record alone".
 - `fields-closed-key-skipped.patch` makes the bounded field engine skip a closed record's unknown
   key as an open record's (`fields.rs`, `Search`). The symbolic decoder still refuses it:
   `a_closed_record_refuses_every_key_no_field_names` (`tests/derive.rs`) must fail with "between the

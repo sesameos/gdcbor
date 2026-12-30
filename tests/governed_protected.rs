@@ -4,7 +4,7 @@
 use dcbor::bounded::decode::DecodeError;
 use dcbor::bounded::decode::construction::in_place::{Protected, ProtectedStorage};
 use dcbor::bounded::governance::{Governor, Progress};
-use dcbor::bounded::{BoundedError, Ceilings, LimitRefusal, Limits, encode};
+use dcbor::bounded::{BoundedError, Ceilings, Limits, encode};
 use dcbor::{CBORBoundedDecodable, Verbatim};
 use std::cell::{Cell, RefCell};
 
@@ -123,8 +123,38 @@ fn a_secret_is_decoded_into_its_owners_storage_and_erased_on_release() {
     assert_eq!(governor.live_bytes(), 0);
 }
 
-/// Cancelled, or dropped, at every step, construction erases every byte it
-/// copied before the storage holding it is released.
+/// Detached, the secrets outlive the frame they were read from, each in its
+/// owner's storage. What the value holds is less than what a value keeping a
+/// copy of the frame holds, by that copy at least: no second copy exists.
+#[test]
+fn a_detached_secret_is_held_in_its_owners_storage_alone() {
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut scope = governor.serialization(Ceilings::UNLIMITED);
+    let mut wire = login();
+    let length = u64::try_from(wire.len()).unwrap();
+    let copying = scope.decode::<Login>(&wire).unwrap();
+    let keeping = governor.live_bytes();
+    drop(copying);
+    released();
+
+    let detached = scope.decode_detached::<Login>(&wire).unwrap();
+    wire.fill(0);
+    drop(wire);
+    assert!(governor.live_bytes() + length <= keeping);
+    assert_eq!(LIVE.get(), 2);
+    let key = detached.try_map(|login| Some(&login.key)).unwrap();
+    assert_eq!(key.value().content(), &KEY);
+    // The part keeps the whole: neither secret is released before it.
+    assert!(released().is_empty());
+    drop(key);
+    let mut ends = released();
+    ends.sort_unstable();
+    assert_eq!(ends, [(66, true), (130, true)]);
+    assert_eq!(governor.live_bytes(), 0);
+}
+
+/// Cancelled, or dropped, at every step, construction from a lent frame
+/// erases every byte it copied before the storage holding it is released.
 #[test]
 fn a_construction_stopped_at_any_step_erases_what_it_copied() {
     let governor = Governor::new(Ceilings::UNLIMITED);
@@ -133,7 +163,7 @@ fn a_construction_stopped_at_any_step_erases_what_it_copied() {
         let mut partial = 0;
         for cut in 0.. {
             let mut scope = governor.serialization(Ceilings::UNLIMITED);
-            let mut decoding = scope.start_decode::<Login>(&wire);
+            let mut decoding = scope.start_decode_detached::<Login>(&wire);
             let mut complete = false;
             for _ in 0..cut {
                 if matches!(decoding.resume().unwrap(), Progress::Complete(_)) {
@@ -402,10 +432,10 @@ fn a_secret_is_encoded_into_its_owners_storage() {
     assert_eq!(released(), [(130, true)]);
 }
 
-/// A policy's refusal at any admission suspends the decode, which then
-/// finishes: a refused reservation is retried, not repeated.
+/// A decode resumed a turn at a time reserves each storage once, wherever
+/// its turns are spent.
 #[test]
-fn a_suspended_decode_reserves_each_storage_once() {
+fn a_resumed_decode_reserves_each_storage_once() {
     let governor = Governor::new(Ceilings::UNLIMITED);
     let mut scope = governor.serialization(Ceilings::UNLIMITED);
     let wire = login();
@@ -413,7 +443,7 @@ fn a_suspended_decode_reserves_each_storage_once() {
     let mut decoding = scope.start_decode::<Login>(&wire);
     let decoded = (0..100_000)
         .find_map(|_| match decoding.resume().unwrap() {
-            Progress::Advanced | Progress::Suspended(LimitRefusal::Turn) => None,
+            Progress::Advanced => None,
             Progress::Complete(decoded) => Some(decoded),
             outcome => panic!("unexpected outcome: {outcome:?}"),
         })

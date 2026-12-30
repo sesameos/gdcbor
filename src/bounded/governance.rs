@@ -26,8 +26,9 @@
 //! retained [`Encoding`] and [`Decoding`] continuations report it as
 //! [`Progress::Suspended`] and retain the pending admission. Neither form
 //! restarts the codec or replenishes lifetime authorization: each resume grants
-//! only a fresh scheduler turn of the fixed quantum under the scope's unchanged
-//! ceilings, and a continuation may move to another thread between resumes.
+//! only the scope's slice ([`Serialization::slice`]), so many fresh scheduler
+//! turns of the fixed quantum, under the scope's unchanged ceilings, and a
+//! continuation may move to another thread between resumes.
 //! A terminal policy ([`super::TerminalAllocator`]) admits every
 //! unit as cleanup of its permit's operation and group, counted the same
 //! way, so a scope drained after its scheduler has gone is still counted.
@@ -65,8 +66,9 @@ use crate::sync::{AtomicBool, AtomicU64, Ordering};
 
 mod codec;
 pub use codec::{
-    BorrowedDecoded, BorrowedDecoding, Decodable, Decoded, Decoder, Decoding, Encoded, Encoding,
-    Inspected, Inspecting, Plan, Preparing, Progress, Retained, Serialization, Usage, Writing,
+    BorrowedDecoded, BorrowedDecoding, Decodable, Decoded, Decoder, Decoding, DetachedDecoded,
+    DetachedDecoding, Encoded, Encoding, Inspected, Inspecting, Plan, Preparing, Progress,
+    Retained, Serialization, Usage, Writing,
 };
 
 /// The state every operation of a group shares: its ceilings, its committed
@@ -330,6 +332,20 @@ impl Governor {
         ceilings: Ceilings,
     ) -> Result<BorrowedDecoded<'input, T>, super::decode::DecodeError<LimitRefusal>> {
         self.serialization(ceilings).decode_borrowed(input)
+    }
+
+    /// Decode without copying the caller's frame into a value that keeps
+    /// none of it, so the borrow ends with this call
+    /// ([`Serialization::decode_detached`]).
+    ///
+    /// # Errors
+    /// As for [`Self::decode_borrowed`].
+    pub fn decode_detached<T: Decodable>(
+        &self,
+        input: &[u8],
+        ceilings: Ceilings,
+    ) -> Result<DetachedDecoded<T>, super::decode::DecodeError<LimitRefusal>> {
+        self.serialization(ceilings).decode_detached(input)
     }
 
     /// A group under `ceilings`, nothing admitted. The one allocation of
