@@ -1,27 +1,36 @@
 import_stdlib!();
 
-#[cfg(not(feature = "std"))]
 use core::ops::{Add, Sub};
-#[cfg(feature = "std")]
-use std::ops::{Add, Sub};
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Timelike, Utc};
+use jiff::{
+    Timestamp,
+    civil::{self, DateTime},
+    tz::{Offset, TimeZone},
+};
 
 use crate::{
     CBOR, CBORTagged, CBORTaggedDecodable, CBORTaggedEncodable, Error, Result, TAG_DATE,
     TAG_NAME_DATE, Tag,
 };
 
+/// Nanoseconds in a second.
+const NANOS: i32 = 1_000_000_000;
+
 /// A CBOR-friendly representation of a date and time.
 ///
-/// The `Date` type provides a wrapper around `chrono::DateTime<Utc>` that
-/// supports encoding and decoding to/from CBOR with tag 1, following the CBOR
-/// date/time standard specified in [RFC 8949](https://www.rfc-editor.org/rfc/rfc8949.html#name-date-and-time-tag-1-and-co).
+/// The `Date` type wraps a [`jiff::Timestamp`], an instant in UTC to the
+/// nanosecond, and supports encoding and decoding to/from CBOR with tag 1,
+/// following the CBOR date/time standard specified in [RFC 8949](https://www.rfc-editor.org/rfc/rfc8949.html#name-date-and-time-tag-1-and-co).
 ///
 /// When encoded to CBOR, dates are represented as tag 1 followed by a numeric
 /// value representing the number of seconds since (or before) the Unix epoch
 /// (1970-01-01T00:00:00Z). The numeric value can be a positive or negative
 /// integer, or a floating-point value for dates with fractional seconds.
+///
+/// A date is an instant of the years -9999 to 9999
+/// ([`jiff::Timestamp::MIN`] to [`jiff::Timestamp::MAX`]). Tag 1 around any
+/// other number, not-a-number and the infinities included, is refused as
+/// [`Error::OutOfRange`].
 ///
 /// # Features
 ///
@@ -49,33 +58,21 @@ use crate::{
 /// let decoded_date: Date = cbor.try_into().unwrap();
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Date(DateTime<Utc>);
+pub struct Date(Timestamp);
 
 impl Date {
-    /// Creates a new `Date` from the given chrono `DateTime`.
-    ///
-    /// This method creates a new `Date` instance by wrapping a
-    /// `chrono::DateTime<Utc>`.
-    ///
-    /// # Arguments
-    ///
-    /// * `date_time` - A `DateTime<Utc>` instance to wrap
-    ///
-    /// # Returns
-    ///
-    /// A new `Date` instance
+    /// The date of `instant`.
     ///
     /// # Examples
     ///
     /// ```
-    /// use chrono::{DateTime, Utc};
-    /// use dcbor::{Date, prelude::*};
+    /// use dcbor::{Date, jiff::Timestamp};
     ///
-    /// let datetime = Utc::now();
-    /// let date = Date::from_datetime(datetime);
+    /// let date = Date::from_instant(Timestamp::UNIX_EPOCH);
+    /// assert_eq!(date.timestamp(), 0.0);
     /// ```
-    pub fn from_datetime(date_time: DateTime<Utc>) -> Self {
-        Date(date_time)
+    pub const fn from_instant(instant: Timestamp) -> Self {
+        Self(instant)
     }
 
     /// Creates a new `Date` from year, month, and day components.
@@ -105,8 +102,7 @@ impl Date {
     ///
     /// This method panics if the provided components do not form a valid date.
     pub fn from_ymd(year: i32, month: u32, day: u32) -> Self {
-        let dt = Utc.with_ymd_and_hms(year, month, day, 0, 0, 0).unwrap();
-        Self::from_datetime(dt)
+        Self::from_ymd_hms(year, month, day, 0, 0, 0)
     }
 
     /// Creates a new `Date` from year, month, day, hour, minute, and second
@@ -146,10 +142,14 @@ impl Date {
         minute: u32,
         second: u32,
     ) -> Self {
-        let dt = Utc
-            .with_ymd_and_hms(year, month, day, hour, minute, second)
-            .unwrap();
-        Self::from_datetime(dt)
+        let civil = || {
+            let part = |value: u32| i8::try_from(value).ok();
+            let date =
+                civil::Date::new(i16::try_from(year).ok()?, part(month)?, part(day)?).ok()?;
+            let time = civil::Time::new(part(hour)?, part(minute)?, part(second)?, 0).ok()?;
+            in_utc(DateTime::from_parts(date, time))
+        };
+        civil().expect("the components form a valid date and time")
     }
 
     /// Creates a new `Date` from seconds since (or before) the Unix epoch.
@@ -182,13 +182,51 @@ impl Date {
     /// // Create a date with fractional seconds
     /// let with_fraction = Date::from_timestamp(1675854714.5);
     /// ```
+    ///
+    /// # Panics
+    ///
+    /// This method panics if the number is no instant a date holds. Use
+    /// [`Date::try_from_timestamp`] for a number that is not known to be one.
     pub fn from_timestamp(seconds_since_unix_epoch: f64) -> Self {
-        let whole_seconds_since_unix_epoch = seconds_since_unix_epoch.trunc() as i64;
-        let nsecs = (seconds_since_unix_epoch.fract() * 1_000_000_000.0) as u32;
-        Self::from_datetime(
-            Utc.timestamp_opt(whole_seconds_since_unix_epoch, nsecs)
-                .unwrap(),
-        )
+        Self::try_from_timestamp(seconds_since_unix_epoch).expect("the number is a date's instant")
+    }
+
+    /// [`Date::from_timestamp`] of any number: the instant to the nearest
+    /// nanosecond.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] when the number is not finite, or is an instant
+    /// outside the years a date holds.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dcbor::{Date, Error};
+    ///
+    /// assert_eq!(Date::try_from_timestamp(-0.5).unwrap().timestamp(), -0.5);
+    /// assert!(matches!(
+    ///     Date::try_from_timestamp(f64::NAN),
+    ///     Err(Error::OutOfRange)
+    /// ));
+    /// ```
+    pub fn try_from_timestamp(seconds_since_unix_epoch: f64) -> Result<Self> {
+        if !seconds_since_unix_epoch.is_finite() {
+            return Err(Error::OutOfRange);
+        }
+        // The cast truncates toward zero and saturates; a saturated count is
+        // past the range, so it is refused below. Within the range the
+        // subtraction is exact and the fraction has the number's own sign.
+        let whole = seconds_since_unix_epoch as i64;
+        let nanos = (seconds_since_unix_epoch - whole as f64) * f64::from(NANOS);
+        let nearest = (if nanos < 0.0 {
+            nanos - 0.5
+        } else {
+            nanos + 0.5
+        }) as i32;
+        Timestamp::from_nanosecond(i128::from(whole) * i128::from(NANOS) + i128::from(nearest))
+            .map(Self)
+            .map_err(|_| Error::OutOfRange)
     }
 
     /// Creates a new `Date` from a string containing an ISO-8601 (RFC-3339)
@@ -197,7 +235,10 @@ impl Date {
     /// This method parses a string representation of a date or date-time in
     /// ISO-8601/RFC-3339 format and creates a new `Date` instance. It
     /// supports both full date-time strings (e.g., "2023-02-08T15:30:45Z")
-    /// and date-only strings (e.g., "2023-02-08").
+    /// and date-only strings (e.g., "2023-02-08"). A date-time states its
+    /// offset; without one it names no instant and is refused. The grammar is
+    /// that of [`jiff::fmt::temporal`], a superset of RFC 3339. A leap second
+    /// is read as the second before it.
     ///
     /// # Arguments
     ///
@@ -222,20 +263,15 @@ impl Date {
     /// ```
     pub fn from_string(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
-        // try parsing as DateTime
-        if let Ok(dt) = DateTime::parse_from_rfc3339(&value) {
-            return Ok(Self::from_datetime(dt.with_timezone(&Utc)));
+        if let Ok(instant) = value.parse() {
+            return Ok(Self(instant));
         }
-
-        // try parsing as just a date (with assumed zero time)
-        if let Ok(d) = NaiveDate::parse_from_str(&value, "%Y-%m-%d") {
-            let dt = NaiveDateTime::new(d, chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-            return Ok(Self::from_datetime(DateTime::from_naive_utc_and_offset(
-                dt, Utc,
-            )));
-        }
-
-        Err(Error::InvalidDate("Invalid date string".into()))
+        // A format, not the civil date's own grammar, which reads a date-time
+        // and drops its time.
+        civil::Date::strptime("%Y-%m-%d", &value)
+            .ok()
+            .and_then(|date| in_utc(DateTime::from_parts(date, civil::Time::midnight())))
+            .ok_or_else(|| Error::InvalidDate("Invalid date string".into()))
     }
 
     /// Creates a new `Date` containing the current date and time.
@@ -251,8 +287,9 @@ impl Date {
     ///
     /// let now = Date::now();
     /// ```
+    #[cfg(feature = "std")]
     pub fn now() -> Self {
-        Self::from_datetime(Utc::now())
+        Self(Timestamp::now())
     }
 
     /// Creates a new `Date` containing the current date and time plus the given
@@ -278,30 +315,22 @@ impl Date {
     /// let one_hour_later =
     ///     Date::with_duration_from_now(Duration::from_secs(3600));
     /// ```
+    #[cfg(feature = "std")]
     pub fn with_duration_from_now(duration: Duration) -> Self {
         Self::now() + duration
     }
 
-    /// Returns the underlying chrono `DateTime` struct.
-    ///
-    /// This method provides access to the wrapped `chrono::DateTime<Utc>`
-    /// instance.
-    ///
-    /// # Returns
-    ///
-    /// The wrapped `DateTime<Utc>` instance
+    /// The instant this date is.
     ///
     /// # Examples
     ///
     /// ```
-    /// use chrono::Datelike;
-    /// use dcbor::{Date, prelude::*};
+    /// use dcbor::Date;
     ///
-    /// let date = Date::now();
-    /// let datetime = date.datetime();
-    /// let year = datetime.year();
+    /// let instant = Date::from_ymd(2023, 2, 8).instant();
+    /// assert_eq!(instant.to_string(), "2023-02-08T00:00:00Z");
     /// ```
-    pub fn datetime(&self) -> DateTime<Utc> {
+    pub const fn instant(self) -> Timestamp {
         self.0
     }
 
@@ -325,11 +354,17 @@ impl Date {
     /// let timestamp = date.timestamp();
     /// ```
     pub fn timestamp(&self) -> f64 {
-        let d = self.datetime();
-        let whole_seconds_since_unix_epoch = d.timestamp();
-        let nsecs = d.nanosecond();
-        (whole_seconds_since_unix_epoch as f64) + (nsecs as f64) / 1_000_000_000.0
+        // Both parts have the instant's sign.
+        self.0.as_second() as f64 + f64::from(self.0.subsec_nanosecond()) / f64::from(NANOS)
     }
+}
+
+/// The instant `civil` is in UTC, or none outside the years a date holds.
+fn in_utc(civil: DateTime) -> Option<Date> {
+    civil
+        .to_zoned_datetime(TimeZone::UTC)
+        .ok()
+        .map(|zoned| Date(zoned.timestamp()))
 }
 
 // Support adding seconds as f64
@@ -350,21 +385,21 @@ impl Sub<f64> for Date {
     }
 }
 
-// Support adding a duration
+// Support adding a duration, to the nanosecond
 impl Add<Duration> for Date {
     type Output = Self;
 
     fn add(self, rhs: Duration) -> Self::Output {
-        Self::from_timestamp(self.timestamp() + rhs.as_secs_f64())
+        Self(self.0 + rhs)
     }
 }
 
-// Support subtracting a duration
+// Support subtracting a duration, to the nanosecond
 impl Sub<Duration> for Date {
     type Output = Self;
 
     fn sub(self, rhs: Duration) -> Self::Output {
-        Self::from_timestamp(self.timestamp() - rhs.as_secs_f64())
+        Self(self.0 - rhs)
     }
 }
 
@@ -377,6 +412,7 @@ impl Sub for Date {
     }
 }
 
+#[cfg(feature = "std")]
 impl Default for Date {
     fn default() -> Self {
         Self::now()
@@ -399,9 +435,9 @@ impl TryFrom<&str> for Date {
     }
 }
 
-impl From<DateTime<Utc>> for Date {
-    fn from(value: DateTime<Utc>) -> Self {
-        Self::from_datetime(value)
+impl From<Timestamp> for Date {
+    fn from(value: Timestamp) -> Self {
+        Self::from_instant(value)
     }
 }
 
@@ -486,10 +522,10 @@ impl CBORTaggedDecodable for Date {
     /// # Returns
     ///
     /// * `Ok(Date)` - A new `Date` instance if decoding succeeds
-    /// * `Err` - If the CBOR value is not a valid timestamp
+    /// * `Err` - If the CBOR value is not a number, or is one that is no
+    ///   instant a date holds
     fn from_untagged_cbor(cbor: CBOR) -> Result<Self> {
-        let n = f64::try_from(cbor)?;
-        Ok(Date::from_timestamp(n))
+        Self::try_from_timestamp(f64::try_from(cbor)?)
     }
 }
 
@@ -515,11 +551,11 @@ impl fmt::Display for Date {
     /// assert_eq!(date.to_string(), "2023-02-08T15:30:45Z");
     /// ```
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let dt = self.datetime();
-        if dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0 {
-            f.write_str(dt.date_naive().to_string().as_str())
+        let civil = Offset::UTC.to_datetime(self.0);
+        if civil.hour() == 0 && civil.minute() == 0 && civil.second() == 0 {
+            write!(f, "{}", civil.date())
         } else {
-            f.write_str(dt.to_rfc3339_opts(SecondsFormat::Secs, true).as_str())
+            write!(f, "{:.0}", self.0)
         }
     }
 }

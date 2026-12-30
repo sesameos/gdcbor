@@ -123,6 +123,9 @@ pub use error::{Error, Result};
 
 mod date;
 pub use date::Date;
+/// The crate whose [`jiff::Timestamp`] a [`Date`] wraps. Use this re-export to
+/// preserve its identity across consumers.
+pub use jiff;
 
 mod diag;
 pub use diag::DiagFormatOpts;

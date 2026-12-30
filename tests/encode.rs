@@ -619,6 +619,67 @@ fn encode_date() {
     )
 }
 
+/// Tag 1 holds any number, and a date holds the instants of the years -9999
+/// to 9999: every other number is refused, never a panic. The numbers are
+/// NaN, both infinities, the binary64 extremes, and the integers one past
+/// each end of the range.
+#[test]
+fn a_date_refuses_a_number_that_is_no_instant() {
+    for hex in [
+        "c1f97e00",
+        "c1f97c00",
+        "c1f9fc00",
+        "c1fb7fefffffffffffff",
+        "c1fbffefffffffffffff",
+        "c11b0000003afff2d3e1",
+        "c13b00000057f0f946e1",
+    ] {
+        let cbor = CBOR::try_from_hex(hex).expect("canonical");
+        assert!(
+            matches!(Date::try_from(cbor), Err(Error::OutOfRange)),
+            "{hex}"
+        );
+    }
+}
+
+/// A fraction of a second before the epoch is before the epoch, and an
+/// instant re-encodes as the number it was decoded from.
+#[test]
+fn a_date_keeps_a_fraction_on_either_side_of_the_epoch() {
+    for (hex, shown) in [
+        ("c1f9b800", "1969-12-31T23:59:59Z"),
+        ("c1f9be00", "1969-12-31T23:59:58Z"),
+        ("c1f93e00", "1970-01-01T00:00:01Z"),
+        ("c1fb41d8f8e0dea00000", "2023-02-08T11:11:54Z"),
+    ] {
+        let cbor = CBOR::try_from_hex(hex).expect("canonical");
+        let date = Date::try_from(cbor.clone()).expect("an instant");
+        assert_eq!(date.to_string(), shown, "{hex}");
+        assert_eq!(CBOR::from(date), cbor, "{hex}");
+    }
+}
+
+/// A date string is an instant with its offset, or a date alone, which is
+/// its midnight in UTC. A time without an offset names no instant.
+#[test]
+fn a_date_string_names_an_instant_or_a_day() {
+    for (text, seconds) in [
+        ("2023-02-08", 1_675_814_400.0),
+        ("2023-02-08T15:30:45Z", 1_675_870_245.0),
+        ("2023-02-08T15:30:45-05:00", 1_675_888_245.0),
+        ("1969-12-31T23:59:59.5Z", -0.5),
+    ] {
+        let date: Date = text.parse().expect(text);
+        assert_eq!(date.timestamp(), seconds, "{text}");
+    }
+    for text in ["", "2023-02-30", "2023-02-08T15:30:45", "yesterday"] {
+        assert!(
+            matches!(text.parse::<Date>(), Err(Error::InvalidDate(_))),
+            "{text}"
+        );
+    }
+}
+
 /// `value` encoded by reference and by value round-trips, and both
 /// encodings agree with its infallible conversion.
 fn test_convert<T>(value: T)
