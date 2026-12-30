@@ -247,12 +247,12 @@ user-defined synchronous `Drop`. Enum construction requires an explicit supporte
 `repr(C)`, `repr(u8)`, or `repr(C, u8)`.
 
 Native `Option<T>` places no requirement on `T` beyond its own binding. The child is built under its
-own session in governed scratch storage; once that session records it built, one admitted typed
-write of `Option<T>` moves it into `Some(child)` and marks the session published, and the next unit
-releases the scratch block. A refused publication keeps the completed child and its custody for a
-retry or for cleanup; nothing is rebuilt. Absence and `null` write `None` directly. The publication
-is one indivisible write, so `Option<T>` wider than one 64-byte quantum fails to compile. For larger
-payloads, `in_place::StableOption<T, A>` stores a pointer to separately allocated stable payload
+own session in governed scratch storage. The move into `Some(child)` is one indivisible write, paid
+for in 64-byte windows, one per step, so an option may be of any width: the write runs in the step
+that admits its last window and marks the session published. The scratch is then erased in as many
+windows and released with the last. A refused window keeps the completed child and its custody for a
+retry or for cleanup; nothing is rebuilt. Absence and `null` write `None`, paid for the same way.
+`in_place::StableOption<T, A>` instead stores a pointer to separately allocated stable payload
 storage, initializes the child there and publishes that pointer after completion; `as_ref()` exposes
 the optional borrowed payload. Both keep their child allocations and reservations in the enclosing
 record's incremental cleanup path, and neither guesses the layout of a native `Option<T>`.
