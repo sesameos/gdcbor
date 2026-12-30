@@ -25,8 +25,8 @@ pub use construct::{
     TypedDecoder, TypedPosition, TypedValue, construction_bound, typed_decode_bound,
 };
 pub use input::{
-    Borrowed, DecodeInput, InputAcquisition, InputBorrow, InputClass, InputDetail, borrow_bound,
-    copy_bound,
+    Borrowed, DecodeInput, InputAcquisition, InputBorrow, InputClass, InputDetail, Kept, Lent,
+    Loan, Slice, borrow_bound, copy_bound,
 };
 /// The released-prefix witness every prefix record's tests share.
 #[cfg(all(test, feature = "std"))]

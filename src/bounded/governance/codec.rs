@@ -8,8 +8,8 @@ use crate::ByteString;
 use crate::bounded::decode::construction::in_place::{InPlace, Transferable};
 use crate::bounded::decode::construction::reclamation::with_cleanup;
 use crate::bounded::decode::construction::{
-    Borrowed, DecodeInput, DecodeOwner, InputAcquisition, InputBorrow, OwnedInitialized, Reclaimed,
-    TypedDecoder, TypedValue,
+    Borrowed, DecodeInput, DecodeOwner, InputAcquisition, InputBorrow, Lent, OwnedInitialized,
+    Reclaimed, Slice, TypedDecoder, TypedValue,
 };
 use crate::bounded::decode::project::{Check, Checked, Project, check_bound};
 use crate::bounded::decode::{self, DecodeError};
@@ -114,10 +114,7 @@ pub type BorrowedDecoded<'input, T, P = T> = Retained<'input, Borrowed<'input>, 
 /// let value = scope.decode_detached::<u64>(&[0]).unwrap();
 /// assert_eq!(value.encoded(), [0]);
 /// ```
-pub type DetachedDecoded<T, P = T> = Retained<'static, Lent, T, P>;
-
-/// The caller's frame, lent to one decode.
-type Lent = Borrowed<'static, false>;
+pub type DetachedDecoded<T, P = T> = Retained<'static, Slice<Lent>, T, P>;
 
 /// The constructed value and the input record it keeps, where it keeps one,
 /// share one cleanup owner, which lends `P`: the value, or the part of it
@@ -629,32 +626,53 @@ fn run_slice<T, E>(
     Ok(Progress::Advanced)
 }
 
-// Only the acquisition and its bound differ. Copied inputs have a static
-// record lifetime; borrowed records cannot outlive the source slice.
-pub trait Source<'input, 's>: DecodeInput<OperationBudget> + Sized + 's {
-    type Acquisition: Resumable<
+/// How a decode takes the frame of its caller, `'input` the frame's borrow
+/// and `'s` its scope's lifetime.
+///
+/// A source names no lifetime of its own. A task that holds a decoder across
+/// an await is `Send` only if that is proven with every lifetime forgotten,
+/// so an implementation for one lifetime, or for two that are equal, would
+/// refuse such a task.
+pub trait Source {
+    /// The frame as the caller lends it. One the value keeps is borrowed for
+    /// the scope's whole lifetime.
+    type Frame<'input, 's>: Copy + AsRef<[u8]>;
+    /// The scope's record of it.
+    type Input<'s>: DecodeInput<OperationBudget> + 's;
+    type Acquisition<'input, 's>: Resumable<
             OperationBudget,
-            Output = OwnedInitialized<'s, Self, OperationBudget>,
+            Output = OwnedInitialized<'s, Self::Input<'s>, OperationBudget>,
             Error = BoundedError<LimitRefusal>,
         >;
     /// # Safety
-    /// `input` stays borrowed until the acquisition and everything decoded
+    /// `frame` stays borrowed until the acquisition and everything decoded
     /// from its output has published, been cleaned up or been forgotten.
-    unsafe fn acquire(
+    unsafe fn acquire<'input, 's>(
         owner: &DecodeOwner<'s, OperationBudget>,
-        input: &'input [u8],
-    ) -> Self::Acquisition;
+        frame: Self::Frame<'input, 's>,
+    ) -> Self::Acquisition<'input, 's>;
     fn bound<T: Decodable>(len: u64) -> Result<ResourceBound, BoundedError<LimitRefusal>>;
 }
 
-impl<'input> Source<'input, 'static> for ByteString {
-    type Acquisition = InputAcquisition<'input, 'static, OperationBudget>;
+/// The frame is copied into the scope, which keeps the copy.
+pub enum Copying {}
 
-    unsafe fn acquire(
-        owner: &DecodeOwner<'static, OperationBudget>,
-        input: &'input [u8],
-    ) -> Self::Acquisition {
-        owner.copy_input(input)
+/// The scope keeps the caller's frame itself.
+pub enum Keeping {}
+
+/// The frame is read in place and not kept.
+pub enum Detaching {}
+
+impl Source for Copying {
+    type Frame<'input, 's> = &'input [u8];
+    type Input<'s> = ByteString;
+    type Acquisition<'input, 's> = InputAcquisition<'input, 's, OperationBudget>;
+
+    unsafe fn acquire<'input, 's>(
+        owner: &DecodeOwner<'s, OperationBudget>,
+        frame: Self::Frame<'input, 's>,
+    ) -> Self::Acquisition<'input, 's> {
+        owner.copy_input(frame)
     }
 
     fn bound<T: Decodable>(len: u64) -> Result<ResourceBound, BoundedError<LimitRefusal>> {
@@ -662,14 +680,16 @@ impl<'input> Source<'input, 'static> for ByteString {
     }
 }
 
-impl<'input> Source<'input, 'input> for Borrowed<'input> {
-    type Acquisition = InputBorrow<'input, OperationBudget>;
+impl Source for Keeping {
+    type Frame<'input, 's> = &'s [u8];
+    type Input<'s> = Borrowed<'s>;
+    type Acquisition<'input, 's> = InputBorrow<'s, OperationBudget>;
 
-    unsafe fn acquire(
-        owner: &DecodeOwner<'input, OperationBudget>,
-        input: &'input [u8],
-    ) -> Self::Acquisition {
-        owner.borrow_input(input)
+    unsafe fn acquire<'input, 's>(
+        owner: &DecodeOwner<'s, OperationBudget>,
+        frame: Self::Frame<'input, 's>,
+    ) -> Self::Acquisition<'input, 's> {
+        owner.borrow_input(frame)
     }
 
     fn bound<T: Decodable>(len: u64) -> Result<ResourceBound, BoundedError<LimitRefusal>> {
@@ -677,15 +697,17 @@ impl<'input> Source<'input, 'input> for Borrowed<'input> {
     }
 }
 
-impl<'input> Source<'input, 'static> for Lent {
-    type Acquisition = InputBorrow<'static, OperationBudget, false>;
+impl Source for Detaching {
+    type Frame<'input, 's> = &'input [u8];
+    type Input<'s> = Slice<Lent>;
+    type Acquisition<'input, 's> = InputBorrow<'s, OperationBudget, Lent>;
 
-    unsafe fn acquire(
-        owner: &DecodeOwner<'static, OperationBudget>,
-        input: &'input [u8],
-    ) -> Self::Acquisition {
+    unsafe fn acquire<'input, 's>(
+        owner: &DecodeOwner<'s, OperationBudget>,
+        frame: Self::Frame<'input, 's>,
+    ) -> Self::Acquisition<'input, 's> {
         // SAFETY: the caller's obligation, passed on whole.
-        unsafe { owner.lend_input(input) }
+        unsafe { owner.lend_input(frame) }
     }
 
     /// A borrow's own records, one of them retired before publication
@@ -700,14 +722,17 @@ impl<'input> Source<'input, 'static> for Lent {
     reason = "one stage is held at a time, in the caller's handle; boxing the decoder would \
               allocate storage no policy admits"
 )]
-enum DecodeStage<'input, 's, I: Source<'input, 's>, T: Decodable> {
-    Initialize(&'input [u8]),
-    Acquire(I::Acquisition),
-    Construct(TypedDecoder<'s, I, T, OperationBudget>),
-    Publish(Option<Retained<'s, I, T>>),
+enum DecodeStage<'input, 's, F: Source, T: Decodable> {
+    Initialize(F::Frame<'input, 's>),
+    Acquire(F::Acquisition<'input, 's>),
+    Construct(TypedDecoder<'s, F::Input<'s>, T, OperationBudget>),
+    Publish(Option<Published<'s, F, T>>),
     Cleanup(Stop),
     Finished,
 }
+
+/// What a decode from the source `F` publishes.
+type Published<'s, F, T> = Retained<'s, <F as Source>::Input<'s>, T>;
 
 #[derive(Clone, Copy)]
 enum Stop {
@@ -752,36 +777,36 @@ impl Stop {
 /// input[0] = 1;
 /// let _ = decoding.resume();
 /// ```
-pub type Decoding<'scope, 'input, T> = Decoder<'scope, 'input, 'static, ByteString, T>;
+pub type Decoding<'scope, 'input, T> = Decoder<'scope, 'input, 'static, Copying, T>;
 
 /// A continuation that retains a borrow through construction and publication.
-pub type BorrowedDecoding<'scope, 'input, T> = Decoder<'scope, 'input, 'input, Borrowed<'input>, T>;
+pub type BorrowedDecoding<'scope, 'input, T> = Decoder<'scope, 'input, 'input, Keeping, T>;
 
 /// A continuation that borrows its frame through construction and publishes
 /// a value that keeps none of it.
-pub type DetachedDecoding<'scope, 'input, T> = Decoder<'scope, 'input, 'static, Lent, T>;
+pub type DetachedDecoding<'scope, 'input, T> = Decoder<'scope, 'input, 'static, Detaching, T>;
 
-/// The shared continuation for copied, borrowed and lent acquisition.
+/// The shared continuation of every [`Source`].
 #[must_use]
-pub struct Decoder<'scope, 'input, 's, I: Source<'input, 's>, T: Decodable> {
+pub struct Decoder<'scope, 'input, 's, F: Source, T: Decodable> {
     // Records retire before the owner is released, including on unwinding.
-    stage: DecodeStage<'input, 's, I, T>,
+    stage: DecodeStage<'input, 's, F, T>,
     remaining: Option<u64>,
     owner: DecodeOwner<'s, OperationBudget>,
     serialization: &'scope mut Serialization,
 }
 
-impl<'scope, 'input, 's, I: Source<'input, 's>, T: Decodable> Decoder<'scope, 'input, 's, I, T> {
-    fn new(serialization: &'scope mut Serialization, input: &'input [u8]) -> Self {
+impl<'scope, 'input, 's, F: Source, T: Decodable> Decoder<'scope, 'input, 's, F, T> {
+    fn new(serialization: &'scope mut Serialization, frame: F::Frame<'input, 's>) -> Self {
         Self {
-            stage: DecodeStage::Initialize(input),
+            stage: DecodeStage::Initialize(frame),
             remaining: None,
             owner: DecodeOwner::new(),
             serialization,
         }
     }
 
-    fn finish(mut self) -> Result<Retained<'s, I, T>, DecodeError<LimitRefusal>> {
+    fn finish(mut self) -> Result<Published<'s, F, T>, DecodeError<LimitRefusal>> {
         loop {
             match self.advance() {
                 Ok(Progress::Advanced) => {}
@@ -819,12 +844,14 @@ impl<'scope, 'input, 's, I: Source<'input, 's>, T: Decodable> Decoder<'scope, 'i
     ///
     /// Invalid input or an engine failure irreversibly enters cleanup. Subsequent
     /// calls drain cleanup and cannot restart construction or publish a value.
-    pub fn resume(&mut self) -> Result<Progress<Retained<'s, I, T>>, DecodeError<LimitRefusal>> {
+    pub fn resume(
+        &mut self,
+    ) -> Result<Progress<Retained<'s, F::Input<'s>, T>>, DecodeError<LimitRefusal>> {
         run_slice(self.serialization.slice, || self.turn())
     }
 
     /// One engine step under a fresh quantum.
-    fn turn(&mut self) -> Result<Progress<Retained<'s, I, T>>, DecodeError<LimitRefusal>> {
+    fn turn(&mut self) -> Result<Progress<Published<'s, F, T>>, DecodeError<LimitRefusal>> {
         if matches!(self.stage, DecodeStage::Finished) {
             return Ok(Progress::Finished);
         }
@@ -843,13 +870,14 @@ impl<'scope, 'input, 's, I: Source<'input, 's>, T: Decodable> Decoder<'scope, 'i
         }
     }
 
-    fn advance(&mut self) -> Result<Progress<Retained<'s, I, T>>, DecodeError<LimitRefusal>> {
+    fn advance(&mut self) -> Result<Progress<Published<'s, F, T>>, DecodeError<LimitRefusal>> {
         if !matches!(self.stage, DecodeStage::Cleanup(_) | DecodeStage::Finished) {
-            if let DecodeStage::Initialize(input) = &self.stage
+            if let DecodeStage::Initialize(frame) = &self.stage
                 && self.remaining.is_none()
             {
-                let len = u64::try_from(input.len()).map_err(|_| BoundedError::Overflow)?;
-                self.remaining = Some(I::bound::<T>(len)?.steps()?);
+                let len =
+                    u64::try_from(frame.as_ref().len()).map_err(|_| BoundedError::Overflow)?;
+                self.remaining = Some(F::bound::<T>(len)?.steps()?);
             }
             if self.remaining == Some(0) {
                 return Err(BoundedError::PlanMismatch.into());
@@ -864,20 +892,23 @@ impl<'scope, 'input, 's, I: Source<'input, 's>, T: Decodable> Decoder<'scope, 'i
         Ok(progress)
     }
 
-    fn advance_stage(&mut self) -> Result<Progress<Retained<'s, I, T>>, DecodeError<LimitRefusal>> {
+    fn advance_stage(
+        &mut self,
+    ) -> Result<Progress<Published<'s, F, T>>, DecodeError<LimitRefusal>> {
         let budget = &mut self.serialization.budget;
         match &mut self.stage {
-            DecodeStage::Initialize(input) => {
+            DecodeStage::Initialize(frame) => {
                 self.owner.initialize_step(budget)?;
-                // SAFETY: this decoder's type holds `'input`, and its `Drop`
-                // uses it, so the input stays borrowed until the decoder is
-                // dropped or forgotten. Everything read from the input is in
-                // its stage and its owner's records until then, but for the
-                // published value, which leaves once the owner's queue is
-                // drained (`DecodeStage::Publish`): a kept input is owned by
-                // it or borrowed for `'s`, and one that is not kept was
-                // retired in that queue.
-                let acquisition = unsafe { I::acquire(&self.owner, input) };
+                // SAFETY: this decoder's type holds `'input` and `'s`, and
+                // its `Drop` uses them, so the frame, borrowed for one of the
+                // two, stays borrowed until the decoder is dropped or
+                // forgotten. Everything read from the frame is in its stage
+                // and its owner's records until then, but for the published
+                // value, which leaves once the owner's queue is drained
+                // (`DecodeStage::Publish`): a kept input is owned by it or
+                // borrowed for `'s`, and one that is not kept was retired in
+                // that queue.
+                let acquisition = unsafe { F::acquire(&self.owner, *frame) };
                 self.stage = DecodeStage::Acquire(acquisition);
             }
             DecodeStage::Acquire(acquisition) => match acquisition.step(budget)? {
@@ -918,7 +949,7 @@ impl<'scope, 'input, 's, I: Source<'input, 's>, T: Decodable> Decoder<'scope, 'i
     }
 }
 
-impl<'input, 's, I: Source<'input, 's>, T: Decodable> Drop for Decoder<'_, 'input, 's, I, T> {
+impl<F: Source, T: Decodable> Drop for Decoder<'_, '_, '_, F, T> {
     fn drop(&mut self) {
         self.serialization.unscheduled();
     }

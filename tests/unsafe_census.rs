@@ -2373,10 +2373,10 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
         "Prepare < 's , I , T , A >",
     ),
     (INPUT, "DecodeInput", "ByteString"),
-    (INPUT, "Reclaim", "Borrowed < '_ , KEPT >"),
-    (INPUT, "DecodeInput", "Borrowed < '_ , KEPT >"),
+    (INPUT, "Reclaim", "Slice < L >"),
+    (INPUT, "DecodeInput", "Slice < L >"),
     (INPUT, "Task", "CopyInput < '_ , 's , A >"),
-    (INPUT, "Task", "BorrowInput < 's , A , KEPT >"),
+    (INPUT, "Task", "BorrowInput < 's , A , L >"),
     (
         "crate::bounded::decode::construction::parse",
         "Reclaim",

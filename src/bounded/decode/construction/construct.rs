@@ -1300,7 +1300,7 @@ where
 #[cfg(all(test, feature = "std"))]
 mod released {
     use super::super::cuts::{completed, every_cut, scope, shut_down, until_done};
-    use super::super::input::Borrowed;
+    use super::super::input::{Lent, Slice};
     use super::super::reclamation::DecodeOwner;
     use super::*;
     use crate::ByteString;
@@ -1309,8 +1309,6 @@ mod released {
 
     /// The text "first", canonical, outliving every scope that reads it.
     static TEXT: [u8; 6] = [0x65, b'f', b'i', b'r', b's', b't'];
-
-    type Lent = Borrowed<'static, false>;
 
     fn copied(
         owner: &DecodeOwner<'static, Limits>,
@@ -1322,7 +1320,7 @@ mod released {
     fn lent(
         owner: &DecodeOwner<'static, Limits>,
         a: &mut Limits,
-    ) -> OwnedInitialized<'static, Lent, Limits> {
+    ) -> OwnedInitialized<'static, Slice<Lent>, Limits> {
         // SAFETY: a static is borrowed for good.
         completed(unsafe { owner.lend_input(&TEXT) }, a)
     }

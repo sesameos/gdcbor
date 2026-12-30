@@ -74,7 +74,7 @@ the task's own progress without allocating.
 | Operation          | Built by                                 | Publishes                                                                                                                                 |
 | ------------------ | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `InputAcquisition` | `owner.copy_input(bytes)`                | `OwnedInitialized<ByteString>`: an independent copy, at most 64 bytes copied per admitted unit; the source is borrowed only while copying |
-| `InputBorrow`      | `owner.borrow_input(bytes)`              | `OwnedInitialized<Borrowed>`: the borrowed bytes recorded without copying                                                                 |
+| `InputBorrow`      | `owner.borrow_input(bytes)`              | `OwnedInitialized<Borrowed>`: the borrowed bytes recorded without copying (`Borrowed<'s>` is `Slice<Kept<'s>>`)                           |
 | `DocumentDecoder`  | `DocumentDecoder::parse(input, options)` | `OwnedDocument`: the node arena paired with its own input                                                                                 |
 | `Construction`     | `Construction::construct(document)`      | `TypedValue<T>`: `T` built in place in its record                                                                                         |
 | `TypedDecoder`     | `TypedDecoder::new(input)`               | a parse under `T`'s wire profile (`InPlace::WIRE`), then a construction from the parsed document                                          |
@@ -137,7 +137,8 @@ re-encoding, which may differ when decoding skipped unknown fields.
 An input declares whether a value keeps it (`DecodeInput::KEPT`, true unless stated). One that is not
 kept is retired with the document's record as soon as the value is built, before it is published, and
 asking such a value for its input does not compile. `Serialization::decode_detached` lends the
-caller's frame this way: nothing is copied, and the value outlives the frame and holds none of it.
+caller's frame this way (`Slice<Lent>`): nothing is copied, and the value outlives the frame and
+holds none of it.
 
 An `OwnedPrepared` plan holds its source value until it is retired. `into_writer` emits the plan in
 chunks borrowed from it (`OwnedEmitStep`: `Progress`, `Chunk`, `Complete`, then `Finished`);
@@ -164,7 +165,10 @@ Dropping an operation or a handle at any point only retires its record: a wait-f
 scope's intrusive queue, with no allocation, traversal or destructor. The scope's `step` later
 reclaims it. Every handle may move to, and retire on, any thread when its payload and `A::Permit`
 are `Send`; the push precedes the release of the handle's scope reference, so the stepping thread
-that observes the last reference also observes every push.
+that observes the last reference also observes every push. The governed handles (`Decoding`,
+`BorrowedDecoding`, `DetachedDecoding`, `Inspecting`, `Encoding`, `Preparing`, `Writing`) and their
+results may also be held across an await in a task that moves between threads: no bound their `Send`
+rests on names a particular lifetime, which is what the compiler can prove of a task.
 
 ## Bounds
 

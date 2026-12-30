@@ -3303,7 +3303,7 @@ mod tests {
             ),
             (
                 "input",
-                "<BorrowInput < 's , A , KEPT > as Task < 's , A >>::publish",
+                "<BorrowInput < 's , A , L > as Task < 's , A >>::publish",
                 "scope = None",
                 1,
                 false,

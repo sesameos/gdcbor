@@ -180,6 +180,100 @@ fn explicit_cancellation_completes_without_becoming_failure() {
     panic!("cancelled decoding cleanup did not finish");
 }
 
+/// A task that moves between workers holds every resumable handle, and its
+/// result, across its own yields. The compiler proves such a future `Send`
+/// with every lifetime forgotten, so a handle whose `Send` rests on one
+/// lifetime, or on two that are equal, is refused here, where moving the
+/// handle itself to a scoped thread is not.
+#[test]
+fn every_handle_and_result_is_held_across_a_yield_in_a_spawned_task() {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    async fn yielded() {
+        let mut ready = false;
+        std::future::poll_fn(|_| {
+            if std::mem::replace(&mut ready, true) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+    /// Resume `$handle` to its result, yielding between slices and once more
+    /// while the result is held.
+    macro_rules! completed {
+        ($handle:expr, |$result:ident| $read:expr) => {{
+            let mut handle = $handle;
+            loop {
+                if let Progress::Complete($result) = handle.resume().unwrap() {
+                    yielded().await;
+                    break $read;
+                }
+                yielded().await;
+            }
+        }};
+    }
+    async fn copied(governor: &Governor, frame: &[u8]) -> Vec<u64> {
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        completed!(scope.start_decode::<Vec<u64>>(frame), |kept| kept
+            .value()
+            .clone())
+    }
+    async fn borrowed(governor: &Governor, frame: &[u8]) -> Vec<u64> {
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        completed!(scope.start_decode_borrowed::<Vec<u64>>(frame), |kept| {
+            assert_eq!(kept.encoded().as_ptr(), frame.as_ptr());
+            kept.value().clone()
+        })
+    }
+    async fn detached(governor: &Governor, frame: &[u8]) -> Vec<u64> {
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        completed!(scope.start_decode_detached::<Vec<u64>>(frame), |kept| kept
+            .value()
+            .clone())
+    }
+    async fn forwarded(governor: &Governor, frame: &[u8]) -> Vec<u64> {
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        let inspected = completed!(scope.start_inspect::<Vec<u64>>(frame), |inspected| {
+            inspected
+        });
+        let encoded = completed!(scope.start_encode(&inspected), |encoded| encoded);
+        assert_eq!(encoded.as_ref(), frame);
+        let plan = completed!(scope.start_prepare(&inspected), |plan| plan);
+        let mut written = vec![0; plan.len()];
+        completed!(plan.start_write(&mut written), |done| done);
+        assert_eq!(written, frame);
+        copied(governor, &written).await
+    }
+    fn spawned<F: Future<Output = Vec<u64>> + Send + 'static>(task: F) -> Vec<u64> {
+        std::thread::spawn(move || {
+            let mut task = pin!(task);
+            let mut context = Context::from_waker(Waker::noop());
+            loop {
+                if let Poll::Ready(values) = task.as_mut().poll(&mut context) {
+                    return values;
+                }
+            }
+        })
+        .join()
+        .unwrap()
+    }
+
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    macro_rules! held {
+        ($($handles:ident),+) => {$({
+            let owner = governor.clone();
+            let frame = vec![0x82, 1, 2];
+            let task = async move { $handles(&owner, &frame).await };
+            assert_eq!(spawned(task), [1, 2], stringify!($handles));
+            assert_eq!(governor.live_bytes(), 0, stringify!($handles));
+        })+};
+    }
+    held!(copied, borrowed, detached, forwarded);
+}
+
 #[cfg(feature = "derive")]
 #[test]
 fn unit_schemas_delegate_null_validation_and_cleanup() {
